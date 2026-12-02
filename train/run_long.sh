@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_dir/.."
 python_cmd="${PYTHON:-/home/pi/miniconda3/envs/loger/bin/python}"
-config="$script_dir/config/long.json"
+config="${TERRA_LONG_CONFIG:-$script_dir/config/long.json}"
 
 stage_output() {
   "$python_cmd" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["stages"][sys.argv[2]].get("train",{}).get("output",c["paths"]["output"]))' "$config" "$1"
