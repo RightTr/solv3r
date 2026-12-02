@@ -1,6 +1,4 @@
-"""Shared recurrent coarse matcher, initialized with a GP posterior."""
-import math
-
+"""Shared implicit cross-view matching block."""
 import torch
 from torch import nn
 
@@ -8,7 +6,6 @@ from .layers import Attention, Mlp
 
 
 class MatchingBlock(nn.Module):
-    # Same parameter layout as one RoMa coarse Transformer block.
     def __init__(self, dim, heads):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
@@ -18,31 +15,46 @@ class MatchingBlock(nn.Module):
 
     def forward(self, x):
         delta = self.attn(self.norm1(x))
-        delta = delta + self.mlp(self.norm2(x + delta))
-        return delta
+        return delta + self.mlp(self.norm2(x + delta))
 
 
 class GeoMatch(nn.Module):
-    def __init__(self, dim, hidden_dim=1024, num_heads=8, coarse_grid=(64, 64),
+    def __init__(self, dim, hidden_dim=1024, num_heads=8,
                  memory_update=True, geometry_feedback=True, feedback_gate_init=0.):
         super().__init__()
-        self.coarse_grid = tuple(coarse_grid)
         self.memory_update = memory_update
         self.geometry_feedback = geometry_feedback
         self.feedback_gate_init = feedback_gate_init
-        self.adapter = nn.Linear(2 * dim, hidden_dim)
-        self.hidden_adapter = nn.Linear(hidden_dim, 1024)
+        self.geometry_attention = nn.MultiheadAttention(hidden_dim, num_heads, kdim=dim, vdim=dim,
+                                                        batch_first=True)
+        self.geometry_gate = nn.Parameter(torch.tensor(.01))
         self.block = MatchingBlock(hidden_dim, num_heads)
-        self.head = nn.Linear(hidden_dim, math.prod(self.coarse_grid) + 1)
-        self.refinement_gate = nn.Parameter(torch.zeros(()))
+        self.refinement_gate = nn.Parameter(torch.tensor(.01))
+        self.match_norm = nn.LayerNorm(hidden_dim)
+        self.satellite_norm = nn.LayerNorm(dim)
+        self.read = nn.MultiheadAttention(hidden_dim, num_heads, kdim=dim, vdim=dim, batch_first=True)
+        self.read_gate = nn.Parameter(torch.tensor(.01))
+        self.memory_query = nn.Linear(dim, hidden_dim)
+        self.write = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
+        self.memory_projection = nn.Linear(hidden_dim, dim)
+        self.memory_gate = nn.Parameter(torch.tensor(.01))
+        self.feedback = nn.Linear(hidden_dim, dim)
+        self.hidden_adapter = nn.Linear(hidden_dim, 1024)
 
-    def forward(self, match, uav, memory, previous_attention):
-        context = previous_attention @ memory.float()
-        refinement = self.block(match.unsqueeze(0)).squeeze(0)
-        refinement = refinement + self.adapter(torch.cat((uav, context.to(uav.dtype)), dim=-1))
-        match = match + self.refinement_gate * refinement
-        output = self.head(match)
-        return match, output[:, :-1], output[:, -1]
+    def forward(self, match, uav, satellite, memory):
+        geometry, _ = self.geometry_attention(self.match_norm(match), uav, uav, need_weights=False)
+        conditioned = match + self.geometry_gate * geometry
+        refined = conditioned + self.refinement_gate * self.block(conditioned)
+        sat = self.satellite_norm(satellite + memory)
+        sat_per_view = sat.unsqueeze(0).expand(match.shape[0], -1, -1)
+        context, _ = self.read(self.match_norm(refined), sat_per_view, sat_per_view, need_weights=False)
+        match = refined + self.read_gate * context
+        if self.memory_update:
+            query = self.memory_query(sat).unsqueeze(0)
+            tokens = self.match_norm(match).reshape(1, -1, match.shape[-1])
+            update, _ = self.write(query, tokens, tokens, need_weights=False)
+            memory = memory + self.memory_gate * self.memory_projection(update.squeeze(0))
+        return match, memory
 
     def load_roma(self, path, block_index=0):
         if str(path).endswith('.safetensors'):
@@ -56,8 +68,3 @@ class GeoMatch(nn.Module):
             prefix = f'decoder.embedding_decoder.blocks.{block_index}.'
         weights = {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
         self.block.load_state_dict(weights, strict=True)
-        head_prefix = 'matcher.model.decoder.embedding_decoder.to_out.'
-        if not any(key.startswith(head_prefix) for key in state):
-            head_prefix = 'decoder.embedding_decoder.to_out.'
-        head = {k[len(head_prefix):]: v for k, v in state.items() if k.startswith(head_prefix)}
-        self.head.load_state_dict(head, strict=True)

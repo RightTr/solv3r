@@ -37,7 +37,7 @@ class RoMaCoarseMatcher(nn.Module):
     """Frozen MatchAnything RoMa coarse matcher, without VGG or refiners.
 
     Inputs are ImageNet-normalized RGB tensors shaped [B, 3, H, W].
-    ``match_logits`` and ``match_prob`` are [B, H/14*W/14, 4096].
+    The output contains one 1024-dimensional hidden token per UAV patch.
     """
 
     def __init__(self, dino_checkpoint, roma_checkpoint):
@@ -52,7 +52,7 @@ class RoMaCoarseMatcher(nn.Module):
         _load_prefix(self.proj, weights, "decoder.proj.16.")
         _load_prefix(self.gp, weights, "decoder.gps.16.")
         self.embedding_decoder = TransformerDecoder()
-        _load_prefix(self.embedding_decoder, weights, "decoder.embedding_decoder.")
+        _load_prefix(self.embedding_decoder.blocks, weights, "decoder.embedding_decoder.blocks.")
         self.requires_grad_(False)
         self.eval()
 
@@ -64,41 +64,17 @@ class RoMaCoarseMatcher(nn.Module):
             features = tokens.transpose(1, 2).reshape(batch, 1024, height // 14, width // 14)
             return self.proj(features)
 
-    def project_features(self, image_a, image_b):
-        return self.project_image(image_a), self.project_image(image_b)
-
     def encode_target(self, image_b):
         return self.project_image(image_b)
 
     @torch.no_grad()
     def forward(self, image_a, image_b):
-        return self.match_with_target(image_a, self.encode_target(image_b), image_b.shape[-2:])
+        return self.match_with_target(image_a, self.encode_target(image_b))
 
     @torch.no_grad()
-    def match_with_target(self, image_a, target_features, target_size):
+    def match_with_target(self, image_a, target_features):
         f1_s = self.project_image(image_a)
         f2_s = target_features
         with torch.autocast(device_type=image_a.device.type, enabled=False):
             gp_posterior = self.gp(f1_s, f2_s)
-            logits, no_match = self.embedding_decoder(gp_posterior, f1_s)
-        batch, _, height, width = logits.shape
-        logits = logits.flatten(2).transpose(1, 2)
-        no_match_logits = no_match.flatten(2).transpose(1, 2).squeeze(-1)
-        all_logits = torch.cat((logits, no_match_logits[..., None]), dim=-1).float()
-        all_probability = all_logits.softmax(dim=-1)
-        match_probability = all_probability[..., :-1].sum(dim=-1)
-        no_match_probability = all_probability[..., -1]
-        return {
-            "match_logits": logits,
-            "match_prob": logits.softmax(dim=-1),
-            "no_match_logits": no_match_logits,
-            "match_probability": match_probability,
-            "no_match_probability": no_match_probability,
-            # Backwards-compatible name: the 4097th class is no-match, so
-            # matchability is its complement, not sigmoid(no_match_logit).
-            "certainty_logits": torch.logsumexp(logits.float(), dim=-1) - no_match_logits.float(),
-            "certainty": match_probability,
-            "gp_posterior": gp_posterior,
-            "grid_size": (height, width),
-            "target_size": tuple(target_size),
-        }
+            return self.embedding_decoder(gp_posterior, f1_s)

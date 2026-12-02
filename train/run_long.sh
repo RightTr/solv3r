@@ -9,7 +9,8 @@ config="$script_dir/config/long.json"
 run_stage() {
   local stage="$1"
   shift
-  local output="experiments/terra3r_long_stage${stage}"
+  local output
+  output="$("$python_cmd" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["stages"][sys.argv[2]].get("train",{}).get("output",c["paths"]["output"]))' "$config" "$stage")"
   local checkpoint_arg=()
   local arg next_is_output=false
   local explicit_checkpoint=false
@@ -31,7 +32,9 @@ run_stage() {
   elif [[ -f "$output/latest.pt" ]]; then
     checkpoint_arg=(--resume "$output/latest.pt")
   elif (( stage > 1 )); then
-    checkpoint_arg=(--init "experiments/terra3r_long_stage$((stage - 1))/latest.pt")
+    local previous
+    previous="$("$python_cmd" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["stages"][sys.argv[2]].get("train",{}).get("output",c["paths"]["output"]))' "$config" "$((stage - 1))")"
+    checkpoint_arg=(--init "$previous/latest.pt")
   fi
   "$python_cmd" -m train.train --config "$config" --stage "$stage" "${checkpoint_arg[@]}" "$@"
 }

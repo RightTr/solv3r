@@ -22,15 +22,9 @@ class GRMInitializer:
         images = (images - self.mean) / self.std
         with torch.autocast(device_type=self.device.type, enabled=False):
             target = self.model.encode_target(satellite)
-            initial, teacher = [], []
+            initial = []
             for image in images.split(1):
-                features = self.model.project_image(image)
-                gp = self.model.gp(features, target)
-                tokens = torch.cat((gp, features), dim=1).flatten(2).transpose(1, 2)
-                hidden = self.model.embedding_decoder.blocks(tokens.float())
+                hidden = self.model.match_with_target(image, target)
                 initial.append(hidden.squeeze(0))
-                if return_teacher:
-                    teacher.append(hidden.squeeze(0))
         match = torch.cat(initial, dim=0).to(output_device)
-        target = torch.cat(teacher, dim=0).to(output_device) if return_teacher else None
-        return match, target
+        return match, match if return_teacher else None

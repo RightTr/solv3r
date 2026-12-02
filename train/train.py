@@ -1,15 +1,4 @@
-"""Stage-aware Terra3R training on MovingDrone scene windows.
-
-Run at repository root: python -m train.train --config train/config/default.json
-
-Requires the project's matching-aware Terra3RLoss interface:
-    Terra3RLoss(lambda_match=..., lambda_geo=..., lambda_distill=...,
-                lambda_sat=..., satellite_weights=...)
-    criterion(prediction, teacher_output, sample, satellite_state)
-
-The actual attention must be returned as sat_state['attention'] with a live
-computation graph. Stage 1 verifies this before its first optimizer step.
-"""
+"""Stage-aware Terra3R training on MovingDrone scene windows."""
 from __future__ import annotations
 
 import argparse
@@ -65,7 +54,6 @@ def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
             perturb=False, use_checkpoint=False, match_initial=None):
     z = x0.clone()
     static = sat_state['static']
-    matching_history = []
     if model.block.enable_grm:
         sat_state = model.block.initialize_match(match_initial, sat_state)
     if pre_steps:
@@ -75,7 +63,7 @@ def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
         # Truncated BPTT. The satellite static branch must retain its gradient path.
         z = z.detach()
         sat_state = {key: (value.detach() if torch.is_tensor(value) else value)
-                     for key, value in sat_state.items() if key != 'attention' or model.block.enable_grm}
+                     for key, value in sat_state.items()}
         sat_state['static'] = static
     if perturb:
         if torch.rand((), device=z.device) < .5:
@@ -85,34 +73,16 @@ def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
             reset = torch.rand(z.shape[0], device=z.device) < .5
             z = torch.where(reset[:, None, None], x0, z)
     for _ in range(steps):
-        if use_checkpoint and torch.is_grad_enabled():
-            if model.block.enable_grm:
-                grid_size, coarse_grid = sat_state['grid_size'], sat_state['coarse_grid']
-                def run_grm(current, memory, static, xy, match, attention):
-                    state = {'memory': memory, 'static': static, 'xy': xy, 'match_hidden': match,
-                             'attention': attention, 'grid_size': grid_size, 'coarse_grid': coarse_grid}
-                    updated, state = model.block(current, x0, pos, state, patch_grid, model.patch_start_idx)
-                    return updated, state['memory'], state['attention'], state['match_hidden'], state['match_logits'], state['match_certainty']
-                z, memory, attention, match, logits, certainty = checkpoint(
-                    run_grm, z, sat_state['memory'], sat_state['static'], sat_state['xy'],
-                    sat_state['match_hidden'], sat_state['attention'], use_reentrant=False)
-                sat_state = {**sat_state, 'memory': memory, 'attention': attention, 'match_hidden': match,
-                             'match_logits': logits, 'match_certainty': certainty}
-            else:
-                def run(current, memory, static, xy):
-                    state = {'memory': memory, 'static': static, 'xy': xy}
-                    updated, state = model.block(current, x0, pos, state, patch_grid, model.patch_start_idx)
-                    return updated, state['memory'], state['attention']
-                z, memory, attention = checkpoint(run, z, sat_state['memory'], sat_state['static'],
-                                                  sat_state['xy'], use_reentrant=False)
-                sat_state = {**sat_state, 'memory': memory, 'attention': attention}
+        if use_checkpoint and torch.is_grad_enabled() and model.block.enable_grm:
+            def run_grm(current, memory, static, match):
+                state = {'memory': memory, 'static': static, 'match_hidden': match}
+                updated, state = model.block(current, x0, pos, state, patch_grid, model.patch_start_idx)
+                return updated, state['memory'], state['match_hidden']
+            z, memory, match = checkpoint(run_grm, z, sat_state['memory'], sat_state['static'],
+                                           sat_state['match_hidden'], use_reentrant=False)
+            sat_state = {**sat_state, 'memory': memory, 'match_hidden': match}
         else:
             z, sat_state = model.block(z, x0, pos, sat_state, patch_grid, model.patch_start_idx)
-        if model.block.enable_grm:
-            matching_history.append({key: sat_state[key] for key in
-                                     ('attention', 'match_logits', 'match_certainty', 'xy', 'coarse_grid')})
-    if matching_history:
-        sat_state = {**sat_state, 'matching_history': matching_history}
     return z, sat_state
 
 
@@ -126,13 +96,10 @@ def load_base(model, path):
         raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}')
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
     model.satellite_encoder.backbone.requires_grad_(False)
-    # The new memory starts small; do not reset this if loading a prior Terra3R checkpoint.
-    with torch.no_grad():
-        model.block.geo_memory_gate.weight.zero_()
-        model.block.geo_memory_gate.bias.fill_(-4.)
 
 
-def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False, match_initial=None):
+def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False,
+            match_initial=None, mask_ratio=0.):
     images, satellite = sample['rgb'], sample['satellite'][None]
     _, _, h, w = images.shape
     with torch.no_grad():
@@ -140,6 +107,13 @@ def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpoin
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
     sat = model.encode_satellite(satellite)
+    if mask_ratio:
+        count = max(1, round(match_initial.shape[0] * mask_ratio))
+        indices = torch.randperm(match_initial.shape[0], device=match_initial.device)[:count]
+        mask = torch.zeros(match_initial.shape[0], device=match_initial.device, dtype=torch.bool)
+        mask[indices] = True
+        match_initial = match_initial.masked_fill(mask[:, None], 0)
+        sat['hidden_mask'] = mask
     z, sat = rollout(model, x0, pos, sat, (h // model.patch_size, w // model.patch_size),
                      steps, pre_steps=pre_steps, perturb=perturb, use_checkpoint=gradient_checkpointing,
                      match_initial=match_initial)
@@ -199,7 +173,7 @@ def save_state(output, model, optimizer, scheduler, step, args, stage):
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
                  stage_config=stage, torch_rng=torch.get_rng_state(), python_rng=random.getstate(),
                  cuda_rng=torch.cuda.get_rng_state_all() if args.device.startswith('cuda') else None,
-                 matching_init='roma_gp_v1' if model.block.enable_grm else None)
+                 matching_init='geometry_cross_attention_v1' if model.block.enable_grm else None)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -283,10 +257,10 @@ def main():
         previous = torch.load(args.init, map_location='cpu', weights_only=False)
         weights = {key.replace('block.geom.', 'block.grm.', 1): value
                    for key, value in previous['model'].items()}
-        if model.block.enable_grm and previous.get('matching_init') != 'roma_gp_v1':
-            reset = ('block.grm.uav_projection.', 'block.grm.satellite_projection.',
-                     'block.grm.pos_conv.', 'block.grm.adapter.', 'block.grm.head.')
-            weights = {key: value for key, value in weights.items() if not key.startswith(reset)}
+        if model.block.enable_grm and previous.get('matching_init') != 'geometry_cross_attention_v1':
+            expected = model.state_dict()
+            weights = {key: value for key, value in weights.items()
+                       if key in expected and value.shape == expected[key].shape}
         info = model.load_state_dict(weights, strict=False)
         missing = [key for key in info.missing_keys if not key.startswith('block.grm.')]
         if missing or info.unexpected_keys:
@@ -315,8 +289,8 @@ def main():
     start = 0
     if args.resume:
         state = torch.load(args.resume, map_location='cpu', weights_only=False)
-        if model.block.enable_grm and state.get('matching_init') != 'roma_gp_v1':
-            raise ValueError('This checkpoint predates RoMa GP initialization; use --init with a new output directory')
+        if model.block.enable_grm and state.get('matching_init') != 'geometry_cross_attention_v1':
+            raise ValueError('This checkpoint uses a different solver; use --init with a new output directory')
         if state.get('args', {}).get('stage') != args.stage or state.get('stage_config') != stage:
             raise ValueError('Resume stage/config mismatch. Use --init for a new stage.')
         for key in ('steps','frames','stride','accumulate','warmup'):
@@ -351,12 +325,8 @@ def main():
                                              if initializer is not None else (None, None))
             with amp():
                 pred, sat = predict(model, sample, stage['differentiable_calls'], pre,
-                                    perturb, args.gradient_checkpointing, match_initial)
-                if stage['loss']['lambda_match'] > 0:
-                    attn = sat.get('attention')
-                    if attn is None or not attn.requires_grad:
-                        raise RuntimeError("L_match enabled but sat_state['attention'] is missing or detached. "
-                                           'Return attention.mean(dim=0) from SolverBlock.satellite_step().')
+                                    perturb, args.gradient_checkpointing, match_initial,
+                                    stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.)
                 target = teacher_predict(teacher, sample, teacher_device, device) if teacher else None
                 if hidden_target is not None:
                     sat['distill_hidden'] = model.block.grm.hidden_adapter(sat['match_hidden'])
@@ -377,7 +347,7 @@ def main():
                'gpu_peak_bytes': torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0}
         with (output / 'train.log').open('a', encoding='utf-8') as handle:
             handle.write(json.dumps({'split': 'train', **log}) + '\n')
-        progress.set_postfix(loss=f"{log['total']:.4f}", match=f"{log['matching']:.4f}")
+        progress.set_postfix(loss=f"{log['total']:.4f}", hidden=f"{log['hidden_distill']:.4f}")
         if (step + 1) % args.validate_every == 0 or (step + 1) == args.steps:
             model.eval()
             records = []
@@ -391,7 +361,8 @@ def main():
                                                         if initializer is not None else (None, None))
                         for val_pre in stage.get('validation_pre_calls', [0]):
                             out, sat_val = predict(model, val, stage['differentiable_calls'], pre_steps=val_pre,
-                                                   match_initial=match_initial)
+                                                   match_initial=match_initial,
+                                                   mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.)
                             if hidden_target is not None:
                                 sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
                             result = criterion(out, t_val, val, sat_val, hidden_target)

@@ -4,10 +4,6 @@
     "grm": {
       "hidden_dim": 1024,
       "num_heads": 8,
-      "coarse_grid": [
-        64,
-        64
-      ],
       "memory_update": true,
       "geometry_feedback": true,
       "feedback_gate_init": 0.0
@@ -26,7 +22,7 @@
   },
   "train": {
     "stage": 1,
-    "steps": 10000,
+    "steps": 2000,
     "frames": 8,
     "stride": 8,
     "image_size": [
@@ -66,7 +62,6 @@
         0
       ],
       "loss": {
-        "lambda_match": 1.0,
         "lambda_sat": 0.05,
         "lambda_geo": 0.0,
         "lambda_distill": 0.0,
@@ -81,12 +76,13 @@
       "grm": {
         "memory_update": false,
         "geometry_feedback": false
-      }
+      },
+      "hidden_mask_ratio": 0.15
     },
     "2": {
       "name": "joint_geography_and_geometry",
       "train": {
-        "steps": 30000,
+        "steps": 10000,
         "lr": 5e-05,
         "gradient_checkpointing": true,
         "warmup": 500,
@@ -106,7 +102,6 @@
         0
       ],
       "loss": {
-        "lambda_match": 1.0,
         "lambda_sat": 0.05,
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
@@ -117,12 +112,13 @@
           "point_3d": 1.0
         },
         "lambda_hidden": 0.5
-      }
+      },
+      "hidden_mask_ratio": 0.15
     },
     "3": {
       "name": "random_depth_stability",
       "train": {
-        "steps": 30000,
+        "steps": 10000,
         "lr": 2e-05,
         "gradient_checkpointing": false,
         "warmup": 500,
@@ -143,7 +139,6 @@
         16
       ],
       "loss": {
-        "lambda_match": 0.5,
         "lambda_sat": 0.05,
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
@@ -154,7 +149,8 @@
           "point_3d": 1.0
         },
         "lambda_hidden": 0.5
-      }
+      },
+      "hidden_mask_ratio": 0.15
     }
   }
 }
