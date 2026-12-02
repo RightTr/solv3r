@@ -31,11 +31,36 @@ class Terra3RLoss(nn.Module):
             y, x = torch.meshgrid((torch.arange(h, device=xy.device) + .5) / h,
                                   (torch.arange(w, device=xy.device) + .5) / w, indexing='ij')
             xy = torch.stack((x, y), -1).reshape(-1, 2)
-        match = matching_loss(sat_state['attention'], targets['depth'], targets['K'],
-                              targets['absolute_poses'], xy, targets['satellite_bounds'],
-                              patch_size=self.patch_size, query_grid=self.query_grid, sigma_m=self.sigma_m,
-                              visibility_mask=targets.get('visibility_mask'), logits=logits,
-                              certainty=sat_state.get('match_certainty'))
+        history = sat_state.get('matching_history')
+        if history:
+            per_step = []
+            final_match = None
+            for index, state in enumerate(history):
+                step_xy = state['xy']
+                if state.get('match_logits') is not None:
+                    gh, gw = state['coarse_grid']
+                    gy, gx = torch.meshgrid((torch.arange(gh, device=step_xy.device) + .5) / gh,
+                                            (torch.arange(gw, device=step_xy.device) + .5) / gw,
+                                            indexing='ij')
+                    step_xy = torch.stack((gx, gy), -1).reshape(-1, 2)
+                progress = index / max(len(history) - 1, 1)
+                sigma = self.sigma_m * (2.0 ** (1.0 - progress))
+                step_match = matching_loss(
+                    state['attention'], targets['depth'], targets['K'], targets['absolute_poses'],
+                    step_xy, targets['satellite_bounds'], patch_size=self.patch_size,
+                    query_grid=self.query_grid, sigma_m=sigma,
+                    visibility_mask=targets.get('visibility_mask'), logits=state.get('match_logits'),
+                    certainty=state.get('match_certainty'))
+                per_step.append((index + 1) * step_match['matching'])
+                final_match = step_match
+            match = {**final_match, 'matching': torch.stack(per_step).sum() /
+                     sum(range(1, len(per_step) + 1))}
+        else:
+            match = matching_loss(sat_state['attention'], targets['depth'], targets['K'],
+                                  targets['absolute_poses'], xy, targets['satellite_bounds'],
+                                  patch_size=self.patch_size, query_grid=self.query_grid, sigma_m=self.sigma_m,
+                                  visibility_mask=targets.get('visibility_mask'), logits=logits,
+                                  certainty=sat_state.get('match_certainty'))
         if self.lambda_hidden:
             student_hidden = F.layer_norm(sat_state['distill_hidden'].float(), (hidden_target.shape[-1],))
             teacher_hidden = F.layer_norm(hidden_target.detach().float(), (hidden_target.shape[-1],))

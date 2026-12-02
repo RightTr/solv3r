@@ -12,12 +12,12 @@
       "geometry_feedback": true,
       "feedback_gate_init": 0.0
     },
-    "roma_checkpoint": "/home/right/loftr_based_loc/orthotrack/checkpoints/matchanything_roma/model.safetensors",
-    "roma_block_index": 0
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt",
+    "roma_block_index": 4
   },
   "roma_teacher": {
-    "dino_checkpoint": "/home/right/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
-    "roma_checkpoint": "/home/right/loftr_based_loc/orthotrack/checkpoints/matchanything_roma/model.safetensors",
+    "dino_checkpoint": "/home/pi/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt",
     "satellite_size": [
       392,
       392
@@ -25,8 +25,8 @@
   },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
-    "checkpoint": "/home/right/solv3r-slam/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_long_stage1"
+    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
+    "output": "experiments/terra3r_long_roma5_stage1"
   },
   "train": {
     "stage": 1,
@@ -94,7 +94,7 @@
         "lr": 5e-05,
         "gradient_checkpointing": true,
         "warmup": 500,
-        "output": "experiments/terra3r_long_stage2"
+        "output": "experiments/terra3r_long_roma5_stage2"
       },
       "differentiable_calls": 8,
       "pre_calls_start": [
@@ -130,7 +130,7 @@
         "lr": 2e-05,
         "gradient_checkpointing": false,
         "warmup": 500,
-        "output": "experiments/terra3r_long_stage3"
+        "output": "experiments/terra3r_long_roma5_stage3"
       },
       "differentiable_calls": 8,
       "pre_calls_start": [

@@ -17,8 +17,9 @@ class MatchingBlock(nn.Module):
         self.mlp = Mlp(dim, 4 * dim)
 
     def forward(self, x):
-        x = x + self.attn(self.norm1(x))
-        return x + self.mlp(self.norm2(x))
+        delta = self.attn(self.norm1(x))
+        delta = delta + self.mlp(self.norm2(x + delta))
+        return delta
 
 
 class GeoMatch(nn.Module):
@@ -33,11 +34,13 @@ class GeoMatch(nn.Module):
         self.hidden_adapter = nn.Linear(hidden_dim, 1024)
         self.block = MatchingBlock(hidden_dim, num_heads)
         self.head = nn.Linear(hidden_dim, math.prod(self.coarse_grid) + 1)
+        self.refinement_gate = nn.Parameter(torch.zeros(()))
 
     def forward(self, match, uav, memory, previous_attention):
         context = previous_attention @ memory.float()
-        match = match + self.adapter(torch.cat((uav, context.to(uav.dtype)), dim=-1))
-        match = self.block(match.unsqueeze(0)).squeeze(0)
+        refinement = self.block(match.unsqueeze(0)).squeeze(0)
+        refinement = refinement + self.adapter(torch.cat((uav, context.to(uav.dtype)), dim=-1))
+        match = match + self.refinement_gate * refinement
         output = self.head(match)
         return match, output[:, :-1], output[:, -1]
 
@@ -53,3 +56,8 @@ class GeoMatch(nn.Module):
             prefix = f'decoder.embedding_decoder.blocks.{block_index}.'
         weights = {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
         self.block.load_state_dict(weights, strict=True)
+        head_prefix = 'matcher.model.decoder.embedding_decoder.to_out.'
+        if not any(key.startswith(head_prefix) for key in state):
+            head_prefix = 'decoder.embedding_decoder.to_out.'
+        head = {k[len(head_prefix):]: v for k, v in state.items() if k.startswith(head_prefix)}
+        self.head.load_state_dict(head, strict=True)

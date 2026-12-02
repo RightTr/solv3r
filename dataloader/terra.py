@@ -8,9 +8,10 @@ from .movingdrone import MovingDroneDataset
 
 
 class TerraDataset(Dataset):
-    def __init__(self, paths, frames=8, stride=8, image_size=(252, 448), crop_max_side=1036):
+    def __init__(self, paths, frames=8, stride=8, frame_step=1,
+                 image_size=(252, 448), crop_max_side=1036):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
-                                          window_size=frames, stride=stride,
+                                          window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side)
 
     def __len__(self):

@@ -27,15 +27,13 @@ class GRMInitializer:
                 features = self.model.project_image(image)
                 gp = self.model.gp(features, target)
                 _, _, h, w = gp.shape
-                features = torch.cat((gp, features), dim=1)
-                pooled = F.adaptive_avg_pool2d(features, query_grid).flatten(2).transpose(1, 2)
+                tokens = torch.cat((gp, features), dim=1).flatten(2).transpose(1, 2)
+                hidden = self.model.embedding_decoder.blocks(tokens.float())
+                hidden_map = hidden.transpose(1, 2).reshape(1, -1, h, w)
+                pooled = F.adaptive_avg_pool2d(hidden_map, query_grid).flatten(2).transpose(1, 2)
                 initial.append(pooled.squeeze(0))
                 if return_teacher:
-                    tokens = features.flatten(2).transpose(1, 2)
-                    hidden = self.model.embedding_decoder.blocks(tokens.float())
-                    hidden = hidden.transpose(1, 2).reshape(1, -1, h, w)
-                    hidden = F.adaptive_avg_pool2d(hidden, query_grid).flatten(2).transpose(1, 2)
-                    teacher.append(hidden.squeeze(0))
+                    teacher.append(pooled.squeeze(0))
         match = torch.cat(initial, dim=0).to(output_device)
         target = torch.cat(teacher, dim=0).to(output_device) if return_teacher else None
         return match, target

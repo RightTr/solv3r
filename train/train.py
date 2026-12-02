@@ -65,6 +65,7 @@ def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
             perturb=False, use_checkpoint=False, match_initial=None):
     z = x0.clone()
     static = sat_state['static']
+    matching_history = []
     if model.block.enable_grm:
         sat_state = model.block.initialize_match(match_initial, sat_state)
     if pre_steps:
@@ -107,6 +108,11 @@ def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
                 sat_state = {**sat_state, 'memory': memory, 'attention': attention}
         else:
             z, sat_state = model.block(z, x0, pos, sat_state, patch_grid, model.patch_start_idx)
+        if model.block.enable_grm:
+            matching_history.append({key: sat_state[key] for key in
+                                     ('attention', 'match_logits', 'match_certainty', 'xy', 'coarse_grid')})
+    if matching_history:
+        sat_state = {**sat_state, 'matching_history': matching_history}
     return z, sat_state
 
 
