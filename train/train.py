@@ -18,6 +18,7 @@ from solv3r import Solv3R
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
+from terra3r.loss.spatial import spatial_loss
 from terra3r.network import Terra3RNetwork
 from terra3r.network.sah import satellite_uv_to_xy
 from terra3r.network.cameras import pose_enc_to_extri_intri
@@ -51,7 +52,7 @@ def keep_frozen_eval(model):
 
 
 def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
-            perturb=False, use_checkpoint=False, match_initial=None):
+            perturb=False, use_checkpoint=False, match_initial=None, capture_spatial=False):
     z = x0.clone()
     static = sat_state['static']
     if model.block.enable_grm:
@@ -72,15 +73,22 @@ def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
         else:
             reset = torch.rand(z.shape[0], device=z.device) < .5
             z = torch.where(reset[:, None, None], x0, z)
-    for _ in range(steps):
+    for step in range(steps):
+        capture = capture_spatial and step == steps - 1
+        sat_state['capture_spatial'] = capture
         if use_checkpoint and torch.is_grad_enabled() and model.block.enable_grm:
-            def run_grm(current, memory, static, match):
-                state = {'memory': memory, 'static': static, 'match_hidden': match}
+            def run_grm(current, memory, static, match, capture=capture):
+                state = {'memory': memory, 'static': static, 'match_hidden': match,
+                         'capture_spatial': capture}
                 updated, state = model.block(current, x0, pos, state, patch_grid, model.patch_start_idx)
-                return updated, state['memory'], state['match_hidden']
-            z, memory, match = checkpoint(run_grm, z, sat_state['memory'], sat_state['static'],
-                                           sat_state['match_hidden'], use_reentrant=False)
+                result = (updated, state['memory'], state['match_hidden'])
+                return result + (state['read_query'], state['read_satellite']) if capture else result
+            result = checkpoint(run_grm, z, sat_state['memory'], sat_state['static'],
+                                sat_state['match_hidden'], use_reentrant=False)
+            z, memory, match = result[:3]
             sat_state = {**sat_state, 'memory': memory, 'match_hidden': match}
+            if capture:
+                sat_state.update(read_query=result[3], read_satellite=result[4])
         else:
             z, sat_state = model.block(z, x0, pos, sat_state, patch_grid, model.patch_start_idx)
     return z, sat_state
@@ -99,7 +107,7 @@ def load_base(model, path):
 
 
 def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False,
-            match_initial=None, mask_ratio=0.):
+            match_initial=None, mask_ratio=0., capture_spatial=False):
     images, satellite = sample['rgb'], sample['satellite'][None]
     _, _, h, w = images.shape
     with torch.no_grad():
@@ -116,7 +124,7 @@ def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpoin
         sat['hidden_mask'] = mask
     z, sat = rollout(model, x0, pos, sat, (h // model.patch_size, w // model.patch_size),
                      steps, pre_steps=pre_steps, perturb=perturb, use_checkpoint=gradient_checkpointing,
-                     match_initial=match_initial)
+                     match_initial=match_initial, capture_spatial=capture_spatial)
     pred = model.decode(z, h, w, pos, sat)
     return pred, sat
 
@@ -273,8 +281,8 @@ def main():
     initializer = None
     if model.block.enable_grm:
         initializer = GRMInitializer(**config['roma_teacher'], device=teacher_device)
-    elif criterion.lambda_hidden:
-        raise ValueError('Hidden distillation requires enable_grm=true')
+    elif criterion.lambda_hidden or criterion.lambda_spatial:
+        raise ValueError('Hidden and spatial supervision require enable_grm=true')
     if stage['loss']['lambda_distill'] > 0:
         teacher = Solv3R.from_pretrained(args.checkpoint, device=str(teacher_device))
         teacher.eval()
@@ -326,11 +334,15 @@ def main():
             with amp():
                 pred, sat = predict(model, sample, stage['differentiable_calls'], pre,
                                     perturb, args.gradient_checkpointing, match_initial,
-                                    stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.)
+                                    stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
+                                    capture_spatial=bool(criterion.lambda_spatial))
                 target = teacher_predict(teacher, sample, teacher_device, device) if teacher else None
                 if hidden_target is not None:
                     sat['distill_hidden'] = model.block.grm.hidden_adapter(sat['match_hidden'])
-                losses = criterion(pred, target, sample, sat, hidden_target)
+                spatial = (spatial_loss(model.block.grm.read, sat['read_query'], sat['read_satellite'],
+                                        sat['xy'], sample, patch_size=model.patch_size)
+                           if criterion.lambda_spatial else None)
+                losses = criterion(pred, target, sample, sat, hidden_target, spatial)
             (losses['total'] / args.accumulate).backward()
             for key, value in losses.items():
                 loss_sums[key] = loss_sums.get(key, 0.) + float(value.detach()) / args.accumulate
@@ -362,10 +374,15 @@ def main():
                         for val_pre in stage.get('validation_pre_calls', [0]):
                             out, sat_val = predict(model, val, stage['differentiable_calls'], pre_steps=val_pre,
                                                    match_initial=match_initial,
-                                                   mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.)
+                                                   mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
+                                                   capture_spatial=bool(criterion.lambda_spatial))
                             if hidden_target is not None:
                                 sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
-                            result = criterion(out, t_val, val, sat_val, hidden_target)
+                            spatial = (spatial_loss(model.block.grm.read, sat_val['read_query'],
+                                                    sat_val['read_satellite'], sat_val['xy'], val,
+                                                    patch_size=model.patch_size)
+                                       if criterion.lambda_spatial else None)
+                            result = criterion(out, t_val, val, sat_val, hidden_target, spatial)
                             values = {key: float(value.detach()) for key, value in result.items()}
                             values.update(geographic_errors(out, val))
                             records.append((int(val_pre), values))

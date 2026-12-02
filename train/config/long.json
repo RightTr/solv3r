@@ -71,7 +71,8 @@
           "point_xy": 1.0,
           "point_3d": 0.0
         },
-        "lambda_hidden": 0.5
+        "lambda_hidden": 0.5,
+        "lambda_spatial": 1.0
       },
       "grm": {
         "memory_update": false,

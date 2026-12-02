@@ -71,7 +71,8 @@
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 0.0
-        }
+        },
+        "lambda_spatial": 1.0
       },
       "hidden_mask_ratio": 0.15,
       "grm": {

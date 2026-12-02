@@ -99,11 +99,16 @@ class SolverBlock(nn.Module):
         views, _, channels = z.shape
         uav = self.geo_uav_norm(z[:, patch_start_idx:])
         match = sat_state['match_hidden'].reshape(views, -1, self.grm.block.norm1.normalized_shape[0])
-        match, memory = self.grm(match, uav, sat_state['static'], sat_state['memory'])
+        capture_spatial = sat_state.get('capture_spatial', False)
+        result = self.grm(match, uav, sat_state['static'], sat_state['memory'], capture_spatial)
+        match, memory = result[:2]
         if self.grm.geometry_feedback:
             feedback = self.grm.feedback(match)
             z = torch.cat((z[:, :patch_start_idx], z[:, patch_start_idx:] + self.geo_feedback_gate * feedback), 1)
-        return z, {**sat_state, 'memory': memory, 'match_hidden': match.reshape(-1, match.shape[-1])}
+        state = {**sat_state, 'memory': memory, 'match_hidden': match.reshape(-1, match.shape[-1])}
+        if capture_spatial:
+            state.update(read_query=result[2], read_satellite=result[3])
+        return z, state
 
     def cache(self, z, x0, pos):
         """Global-attention keys / values of held views and their contribution to the state scale."""

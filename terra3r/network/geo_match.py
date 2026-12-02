@@ -41,19 +41,22 @@ class GeoMatch(nn.Module):
         self.feedback = nn.Linear(hidden_dim, dim)
         self.hidden_adapter = nn.Linear(hidden_dim, 1024)
 
-    def forward(self, match, uav, satellite, memory):
+    def forward(self, match, uav, satellite, memory, capture_spatial=False):
         geometry, _ = self.geometry_attention(self.match_norm(match), uav, uav, need_weights=False)
         conditioned = match + self.geometry_gate * geometry
         refined = conditioned + self.refinement_gate * self.block(conditioned)
         sat = self.satellite_norm(satellite + memory)
         sat_per_view = sat.unsqueeze(0).expand(match.shape[0], -1, -1)
-        context, _ = self.read(self.match_norm(refined), sat_per_view, sat_per_view, need_weights=False)
+        read_query = self.match_norm(refined)
+        context, _ = self.read(read_query, sat_per_view, sat_per_view, need_weights=False)
         match = refined + self.read_gate * context
         if self.memory_update:
             query = self.memory_query(sat).unsqueeze(0)
             tokens = self.match_norm(match).reshape(1, -1, match.shape[-1])
             update, _ = self.write(query, tokens, tokens, need_weights=False)
             memory = memory + self.memory_gate * self.memory_projection(update.squeeze(0))
+        if capture_spatial:
+            return match, memory, read_query, sat
         return match, memory
 
     def load_roma(self, path, block_index=0):
