@@ -1,0 +1,38 @@
+{
+  "seed": 42,
+  "train": [
+    "/mnt/Data/RIght/MovingDrone_Tiles/airport10/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/airport10/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/airport10/tile04",
+    "/mnt/Data/RIght/MovingDrone_Tiles/airport10/tile05",
+    "/mnt/Data/RIght/MovingDrone_Tiles/airport10/tile06",
+    "/mnt/Data/RIght/MovingDrone_Tiles/bundestag1/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/bundestag1/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/bundestag1/tile03",
+    "/mnt/Data/RIght/MovingDrone_Tiles/bundestag1/tile04",
+    "/mnt/Data/RIght/MovingDrone_Tiles/estrel/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/fernsehturm1/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/fernsehturm1/tile03",
+    "/mnt/Data/RIght/MovingDrone_Tiles/mitte21/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/olympiastadion1/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/schloss_charlottenburg10/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/schloss_charlottenburg10/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/schloss_charlottenburg10/tile03",
+    "/mnt/Data/RIght/MovingDrone_Tiles/suburban9/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/tu_berlin1/tile04",
+    "/mnt/Data/RIght/MovingDrone_Tiles/wienerstr/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/wienerstr/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/zoologischer_garten1/tile01"
+  ],
+  "val": [
+    "/mnt/Data/RIght/MovingDrone_Tiles/berliner_dom4/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/berliner_dom4/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/elsenstr/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/elsenstr/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/industrial9/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/industrial9/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/potsdamerplatz11/tile01",
+    "/mnt/Data/RIght/MovingDrone_Tiles/potsdamerplatz11/tile02",
+    "/mnt/Data/RIght/MovingDrone_Tiles/rural1/tile01"
+  ]
+}

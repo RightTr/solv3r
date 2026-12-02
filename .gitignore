@@ -10,3 +10,6 @@ results/
 *.pth
 *.ckpt
 *.onnx
+
+experiments/
+checkpoints/

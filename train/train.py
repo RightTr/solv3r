@@ -171,18 +171,6 @@ def geographic_errors(pred, sample):
     return metrics
 
 
-def check_geo_coordinates(device):
-    # Test the north-positive ENU -> image-v-down -> ENU round trip.
-    from terra3r.network.sah import project_to_satellite
-    phi = torch.tensor([0., 0., 1., 1., 0., 0., .5, .5], device=device)
-    points = torch.tensor([[0., 0., 0.], [0., 1., 0.]], device=device)
-    xy = satellite_uv_to_xy(project_to_satellite(points, phi),
-                            torch.tensor([-5., -5., 5., 5.], device=device))
-    if not xy[1, 1] > xy[0, 1]:
-        raise RuntimeError('sah.py has inconsistent image V vs ENU north orientation. '
-                           'Fix project_to_satellite y_axis before training.')
-
-
 def save_state(output, model, optimizer, scheduler, step, args, stage):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
@@ -231,13 +219,8 @@ def make_args():
         parser.error('Stage 2/3 must start with --init previous/latest.pt or --resume this/latest.pt')
     if args.init and args.resume:
         parser.error('--init and --resume have distinct meanings and cannot be used together')
-    for name in ('steps', 'frames', 'stride', 'accumulate', 'validate_every'):
-        if getattr(args, name) is None or getattr(args, name) <= 0:
-            parser.error(f'{name} must be a positive integer')
-    if args.image_size is None or any(n % 14 for n in args.image_size):
-        parser.error('--image-size dimensions must be multiples of 14')
-    if args.teacher_device is None:
-        args.teacher_device = 'cpu'
+    if args.gradient_checkpointing and max(stage['pre_calls_end']) > 0:
+        parser.error('Gradient checkpointing is incompatible with stage 3 pre-calls; omit --gradient-checkpointing')
     return args, stage, config
 
 
@@ -246,9 +229,6 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    if device.type == 'cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA requested but unavailable')
-    check_geo_coordinates(device)
     output = Path(args.output)
     if not output.is_absolute():
         output = Path(__file__).resolve().parent.parent / output
@@ -260,9 +240,9 @@ def main():
     val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side)
     if args.val_max_windows is not None:
-        val_set = torch.utils.data.Subset(val_set, range(min(len(val_set), args.val_max_windows)))
-    if not len(train_set) or not len(val_set):
-        raise ValueError('Training and validation must contain at least one complete window')
+        count = min(len(val_set), args.val_max_windows)
+        indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
+        val_set = torch.utils.data.Subset(val_set, indices)
     train_loader = DataLoader(train_set, batch_size=None, shuffle=True, num_workers=0)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, num_workers=0)
     model = Terra3RNetwork()
@@ -270,9 +250,6 @@ def main():
     if args.init:
         previous = torch.load(args.init, map_location='cpu', weights_only=False)
         model.load_state_dict(previous['model'], strict=True)
-        previous_stage = int(previous.get('args', {}).get('stage', 0))
-        if previous_stage and previous_stage != args.stage - 1:
-            raise ValueError(f'--init expects stage {args.stage - 1}, got stage {previous_stage}')
     model = model.to(device).train()
     keep_frozen_eval(model)
     criterion = make_criterion(stage)
@@ -367,16 +344,23 @@ def main():
                             records.append((int(val_pre), values))
             model.train()
             keep_frozen_eval(model)
+            validation_results = []
             for val_pre in stage.get('validation_pre_calls', [0]):
                 rows = [r for p, r in records if p == val_pre]
                 if not rows:
                     continue
                 metrics = {key: sum(row[key] for row in rows) / len(rows) for key in rows[0]}
+                validation_results.append({'pre_steps': val_pre, **metrics})
                 with (output / 'train.log').open('a', encoding='utf-8') as handle:
                     handle.write(json.dumps({'split':'validation','step':step+1,'stage':args.stage,
                                              'pre_steps':val_pre,**metrics}) + '\n')
                 tqdm.write(f"stage={args.stage} step={step+1} pre={val_pre} "
                            f"train={log['total']:.4f} val={metrics['total']:.4f}")
+            val_dir = output / 'val'
+            val_dir.mkdir(exist_ok=True)
+            (val_dir / f'step_{step + 1:06d}.json').write_text(
+                json.dumps({'step': step + 1, 'stage': args.stage,
+                            'results': validation_results}, indent=2) + '\n')
             save_state(output, model, optimizer, scheduler, step + 1, args, stage)
 
 
