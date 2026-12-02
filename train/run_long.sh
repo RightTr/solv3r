@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_dir/.."
 python_cmd="${PYTHON:-/home/pi/miniconda3/envs/loger/bin/python}"
-config="$script_dir/config/long.json"
+config="${TERRA_LONG_CONFIG:-$script_dir/config/long.json}"
 
 run_stage() {
   local stage="$1"

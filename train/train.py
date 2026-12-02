@@ -372,34 +372,36 @@ def main():
                                                                     return_teacher=bool(criterion.lambda_hidden))
                                                         if initializer is not None else (None, None))
                         for val_pre in stage.get('validation_pre_calls', [0]):
-                            out, sat_val = predict(model, val, stage['differentiable_calls'], pre_steps=val_pre,
-                                                   match_initial=match_initial,
-                                                   mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
-                                                   capture_spatial=bool(criterion.lambda_spatial))
-                            if hidden_target is not None:
-                                sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
-                            spatial = (spatial_loss(model.block.grm.read, sat_val['read_query'],
-                                                    sat_val['read_satellite'], sat_val['xy'], val,
-                                                    patch_size=model.patch_size)
-                                       if criterion.lambda_spatial else None)
-                            result = criterion(out, t_val, val, sat_val, hidden_target, spatial)
-                            values = {key: float(value.detach()) for key, value in result.items()}
-                            values.update(geographic_errors(out, val))
-                            records.append((int(val_pre), values))
+                            for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
+                                out, sat_val = predict(model, val, val_calls, pre_steps=val_pre,
+                                                       match_initial=match_initial,
+                                                       mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
+                                                       capture_spatial=bool(criterion.lambda_spatial))
+                                if hidden_target is not None:
+                                    sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
+                                spatial = (spatial_loss(model.block.grm.read, sat_val['read_query'],
+                                                        sat_val['read_satellite'], sat_val['xy'], val,
+                                                        patch_size=model.patch_size)
+                                           if criterion.lambda_spatial else None)
+                                result = criterion(out, t_val, val, sat_val, hidden_target, spatial)
+                                values = {key: float(value.detach()) for key, value in result.items()}
+                                values.update(geographic_errors(out, val))
+                                records.append((int(val_pre), int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
             validation_results = []
             for val_pre in stage.get('validation_pre_calls', [0]):
-                rows = [r for p, r in records if p == val_pre]
-                if not rows:
-                    continue
-                metrics = {key: sum(row[key] for row in rows) / len(rows) for key in rows[0]}
-                validation_results.append({'pre_steps': val_pre, **metrics})
-                with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                    handle.write(json.dumps({'split':'validation','step':step+1,'stage':args.stage,
-                                             'pre_steps':val_pre,**metrics}) + '\n')
-                tqdm.write(f"stage={args.stage} step={step+1} pre={val_pre} "
-                           f"train={log['total']:.4f} val={metrics['total']:.4f}")
+                for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
+                    rows = [r for p, c, r in records if p == val_pre and c == val_calls]
+                    if not rows:
+                        continue
+                    metrics = {key: sum(row[key] for row in rows) / len(rows) for key in rows[0]}
+                    validation_results.append({'pre_steps': val_pre, 'calls': val_calls, **metrics})
+                    with (output / 'train.log').open('a', encoding='utf-8') as handle:
+                        handle.write(json.dumps({'split':'validation','step':step+1,'stage':args.stage,
+                                                 'pre_steps':val_pre,'calls':val_calls,**metrics}) + '\n')
+                    tqdm.write(f"stage={args.stage} step={step+1} pre={val_pre} calls={val_calls} "
+                               f"train={log['total']:.4f} val={metrics['total']:.4f}")
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
             (val_dir / f'step_{step + 1:06d}.json').write_text(
