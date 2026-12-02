@@ -346,7 +346,7 @@ def main():
             sample = move(sample, device)
             pre = sample_pre_calls(stage, step / max(args.steps - 1, 1))
             perturb = pre > 0 and random.random() < stage['perturb_probability']
-            match_initial, hidden_target = (initializer(sample, model.block.geo_uav_grid, device,
+            match_initial, hidden_target = (initializer(sample, device,
                                                        return_teacher=bool(criterion.lambda_hidden))
                                              if initializer is not None else (None, None))
             with amp():
@@ -386,7 +386,7 @@ def main():
                     val = move(val, device)
                     with amp():
                         t_val = teacher_predict(teacher, val, teacher_device, device) if teacher else None
-                        match_initial, hidden_target = (initializer(val, model.block.geo_uav_grid, device,
+                        match_initial, hidden_target = (initializer(val, device,
                                                                     return_teacher=bool(criterion.lambda_hidden))
                                                         if initializer is not None else (None, None))
                         for val_pre in stage.get('validation_pre_calls', [0]):

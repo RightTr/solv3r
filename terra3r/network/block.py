@@ -59,7 +59,7 @@ class SolverBlock(nn.Module):
     """
 
     def __init__(self, dim=768, num_heads=12, mlp_ratio=4.0, rope=None,
-                 uav_grid=(8, 8), enable_grm=False, grm=None):
+                 enable_grm=False, grm=None):
         super().__init__()
         self.frame_attn = GatedAttentionBlock(dim, num_heads, mlp_ratio, rope=rope)
         self.global_attn = GatedAttentionBlock(dim, num_heads, mlp_ratio)
@@ -71,7 +71,6 @@ class SolverBlock(nn.Module):
         self.requires_grad_(False)
         self.geo_heads = num_heads
         self.geo_head_dim = dim // num_heads
-        self.geo_uav_grid = tuple(uav_grid)
         self.geo_uav_norm = nn.LayerNorm(dim)
         self.geo_satellite_norm = nn.LayerNorm(dim)
         self.geo_query = nn.Linear(dim, dim)
@@ -103,11 +102,6 @@ class SolverBlock(nn.Module):
             return self.grm_step(z, sat_state, patch_grid, patch_start_idx)
         return self.satellite_step(z, sat_state, patch_grid, patch_start_idx)
 
-    def pool_uav(self, z, patch_grid, patch_start_idx):
-        views, _, channels = z.shape
-        patches = z[:, patch_start_idx:].transpose(1, 2).reshape(views, channels, *patch_grid)
-        return F.adaptive_avg_pool2d(patches, self.geo_uav_grid).flatten(2).transpose(1, 2).reshape(-1, channels)
-
     def initialize_match(self, match, sat_state):
         attention = match.new_full((1, match.shape[0], sat_state['memory'].shape[0]),
                                    1 / sat_state['memory'].shape[0])
@@ -116,7 +110,7 @@ class SolverBlock(nn.Module):
 
     def grm_step(self, z, sat_state, patch_grid, patch_start_idx):
         views, _, channels = z.shape
-        uav = self.geo_uav_norm(self.pool_uav(z, patch_grid, patch_start_idx))
+        uav = self.geo_uav_norm(z[:, patch_start_idx:].reshape(-1, channels))
         memory = sat_state['memory']
         previous = sat_state.get('attention')
         if previous is None:
@@ -126,9 +120,9 @@ class SolverBlock(nn.Module):
         match, logits, certainty = self.grm(sat_state['match_hidden'], uav, memory, previous)
         # Resize a probability density from the classifier grid onto satellite tokens.
         sat_grid = sat_state['grid_size']
-        scores = logits.reshape(-1, 1, *self.grm.coarse_grid)
-        scores = F.interpolate(scores, size=sat_grid, mode='bilinear', align_corners=False).flatten(1)
-        weights = scores.float().softmax(-1)
+        probability = logits.float().softmax(-1).reshape(-1, 1, *self.grm.coarse_grid)
+        weights = F.interpolate(probability, size=sat_grid, mode='bilinear', align_corners=False).flatten(1)
+        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-8)
         confidence = certainty.float().sigmoid()
         write_weights = weights * confidence[:, None]
         values = self.geo_write_value(uav)
@@ -139,9 +133,7 @@ class SolverBlock(nn.Module):
             memory = memory + gate * update
         satellite = self.geo_satellite_norm(sat_state['static'] + memory)
         evidence = weights.to(satellite.dtype) @ self.geo_value(satellite)
-        feedback = self.geo_feedback(evidence).reshape(views, *self.geo_uav_grid, channels).permute(0, 3, 1, 2)
-        feedback = F.interpolate(feedback, size=patch_grid, mode='bilinear', align_corners=False)
-        feedback = feedback.flatten(2).transpose(1, 2)
+        feedback = self.geo_feedback(evidence).reshape(views, -1, channels)
         if self.grm.geometry_feedback:
             z = torch.cat((z[:, :patch_start_idx], z[:, patch_start_idx:] + self.geo_feedback_gate * feedback), 1)
         return z, {**sat_state, 'memory': memory, 'attention': weights.unsqueeze(0),
@@ -168,11 +160,7 @@ class SolverBlock(nn.Module):
 
     def satellite_step(self, z, sat_state, patch_grid, patch_start_idx):
         views, _, channels = z.shape
-        height, width = patch_grid
-        patches = z[:, patch_start_idx:].transpose(1, 2).reshape(views, channels, height, width)
-        pooled = F.adaptive_avg_pool2d(patches, self.geo_uav_grid)
-        pooled = pooled.flatten(2).transpose(1, 2).reshape(-1, channels)
-        uav = self.geo_uav_norm(pooled)
+        uav = self.geo_uav_norm(z[:, patch_start_idx:].reshape(-1, channels))
         memory = sat_state["memory"]
         satellite = self.geo_satellite_norm(sat_state["static"] + memory)
         q = self.geo_query(uav).reshape(-1, self.geo_heads, self.geo_head_dim).transpose(0, 1)
@@ -186,9 +174,7 @@ class SolverBlock(nn.Module):
         update = update.to(memory.dtype)
         gate = torch.sigmoid(self.geo_memory_gate(torch.cat((memory, update), dim=-1)))
         next_memory = memory + gate * update
-        feedback = self.geo_feedback(evidence).reshape(views, *self.geo_uav_grid, channels).permute(0, 3, 1, 2)
-        feedback = F.interpolate(feedback, size=(height, width), mode="bilinear", align_corners=False)
-        feedback = feedback.flatten(2).transpose(1, 2)
+        feedback = self.geo_feedback(evidence).reshape(views, -1, channels)
         z = torch.cat((z[:, :patch_start_idx], z[:, patch_start_idx:] + self.geo_feedback_gate * feedback), dim=1)
         next_state = {**sat_state, "memory": next_memory, "attention": attention}
         return z, next_state

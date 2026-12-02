@@ -17,11 +17,7 @@
   },
   "roma_teacher": {
     "dino_checkpoint": "/home/pi/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
-    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt",
-    "satellite_size": [
-      392,
-      392
-    ]
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt"
   },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",

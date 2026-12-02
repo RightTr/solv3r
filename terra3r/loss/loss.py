@@ -11,13 +11,13 @@ from .satellite import satellite_loss
 
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_distill=.5, lambda_geo=1., lambda_sat=1., lambda_match=1.,
-                 satellite_weights=None, patch_size=14, query_grid=(8, 8), sigma_m=4., lambda_hidden=0.):
+                 satellite_weights=None, patch_size=14, sigma_m=4., lambda_hidden=0.):
         super().__init__()
         self.lambda_distill, self.lambda_geo = lambda_distill, lambda_geo
         self.lambda_sat, self.lambda_match = lambda_sat, lambda_match
         self.lambda_hidden = lambda_hidden
         self.satellite_weights = satellite_weights
-        self.patch_size, self.query_grid, self.sigma_m = patch_size, query_grid, sigma_m
+        self.patch_size, self.sigma_m = patch_size, sigma_m
 
     def forward(self, student_outputs, teacher_outputs, targets, sat_state, hidden_target=None):
         zero = student_outputs['depth'].sum() * 0
@@ -48,7 +48,7 @@ class Terra3RLoss(nn.Module):
                 step_match = matching_loss(
                     state['attention'], targets['depth'], targets['K'], targets['absolute_poses'],
                     step_xy, targets['satellite_bounds'], patch_size=self.patch_size,
-                    query_grid=self.query_grid, sigma_m=sigma,
+                    sigma_m=sigma,
                     visibility_mask=targets.get('visibility_mask'), logits=state.get('match_logits'),
                     certainty=state.get('match_certainty'))
                 per_step.append((index + 1) * step_match['matching'])
@@ -58,7 +58,7 @@ class Terra3RLoss(nn.Module):
         else:
             match = matching_loss(sat_state['attention'], targets['depth'], targets['K'],
                                   targets['absolute_poses'], xy, targets['satellite_bounds'],
-                                  patch_size=self.patch_size, query_grid=self.query_grid, sigma_m=self.sigma_m,
+                                  patch_size=self.patch_size, sigma_m=self.sigma_m,
                                   visibility_mask=targets.get('visibility_mask'), logits=logits,
                                   certainty=sat_state.get('match_certainty'))
         if self.lambda_hidden:

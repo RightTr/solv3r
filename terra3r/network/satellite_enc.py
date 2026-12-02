@@ -3,19 +3,15 @@
 import math
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from .dinov2 import DinoV2Encoder
 
 
 class SatelliteEnc(nn.Module):
-    def __init__(self, patch_size=14, embed_dim=768, num_register_tokens=4,
-                 grid_size=(16, 16)):
+    def __init__(self, patch_size=14, embed_dim=768, num_register_tokens=4):
         super().__init__()
         self.patch_size = patch_size
-        self.embed_dim = embed_dim
-        self.grid_size = tuple(grid_size)
         self.backbone = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim,
                                       num_register_tokens=num_register_tokens)
         self.backbone.requires_grad_(False)
@@ -41,10 +37,7 @@ class SatelliteEnc(nn.Module):
         with torch.no_grad():
             features = self.backbone((images - self._mean) / self._std)
         features = features + position.to(features.dtype)
-        features = features.transpose(1, 2).reshape(1, self.embed_dim, grid_h, grid_w)
-        features = F.adaptive_avg_pool2d(features, self.grid_size).flatten(2).transpose(1, 2)[0]
-        static = self.output_projection(features)
-        xy = crop_xy.transpose(1, 2).reshape(1, 2, grid_h, grid_w)
-        xy = F.adaptive_avg_pool2d(xy, self.grid_size).flatten(2).transpose(1, 2)[0]
-        return {"static": static, "memory": torch.zeros_like(static), "xy": xy, "grid_size": self.grid_size}
+        static = self.output_projection(features[0])
+        return {"static": static, "memory": torch.zeros_like(static), "xy": crop_xy[0],
+                "grid_size": (grid_h, grid_w)}
 

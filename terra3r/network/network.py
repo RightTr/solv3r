@@ -30,7 +30,7 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, uav_grid=(8, 8), satellite_grid=(16, 16),
+                 head_heads=6, decode_chunk_size=8,
                  enable_grm=False, grm=None):
         super().__init__()
         self.patch_size = patch_size
@@ -44,8 +44,7 @@ class Terra3RNetwork(nn.Module):
         self.position_getter = PositionGetter()
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
-        self.block = SolverBlock(embed_dim, num_heads, rope=self.rope,
-                                 uav_grid=uav_grid, enable_grm=enable_grm, grm=grm)
+        self.block = SolverBlock(embed_dim, num_heads, rope=self.rope, enable_grm=enable_grm, grm=grm)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -60,8 +59,7 @@ class Terra3RNetwork(nn.Module):
         self.depth_head.requires_grad_(False)
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
-            patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens,
-            grid_size=satellite_grid)
+            patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.sah = SatelliteAlignmentHead(embed_dim=embed_dim)
 
     # ------------------------------------------------------------------ inputs

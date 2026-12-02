@@ -4,12 +4,11 @@ import torch.nn.functional as F
 
 
 def matching_loss(attention, depth, intrinsics, poses, satellite_xy, bounds,
-                  patch_size=14, query_grid=(8, 8), sigma_m=4., min_valid=.5,
+                  patch_size=14, sigma_m=4., min_valid=.5,
                   max_relative_depth_std=.1, visibility_mask=None, logits=None, certainty=None):
-    """Return soft correspondence loss and recall for pooled UAV queries.
+    """Return soft correspondence loss and recall for UAV patch queries.
 
-    Depth is camera Z. Query labels are pooled first to the UAV patch grid,
-    then with the same adaptive pooling as the solver. Visibility masks can
+    Depth is camera Z. Query labels are aggregated to the UAV patch grid. Visibility masks can
     exclude surfaces known to be invisible in the satellite image.
     """
     n, h, w = depth.shape
@@ -29,7 +28,7 @@ def matching_loss(attention, depth, intrinsics, poses, satellite_xy, bounds,
     values = torch.cat((world[..., :2], d[..., None], d.square()[..., None], valid.float()[..., None]), -1)
     values = values.permute(0, 3, 1, 2)
     patches = F.avg_pool2d(values, kernel_size=patch_size, stride=patch_size)
-    pooled = F.adaptive_avg_pool2d(patches, query_grid).permute(0, 2, 3, 1).reshape(-1, 5)
+    pooled = patches.permute(0, 2, 3, 1).reshape(-1, 5)
     fraction = pooled[:, 4]
     denom = fraction.clamp_min(1e-8)
     xy = pooled[:, :2] / denom[:, None]
