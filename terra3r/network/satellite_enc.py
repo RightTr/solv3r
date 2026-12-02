@@ -46,5 +46,5 @@ class SatelliteEnc(nn.Module):
         static = self.output_projection(features)
         xy = crop_xy.transpose(1, 2).reshape(1, 2, grid_h, grid_w)
         xy = F.adaptive_avg_pool2d(xy, self.grid_size).flatten(2).transpose(1, 2)[0]
-        return {"static": static, "memory": torch.zeros_like(static), "xy": xy}
+        return {"static": static, "memory": torch.zeros_like(static), "xy": xy, "grid_size": self.grid_size}
 

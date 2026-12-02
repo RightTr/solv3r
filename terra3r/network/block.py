@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .layers import Attention, LayerScale, Mlp
+from .geo_match import GeoMatch
 
 
 class GatedAttentionBlock(nn.Module):
@@ -58,7 +59,7 @@ class SolverBlock(nn.Module):
     """
 
     def __init__(self, dim=768, num_heads=12, mlp_ratio=4.0, rope=None,
-                 uav_grid=(8, 8)):
+                 uav_grid=(8, 8), enable_grm=False, grm=None):
         super().__init__()
         self.frame_attn = GatedAttentionBlock(dim, num_heads, mlp_ratio, rope=rope)
         self.global_attn = GatedAttentionBlock(dim, num_heads, mlp_ratio)
@@ -81,6 +82,10 @@ class SolverBlock(nn.Module):
         nn.init.constant_(self.geo_memory_gate.bias, -4.)
         self.geo_feedback = nn.Linear(dim, dim)
         self.geo_feedback_gate = nn.Parameter(torch.tensor(1e-3))
+        self.enable_grm = enable_grm
+        if enable_grm:
+            self.grm = GeoMatch(dim, **(grm or {}))
+            nn.init.constant_(self.geo_feedback_gate, self.grm.feedback_gate_init)
 
     def _frame(self, z, x0, pos):
         return self.frame_attn(z + self.inj(self.inj_norm(x0)), self.g_frame, pos)
@@ -94,7 +99,55 @@ class SolverBlock(nn.Module):
         y = self.global_attn(y.reshape(1, S * P, C), self.g_global)
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
         z = self._rescale(y, rms).reshape(S, P, C)
+        if self.enable_grm:
+            return self.grm_step(z, sat_state, patch_grid, patch_start_idx)
         return self.satellite_step(z, sat_state, patch_grid, patch_start_idx)
+
+    def pool_uav(self, z, patch_grid, patch_start_idx):
+        views, _, channels = z.shape
+        patches = z[:, patch_start_idx:].transpose(1, 2).reshape(views, channels, *patch_grid)
+        return F.adaptive_avg_pool2d(patches, self.geo_uav_grid).flatten(2).transpose(1, 2).reshape(-1, channels)
+
+    def initialize_match(self, z, sat_state, patch_grid, patch_start_idx):
+        uav = self.pool_uav(z, patch_grid, patch_start_idx)
+        match = self.grm.initialize(uav, sat_state['static'], sat_state['xy'])
+        attention = match.new_full((1, match.shape[0], sat_state['memory'].shape[0]),
+                                   1 / sat_state['memory'].shape[0])
+        return {**sat_state, 'match_hidden': match, 'attention': attention,
+                'coarse_grid': self.grm.coarse_grid}
+
+    def grm_step(self, z, sat_state, patch_grid, patch_start_idx):
+        views, _, channels = z.shape
+        uav = self.geo_uav_norm(self.pool_uav(z, patch_grid, patch_start_idx))
+        memory = sat_state['memory']
+        previous = sat_state.get('attention')
+        if previous is None:
+            previous = uav.new_full((uav.shape[0], memory.shape[0]), 1 / memory.shape[0])
+        else:
+            previous = previous.mean(0)
+        match, logits, certainty = self.grm(sat_state['match_hidden'], uav, memory, previous)
+        # Resize a probability density from the classifier grid onto satellite tokens.
+        sat_grid = sat_state['grid_size']
+        scores = logits.reshape(-1, 1, *self.grm.coarse_grid)
+        scores = F.interpolate(scores, size=sat_grid, mode='bilinear', align_corners=False).flatten(1)
+        weights = scores.float().softmax(-1)
+        confidence = certainty.float().sigmoid()
+        write_weights = weights * confidence[:, None]
+        values = self.geo_write_value(uav)
+        update = (write_weights.T @ values.float()) / write_weights.sum(0)[:, None].clamp_min(1e-6)
+        update = update.to(memory.dtype)
+        gate = torch.sigmoid(self.geo_memory_gate(torch.cat((memory, update), dim=-1)))
+        if self.grm.memory_update:
+            memory = memory + gate * update
+        satellite = self.geo_satellite_norm(sat_state['static'] + memory)
+        evidence = weights.to(satellite.dtype) @ self.geo_value(satellite)
+        feedback = self.geo_feedback(evidence).reshape(views, *self.geo_uav_grid, channels).permute(0, 3, 1, 2)
+        feedback = F.interpolate(feedback, size=patch_grid, mode='bilinear', align_corners=False)
+        feedback = feedback.flatten(2).transpose(1, 2)
+        if self.grm.geometry_feedback:
+            z = torch.cat((z[:, :patch_start_idx], z[:, patch_start_idx:] + self.geo_feedback_gate * feedback), 1)
+        return z, {**sat_state, 'memory': memory, 'attention': weights.unsqueeze(0),
+                   'match_hidden': match, 'match_logits': logits, 'match_certainty': certainty}
 
     def cache(self, z, x0, pos):
         """Global-attention keys / values of held views and their contribution to the state scale."""

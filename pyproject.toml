@@ -9,7 +9,7 @@ description = "Solv3R: 3D Looped Transformer as a Multi-view Solver"
 readme = "README.md"
 requires-python = ">= 3.11, < 3.13"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "roma/LICENSE"]
 dependencies = [
     "torch>=2.5",
     "huggingface_hub",
@@ -27,14 +27,14 @@ eval = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@f59bb18259ab446a7585c4f4773
 demo = ["gradio>=6"]
 movingdrone = ["rasterio"]
 dvlt-loss = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
-train = ["rasterio", "dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
+train = ["rasterio", "einops", "dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
 
 [project.urls]
 Homepage = "https://ubc-vision.github.io/solv3r/"
 Repository = "https://github.com/ubc-vision/solv3r"
 
 [tool.setuptools]
-packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader"]
+packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader", "roma", "roma.transformer", "roma.transformer.layers"]
 
 [tool.setuptools.package-data]
 "solv3r.viewer" = ["*.js", "*.css"]

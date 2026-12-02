@@ -1,7 +1,31 @@
 {
+  "model": {
+    "enable_grm": true,
+    "grm": {
+      "hidden_dim": 1024,
+      "num_heads": 8,
+      "coarse_grid": [
+        64,
+        64
+      ],
+      "memory_update": true,
+      "geometry_feedback": true,
+      "feedback_gate_init": 0.0
+    },
+    "roma_checkpoint": "/home/right/loftr_based_loc/orthotrack/checkpoints/matchanything_roma/model.safetensors",
+    "roma_block_index": 0
+  },
+  "roma_teacher": {
+    "dino_checkpoint": "/home/right/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
+    "roma_checkpoint": "/home/right/loftr_based_loc/orthotrack/checkpoints/matchanything_roma/model.safetensors",
+    "satellite_size": [
+      392,
+      392
+    ]
+  },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
-    "checkpoint": "checkpoints/solv3r.safetensors",
+    "checkpoint": "/home/right/solv3r-slam/solv3r/checkpoints/solv3r.safetensors",
     "output": "experiments/terra3r_long_stage1"
   },
   "train": {
@@ -19,7 +43,7 @@
     "accumulate": 1,
     "gradient_checkpointing": false,
     "device": "cuda",
-    "teacher_device": "cuda:1",
+    "teacher_device": "cpu",
     "weight_decay": 0.01,
     "grad_clip": 1.0,
     "seed": 42
@@ -55,7 +79,8 @@
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 0.0
-        }
+        },
+        "lambda_hidden": 0.5
       }
     },
     "2": {
@@ -90,7 +115,8 @@
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 1.0
-        }
+        },
+        "lambda_hidden": 0.5
       }
     },
     "3": {
@@ -126,7 +152,8 @@
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 1.0
-        }
+        },
+        "lambda_hidden": 0.5
       }
     }
   }

@@ -5,7 +5,7 @@ import torch.nn.functional as F
 
 def matching_loss(attention, depth, intrinsics, poses, satellite_xy, bounds,
                   patch_size=14, query_grid=(8, 8), sigma_m=4., min_valid=.5,
-                  max_relative_depth_std=.1, visibility_mask=None):
+                  max_relative_depth_std=.1, visibility_mask=None, logits=None, certainty=None):
     """Return soft correspondence loss and recall for pooled UAV queries.
 
     Depth is camera Z. Query labels are pooled first to the UAV patch grid,
@@ -43,9 +43,16 @@ def matching_loss(attention, depth, intrinsics, poses, satellite_xy, bounds,
                           bounds[3] - satellite_xy[:, 1] * (bounds[3] - bounds[1])), -1)
     distance = torch.cdist(xy.float(), sat_xy.float())
     labels = (-distance.square() / (2 * sigma_m ** 2)).softmax(-1)
-    probability = attention.float().mean(0)
-    per_query = -(labels * probability.clamp_min(1e-12).log()).sum(-1)
+    if logits is None:
+        probability = attention.float().mean(0)
+        log_probability = probability.clamp_min(1e-12).log()
+    else:
+        log_probability = logits.float().log_softmax(-1)
+        probability = log_probability.exp()
+    per_query = -(labels * log_probability).sum(-1)
     loss = (per_query * query_mask).sum() / query_mask.sum().clamp_min(1)
+    if certainty is not None:
+        loss = loss + F.binary_cross_entropy_with_logits(certainty.float(), query_mask.float())
     nearest = distance.argmin(-1)
     top = probability.topk(3, dim=-1).indices
     recall1 = ((top[:, 0] == nearest) & query_mask).sum() / query_mask.sum().clamp_min(1)
