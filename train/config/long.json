@@ -81,6 +81,10 @@
           "point_3d": 0.0
         },
         "lambda_hidden": 0.5
+      },
+      "grm": {
+        "memory_update": false,
+        "geometry_feedback": false
       }
     },
     "2": {

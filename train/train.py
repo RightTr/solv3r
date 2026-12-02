@@ -33,7 +33,7 @@ from terra3r.network import Terra3RNetwork
 from terra3r.network.sah import satellite_uv_to_xy
 from terra3r.network.cameras import pose_enc_to_extri_intri
 from dataloader import TerraDataset
-from .roma_teacher import RoMaHiddenTeacher
+from roma import GRMInitializer
 
 
 def stage_settings(config, stage):
@@ -62,11 +62,11 @@ def keep_frozen_eval(model):
 
 
 def rollout(model, x0, pos, sat_state, patch_grid, steps, pre_steps=0,
-            perturb=False, use_checkpoint=False):
+            perturb=False, use_checkpoint=False, match_initial=None):
     z = x0.clone()
     static = sat_state['static']
     if model.block.enable_grm:
-        sat_state = model.block.initialize_match(x0, sat_state, patch_grid, model.patch_start_idx)
+        sat_state = model.block.initialize_match(match_initial, sat_state)
     if pre_steps:
         with torch.no_grad():
             for _ in range(pre_steps):
@@ -126,7 +126,7 @@ def load_base(model, path):
         model.block.geo_memory_gate.bias.fill_(-4.)
 
 
-def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False):
+def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False, match_initial=None):
     images, satellite = sample['rgb'], sample['satellite'][None]
     _, _, h, w = images.shape
     with torch.no_grad():
@@ -135,7 +135,8 @@ def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpoin
         pos = model.rope_positions(len(images), h, w, images.device)
     sat = model.encode_satellite(satellite)
     z, sat = rollout(model, x0, pos, sat, (h // model.patch_size, w // model.patch_size),
-                     steps, pre_steps=pre_steps, perturb=perturb, use_checkpoint=gradient_checkpointing)
+                     steps, pre_steps=pre_steps, perturb=perturb, use_checkpoint=gradient_checkpointing,
+                     match_initial=match_initial)
     pred = model.decode(z, h, w, pos, sat)
     return pred, sat
 
@@ -191,7 +192,8 @@ def save_state(output, model, optimizer, scheduler, step, args, stage):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
                  stage_config=stage, torch_rng=torch.get_rng_state(), python_rng=random.getstate(),
-                 cuda_rng=torch.cuda.get_rng_state_all() if args.device.startswith('cuda') else None)
+                 cuda_rng=torch.cuda.get_rng_state_all() if args.device.startswith('cuda') else None,
+                 matching_init='roma_gp_v1' if model.block.enable_grm else None)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -265,8 +267,9 @@ def main():
     train_loader = DataLoader(train_set, batch_size=None, shuffle=True, num_workers=0)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, num_workers=0)
     model_config = config.get('model', {})
+    grm_config = {**model_config.get('grm', {}), **stage.get('grm', {})}
     model = Terra3RNetwork(enable_grm=model_config.get('enable_grm', False),
-                           grm=model_config.get('grm'))
+                           grm=grm_config)
     load_base(model, args.checkpoint)
     if model.block.enable_grm and model_config.get('roma_checkpoint'):
         model.block.grm.load_roma(model_config['roma_checkpoint'], model_config.get('roma_block_index', 0))
@@ -274,6 +277,10 @@ def main():
         previous = torch.load(args.init, map_location='cpu', weights_only=False)
         weights = {key.replace('block.geom.', 'block.grm.', 1): value
                    for key, value in previous['model'].items()}
+        if model.block.enable_grm and previous.get('matching_init') != 'roma_gp_v1':
+            reset = ('block.grm.uav_projection.', 'block.grm.satellite_projection.',
+                     'block.grm.pos_conv.', 'block.grm.adapter.', 'block.grm.head.')
+            weights = {key: value for key, value in weights.items() if not key.startswith(reset)}
         info = model.load_state_dict(weights, strict=False)
         missing = [key for key in info.missing_keys if not key.startswith('block.grm.')]
         if missing or info.unexpected_keys:
@@ -283,11 +290,11 @@ def main():
     criterion = make_criterion(stage)
     teacher = None
     teacher_device = torch.device(args.teacher_device)
-    hidden_teacher = None
-    if criterion.lambda_hidden:
-        if not model.block.enable_grm:
-            raise ValueError('Hidden distillation requires enable_grm=true')
-        hidden_teacher = RoMaHiddenTeacher(**config['roma_teacher'], device=teacher_device)
+    initializer = None
+    if model.block.enable_grm:
+        initializer = GRMInitializer(**config['roma_teacher'], device=teacher_device)
+    elif criterion.lambda_hidden:
+        raise ValueError('Hidden distillation requires enable_grm=true')
     if stage['loss']['lambda_distill'] > 0:
         teacher = Solv3R.from_pretrained(args.checkpoint, device=str(teacher_device))
         teacher.eval()
@@ -302,6 +309,8 @@ def main():
     start = 0
     if args.resume:
         state = torch.load(args.resume, map_location='cpu', weights_only=False)
+        if model.block.enable_grm and state.get('matching_init') != 'roma_gp_v1':
+            raise ValueError('This checkpoint predates RoMa GP initialization; use --init with a new output directory')
         if state.get('args', {}).get('stage') != args.stage or state.get('stage_config') != stage:
             raise ValueError('Resume stage/config mismatch. Use --init for a new stage.')
         for key in ('steps','frames','stride','accumulate','warmup'):
@@ -331,18 +340,19 @@ def main():
             sample = move(sample, device)
             pre = sample_pre_calls(stage, step / max(args.steps - 1, 1))
             perturb = pre > 0 and random.random() < stage['perturb_probability']
+            match_initial, hidden_target = (initializer(sample, model.block.geo_uav_grid, device,
+                                                       return_teacher=bool(criterion.lambda_hidden))
+                                             if initializer is not None else (None, None))
             with amp():
                 pred, sat = predict(model, sample, stage['differentiable_calls'], pre,
-                                    perturb, args.gradient_checkpointing)
+                                    perturb, args.gradient_checkpointing, match_initial)
                 if stage['loss']['lambda_match'] > 0:
                     attn = sat.get('attention')
                     if attn is None or not attn.requires_grad:
                         raise RuntimeError("L_match enabled but sat_state['attention'] is missing or detached. "
                                            'Return attention.mean(dim=0) from SolverBlock.satellite_step().')
                 target = teacher_predict(teacher, sample, teacher_device, device) if teacher else None
-                hidden_target = None
-                if hidden_teacher is not None:
-                    hidden_target = hidden_teacher(sample, model.block.geo_uav_grid, device)
+                if hidden_target is not None:
                     sat['distill_hidden'] = model.block.grm.hidden_adapter(sat['match_hidden'])
                 losses = criterion(pred, target, sample, sat, hidden_target)
             (losses['total'] / args.accumulate).backward()
@@ -370,11 +380,13 @@ def main():
                     val = move(val, device)
                     with amp():
                         t_val = teacher_predict(teacher, val, teacher_device, device) if teacher else None
-                        hidden_target = (hidden_teacher(val, model.block.geo_uav_grid, device)
-                                         if hidden_teacher is not None else None)
+                        match_initial, hidden_target = (initializer(val, model.block.geo_uav_grid, device,
+                                                                    return_teacher=bool(criterion.lambda_hidden))
+                                                        if initializer is not None else (None, None))
                         for val_pre in stage.get('validation_pre_calls', [0]):
-                            out, sat_val = predict(model, val, stage['differentiable_calls'], pre_steps=val_pre)
-                            if hidden_teacher is not None:
+                            out, sat_val = predict(model, val, stage['differentiable_calls'], pre_steps=val_pre,
+                                                   match_initial=match_initial)
+                            if hidden_target is not None:
                                 sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
                             result = criterion(out, t_val, val, sat_val, hidden_target)
                             values = {key: float(value.detach()) for key, value in result.items()}

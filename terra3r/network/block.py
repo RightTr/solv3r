@@ -108,9 +108,7 @@ class SolverBlock(nn.Module):
         patches = z[:, patch_start_idx:].transpose(1, 2).reshape(views, channels, *patch_grid)
         return F.adaptive_avg_pool2d(patches, self.geo_uav_grid).flatten(2).transpose(1, 2).reshape(-1, channels)
 
-    def initialize_match(self, z, sat_state, patch_grid, patch_start_idx):
-        uav = self.pool_uav(z, patch_grid, patch_start_idx)
-        match = self.grm.initialize(uav, sat_state['static'], sat_state['xy'])
+    def initialize_match(self, match, sat_state):
         attention = match.new_full((1, match.shape[0], sat_state['memory'].shape[0]),
                                    1 / sat_state['memory'].shape[0])
         return {**sat_state, 'match_hidden': match, 'attention': attention,
