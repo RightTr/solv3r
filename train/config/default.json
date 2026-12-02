@@ -49,6 +49,12 @@
     },
     "2": {
       "name": "joint_geography_and_geometry",
+      "train": {
+        "steps": 3000,
+        "lr": 0.00005,
+        "output": "experiments/terra3r_stage2",
+        "gradient_checkpointing": true
+      },
       "differentiable_calls": 8,
       "pre_calls_start": [0, 0],
       "pre_calls_end": [0, 0],
@@ -69,6 +75,12 @@
     },
     "3": {
       "name": "random_depth_stability",
+      "train": {
+        "steps": 3000,
+        "lr": 0.00002,
+        "output": "experiments/terra3r_stage3",
+        "gradient_checkpointing": false
+      },
       "differentiable_calls": 8,
       "pre_calls_start": [0, 8],
       "pre_calls_end": [16, 40],

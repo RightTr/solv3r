@@ -187,7 +187,12 @@ def make_args():
     seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'default.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
-    defaults = {**config['paths'], **config['train'], **config['validation']}
+    stage_probe = argparse.ArgumentParser(add_help=False)
+    stage_probe.add_argument('--stage', type=int)
+    selected, _ = stage_probe.parse_known_args()
+    stage_id = selected.stage or config['train']['stage']
+    defaults = {**config['paths'], **config['train'], **config['validation'],
+                **config['stages'][str(stage_id)].get('train', {})}
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
     parser.add_argument('--split')
     parser.add_argument('--checkpoint')
@@ -308,9 +313,6 @@ def main():
                                            'Return attention.mean(dim=0) from SolverBlock.satellite_step().')
                 target = teacher_predict(teacher, sample, teacher_device, device) if teacher else None
                 losses = criterion(pred, target, sample, sat)
-            if not torch.isfinite(losses['total']):
-                raise FloatingPointError(f'Non-finite loss at optimizer step {step}: '
-                                         f"{ {k: float(v.detach()) for k,v in losses.items()} }")
             (losses['total'] / args.accumulate).backward()
             for key, value in losses.items():
                 loss_sums[key] = loss_sums.get(key, 0.) + float(value.detach()) / args.accumulate

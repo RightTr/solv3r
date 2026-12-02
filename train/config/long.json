@@ -1,0 +1,133 @@
+{
+  "paths": {
+    "split": "train/config/movingdrone_tiles_split.json",
+    "checkpoint": "checkpoints/solv3r.safetensors",
+    "output": "experiments/terra3r_long_stage1"
+  },
+  "train": {
+    "stage": 1,
+    "steps": 10000,
+    "frames": 8,
+    "stride": 8,
+    "image_size": [
+      252,
+      448
+    ],
+    "crop_max_side": 1036,
+    "lr": 0.0001,
+    "warmup": 500,
+    "accumulate": 1,
+    "gradient_checkpointing": false,
+    "device": "cuda",
+    "teacher_device": "cuda:1",
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "seed": 42
+  },
+  "validation": {
+    "validate_every": 500,
+    "val_stride": 24,
+    "val_max_windows": 36
+  },
+  "stages": {
+    "1": {
+      "name": "learn_uav_sat_correspondence",
+      "differentiable_calls": 4,
+      "pre_calls_start": [
+        0,
+        0
+      ],
+      "pre_calls_end": [
+        0,
+        0
+      ],
+      "perturb_probability": 0.0,
+      "validation_pre_calls": [
+        0
+      ],
+      "loss": {
+        "lambda_match": 1.0,
+        "lambda_sat": 0.05,
+        "lambda_geo": 0.0,
+        "lambda_distill": 0.0,
+        "satellite_weights": {
+          "sah": 0.0,
+          "camera_xy": 1.0,
+          "point_xy": 1.0,
+          "point_3d": 0.0
+        }
+      }
+    },
+    "2": {
+      "name": "joint_geography_and_geometry",
+      "train": {
+        "steps": 30000,
+        "lr": 5e-05,
+        "gradient_checkpointing": true,
+        "warmup": 500,
+        "output": "experiments/terra3r_long_stage2"
+      },
+      "differentiable_calls": 8,
+      "pre_calls_start": [
+        0,
+        0
+      ],
+      "pre_calls_end": [
+        0,
+        0
+      ],
+      "perturb_probability": 0.0,
+      "validation_pre_calls": [
+        0
+      ],
+      "loss": {
+        "lambda_match": 1.0,
+        "lambda_sat": 0.05,
+        "lambda_geo": 1.0,
+        "lambda_distill": 0.5,
+        "satellite_weights": {
+          "sah": 0.0,
+          "camera_xy": 1.0,
+          "point_xy": 1.0,
+          "point_3d": 1.0
+        }
+      }
+    },
+    "3": {
+      "name": "random_depth_stability",
+      "train": {
+        "steps": 30000,
+        "lr": 2e-05,
+        "gradient_checkpointing": false,
+        "warmup": 500,
+        "output": "experiments/terra3r_long_stage3"
+      },
+      "differentiable_calls": 8,
+      "pre_calls_start": [
+        0,
+        8
+      ],
+      "pre_calls_end": [
+        16,
+        40
+      ],
+      "perturb_probability": 0.15,
+      "validation_pre_calls": [
+        0,
+        16
+      ],
+      "loss": {
+        "lambda_match": 0.5,
+        "lambda_sat": 0.05,
+        "lambda_geo": 1.0,
+        "lambda_distill": 0.5,
+        "satellite_weights": {
+          "sah": 0.0,
+          "camera_xy": 1.0,
+          "point_xy": 1.0,
+          "point_3d": 1.0
+        }
+      }
+    }
+  }
+}
