@@ -13,7 +13,7 @@ class GRMInitializer:
         self.std = torch.tensor([.229, .224, .225], device=self.device).view(1, 3, 1, 1)
 
     @torch.no_grad()
-    def __call__(self, sample, output_device, return_teacher=False):
+    def __call__(self, sample, output_device):
         images = sample['rgb'].to(self.device).float()
         satellite = sample['satellite'][None].to(self.device).float()
         h, w = satellite.shape[-2:]
@@ -26,5 +26,4 @@ class GRMInitializer:
             for image in images.split(1):
                 hidden = self.model.match_with_target(image, target)
                 initial.append(hidden.squeeze(0))
-        match = torch.cat(initial, dim=0).to(output_device)
-        return match, match if return_teacher else None
+        return torch.cat(initial, dim=0).to(output_device)

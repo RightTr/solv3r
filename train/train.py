@@ -129,6 +129,21 @@ def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpoin
     return pred, sat
 
 
+def scene_loss(model, sample, stage, criterion, match_initial, teacher_output,
+               pre_steps=0, perturb=False, gradient_checkpointing=False):
+    pred, sat = predict(model, sample, stage['differentiable_calls'], pre_steps, perturb,
+                        gradient_checkpointing, match_initial,
+                        stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
+                        capture_spatial=bool(criterion.lambda_spatial))
+    if criterion.lambda_hidden:
+        sat['distill_hidden'] = model.block.grm.hidden_adapter(sat['match_hidden'])
+    spatial = (spatial_loss(model.block.grm.read, sat['read_query'], sat['read_satellite'],
+                            sat['xy'], sample, patch_size=model.patch_size)
+               if criterion.lambda_spatial else None)
+    losses = criterion(pred, teacher_output, sample, sat, match_initial, spatial)
+    return pred, sat, losses
+
+
 def move(sample, device):
     return {key: value.to(device) if torch.is_tensor(value) else value for key, value in sample.items()}
 
@@ -328,21 +343,11 @@ def main():
             sample = move(sample, device)
             pre = sample_pre_calls(stage, step / max(args.steps - 1, 1))
             perturb = pre > 0 and random.random() < stage['perturb_probability']
-            match_initial, hidden_target = (initializer(sample, device,
-                                                       return_teacher=bool(criterion.lambda_hidden))
-                                             if initializer is not None else (None, None))
+            match_initial = initializer(sample, device) if initializer is not None else None
             with amp():
-                pred, sat = predict(model, sample, stage['differentiable_calls'], pre,
-                                    perturb, args.gradient_checkpointing, match_initial,
-                                    stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
-                                    capture_spatial=bool(criterion.lambda_spatial))
                 target = teacher_predict(teacher, sample, teacher_device, device) if teacher else None
-                if hidden_target is not None:
-                    sat['distill_hidden'] = model.block.grm.hidden_adapter(sat['match_hidden'])
-                spatial = (spatial_loss(model.block.grm.read, sat['read_query'], sat['read_satellite'],
-                                        sat['xy'], sample, patch_size=model.patch_size)
-                           if criterion.lambda_spatial else None)
-                losses = criterion(pred, target, sample, sat, hidden_target, spatial)
+                pred, sat, losses = scene_loss(model, sample, stage, criterion, match_initial, target,
+                                                pre, perturb, args.gradient_checkpointing)
             (losses['total'] / args.accumulate).backward()
             for key, value in losses.items():
                 loss_sums[key] = loss_sums.get(key, 0.) + float(value.detach()) / args.accumulate
@@ -368,21 +373,10 @@ def main():
                     val = move(val, device)
                     with amp():
                         t_val = teacher_predict(teacher, val, teacher_device, device) if teacher else None
-                        match_initial, hidden_target = (initializer(val, device,
-                                                                    return_teacher=bool(criterion.lambda_hidden))
-                                                        if initializer is not None else (None, None))
+                        match_initial = initializer(val, device) if initializer is not None else None
                         for val_pre in stage.get('validation_pre_calls', [0]):
-                            out, sat_val = predict(model, val, stage['differentiable_calls'], pre_steps=val_pre,
-                                                   match_initial=match_initial,
-                                                   mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
-                                                   capture_spatial=bool(criterion.lambda_spatial))
-                            if hidden_target is not None:
-                                sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
-                            spatial = (spatial_loss(model.block.grm.read, sat_val['read_query'],
-                                                    sat_val['read_satellite'], sat_val['xy'], val,
-                                                    patch_size=model.patch_size)
-                                       if criterion.lambda_spatial else None)
-                            result = criterion(out, t_val, val, sat_val, hidden_target, spatial)
+                            out, sat_val, result = scene_loss(model, val, stage, criterion, match_initial,
+                                                              t_val, pre_steps=val_pre)
                             values = {key: float(value.detach()) for key, value in result.items()}
                             values.update(geographic_errors(out, val))
                             records.append((int(val_pre), values))

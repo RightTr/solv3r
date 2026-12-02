@@ -6,11 +6,15 @@ cd "$script_dir/.."
 python_cmd="${PYTHON:-/home/pi/miniconda3/envs/loger/bin/python}"
 config="$script_dir/config/long.json"
 
+stage_output() {
+  "$python_cmd" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["stages"][sys.argv[2]].get("train",{}).get("output",c["paths"]["output"]))' "$config" "$1"
+}
+
 run_stage() {
   local stage="$1"
   shift
   local output
-  output="$("$python_cmd" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["stages"][sys.argv[2]].get("train",{}).get("output",c["paths"]["output"]))' "$config" "$stage")"
+  output="$(stage_output "$stage")"
   local checkpoint_arg=()
   local arg next_is_output=false
   local explicit_checkpoint=false
@@ -33,7 +37,7 @@ run_stage() {
     checkpoint_arg=(--resume "$output/latest.pt")
   elif (( stage > 1 )); then
     local previous
-    previous="$("$python_cmd" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["stages"][sys.argv[2]].get("train",{}).get("output",c["paths"]["output"]))' "$config" "$((stage - 1))")"
+    previous="$(stage_output "$((stage - 1))")"
     checkpoint_arg=(--init "$previous/latest.pt")
   fi
   "$python_cmd" -m train.train --config "$config" --stage "$stage" "${checkpoint_arg[@]}" "$@"
