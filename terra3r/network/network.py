@@ -11,12 +11,15 @@ from .block import SolverBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
+from .satellite_enc import SatelliteEnc
+from .sah import SatelliteAlignmentHead, project_to_satellite
+from .cameras import pose_enc_to_extri_intri
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
 
 
-class Solv3RNetwork(nn.Module):
+class Terra3RNetwork(nn.Module):
     """Every view is a token sequence [camera token, 4 register tokens, patch tokens] of width C.
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
@@ -27,7 +30,7 @@ class Solv3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8):
+                 head_heads=6, decode_chunk_size=8, uav_grid=(8, 8), satellite_grid=(16, 16)):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -35,11 +38,13 @@ class Solv3RNetwork(nn.Module):
         self.decode_chunk_size = decode_chunk_size
 
         self.encoder = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
+        self.embed_dim = embed_dim
         self.rope = RotaryPositionEmbedding2D(frequency=100)
         self.position_getter = PositionGetter()
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
-        self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
+        self.block = SolverBlock(embed_dim, num_heads, rope=self.rope,
+                                 uav_grid=uav_grid)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -47,11 +52,24 @@ class Solv3RNetwork(nn.Module):
         self.camera_head = CameraHead(head_dim, head_dim, pose_dim=9)
         self.register_buffer("_mean", torch.FloatTensor(_RESNET_MEAN).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("_std", torch.FloatTensor(_RESNET_STD).view(1, 3, 1, 1), persistent=False)
+        self.encoder.requires_grad_(False)
+        self.camera_token.requires_grad_(False)
+        self.register_token.requires_grad_(False)
+        self.ray_head.requires_grad_(False)
+        self.depth_head.requires_grad_(False)
+        self.camera_head.requires_grad_(False)
+        self.satellite_encoder = SatelliteEnc(
+            patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens,
+            grid_size=satellite_grid)
+        self.sah = SatelliteAlignmentHead(embed_dim=embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder((images - self._mean) / self._std)
+
+    def encode_satellite(self, images):
+        return self.satellite_encoder(images)
 
     def view_tokens(self, S, reference_first=True):
         """Camera and register tokens (S, 5, C). With reference_first, view 0 takes the reference camera token."""
@@ -70,7 +88,7 @@ class Solv3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     # ------------------------------------------------------------------ outputs
-    def decode(self, z, H, W, pos):
+    def decode(self, z, H, W, pos, sat_state):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
         world_points_conf, pose_enc (S, 9). The heads run per view, in chunks of decode_chunk_size views."""
         S = z.shape[0]
@@ -87,13 +105,20 @@ class Solv3RNetwork(nn.Module):
         depth, conf = torch.split(cat(depth).movedim(1, -1).contiguous(), [1, 1], dim=-1)
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
+        world_points = rays[..., 3:6] + rays[..., :3] * depth
+        pose_enc = self.camera_head(cat(cam_tokens))
+        geo = self.sah(z, sat_state)
         return {
-            "world_points": rays[..., 3:6] + rays[..., :3] * depth,         # ray origin + direction x depth
+            "world_points": world_points,         # ray origin + direction x depth
             "world_points_conf": conf,
             "depth": depth,
             "depth_conf": conf,
             "rays": rays,
-            "pose_enc": self.camera_head(cat(cam_tokens)),
+            "pose_enc": pose_enc,
+            "geo_state": geo,
+            "phi_steps": geo["phi_steps"],
+            "camera_sat_uv": project_to_satellite(pose_enc_to_extri_intri(pose_enc.float())[0][:, :3, 3], geo["phi"]),
+            "pointmap_sat_uv": project_to_satellite(world_points, geo["phi"]),
         }
 
     def decode_cameras(self, z, pos):

@@ -19,12 +19,14 @@ dependencies = [
     "opencv-python",
     "pillow",
     "scipy",
+    "tqdm",
 ]
 
 [project.optional-dependencies]
 eval = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@f59bb18259ab446a7585c4f47731a77cfdefa426"]
 demo = ["gradio>=6"]
 movingdrone = ["rasterio"]
+dvlt-loss = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
 
 [project.urls]
 Homepage = "https://ubc-vision.github.io/solv3r/"

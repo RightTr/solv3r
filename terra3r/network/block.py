@@ -57,7 +57,8 @@ class SolverBlock(nn.Module):
     across all views, and the result is rescaled to a fixed RMS. There is no step index.
     """
 
-    def __init__(self, dim=768, num_heads=12, mlp_ratio=4.0, rope=None):
+    def __init__(self, dim=768, num_heads=12, mlp_ratio=4.0, rope=None,
+                 uav_grid=(8, 8)):
         super().__init__()
         self.frame_attn = GatedAttentionBlock(dim, num_heads, mlp_ratio, rope=rope)
         self.global_attn = GatedAttentionBlock(dim, num_heads, mlp_ratio)
@@ -66,6 +67,20 @@ class SolverBlock(nn.Module):
         self.inj_norm = nn.LayerNorm(dim, elementwise_affine=False)
         self.inj = nn.Linear(dim, dim)
         self.register_buffer("target_rms", torch.ones(4))
+        self.requires_grad_(False)
+        self.geo_heads = num_heads
+        self.geo_head_dim = dim // num_heads
+        self.geo_uav_grid = tuple(uav_grid)
+        self.geo_uav_norm = nn.LayerNorm(dim)
+        self.geo_satellite_norm = nn.LayerNorm(dim)
+        self.geo_query = nn.Linear(dim, dim)
+        self.geo_key = nn.Linear(dim, dim)
+        self.geo_value = nn.Linear(dim, dim)
+        self.geo_write_value = nn.Linear(dim, dim)
+        self.geo_memory_gate = nn.Linear(2 * dim, dim)
+        nn.init.constant_(self.geo_memory_gate.bias, -4.)
+        self.geo_feedback = nn.Linear(dim, dim)
+        self.geo_feedback_gate = nn.Parameter(torch.tensor(1e-3))
 
     def _frame(self, z, x0, pos):
         return self.frame_attn(z + self.inj(self.inj_norm(x0)), self.g_frame, pos)
@@ -73,12 +88,13 @@ class SolverBlock(nn.Module):
     def _rescale(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
-    def forward(self, z, x0, pos):
+    def forward(self, z, x0, pos, sat_state, patch_grid, patch_start_idx):
         S, P, C = z.shape
         y = self._frame(z, x0, pos)
         y = self.global_attn(y.reshape(1, S * P, C), self.g_global)
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
-        return self._rescale(y, rms).reshape(S, P, C)
+        z = self._rescale(y, rms).reshape(S, P, C)
+        return self.satellite_step(z, sat_state, patch_grid, patch_start_idx)
 
     def cache(self, z, x0, pos):
         """Global-attention keys / values of held views and their contribution to the state scale."""
@@ -97,3 +113,31 @@ class SolverBlock(nn.Module):
                              attn_fn=lambda x: _attn_with_cache(attn, x, cache["k"], cache["v"])).reshape(S, P, C)
         sum_sq = cache["sum_sq"] + y.float().pow(2).sum()
         return self._rescale(y, (sum_sq / (cache["numel"] + y.numel())).clamp_min(1e-12).sqrt())
+
+
+    def satellite_step(self, z, sat_state, patch_grid, patch_start_idx):
+        views, _, channels = z.shape
+        height, width = patch_grid
+        patches = z[:, patch_start_idx:].transpose(1, 2).reshape(views, channels, height, width)
+        pooled = F.adaptive_avg_pool2d(patches, self.geo_uav_grid)
+        pooled = pooled.flatten(2).transpose(1, 2).reshape(-1, channels)
+        uav = self.geo_uav_norm(pooled)
+        memory = sat_state["memory"]
+        satellite = self.geo_satellite_norm(sat_state["static"] + memory)
+        q = self.geo_query(uav).reshape(-1, self.geo_heads, self.geo_head_dim).transpose(0, 1)
+        k = self.geo_key(satellite).reshape(-1, self.geo_heads, self.geo_head_dim).transpose(0, 1)
+        v = self.geo_value(satellite).reshape(-1, self.geo_heads, self.geo_head_dim).transpose(0, 1)
+        attention = (q.float() @ k.float().transpose(-1, -2) / self.geo_head_dim ** .5).softmax(dim=-1)
+        evidence = (attention.to(v.dtype) @ v).transpose(0, 1).reshape(-1, self.geo_heads * self.geo_head_dim)
+        weights = attention.mean(dim=0)
+        uav_values = self.geo_write_value(uav)
+        update = (weights.transpose(0, 1) @ uav_values.float()) / weights.sum(dim=0)[:, None].clamp_min(1e-6)
+        update = update.to(memory.dtype)
+        gate = torch.sigmoid(self.geo_memory_gate(torch.cat((memory, update), dim=-1)))
+        next_memory = memory + gate * update
+        feedback = self.geo_feedback(evidence).reshape(views, *self.geo_uav_grid, channels).permute(0, 3, 1, 2)
+        feedback = F.interpolate(feedback, size=(height, width), mode="bilinear", align_corners=False)
+        feedback = feedback.flatten(2).transpose(1, 2)
+        z = torch.cat((z[:, :patch_start_idx], z[:, patch_start_idx:] + self.geo_feedback_gate * feedback), dim=1)
+        next_state = {**sat_state, "memory": next_memory, "attention": attention}
+        return z, next_state
