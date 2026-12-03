@@ -6,6 +6,8 @@ Run from the repository root, for example:
 import argparse
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -14,11 +16,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
 from dataloader import TerraDataset
 from roma import GRMInitializer
 from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
+from eval.terra_ablation import PooledSatelliteAlignmentHead
 from train.train import geographic_errors, move, scale_metrics
 
 
@@ -53,7 +57,7 @@ def summarize(memory, static):
         if current.norm() == 0 or previous.norm() == 0:
             directions.append(None)
         else:
-            directions.append(float(F.cosine_similarity(current.flatten(), previous.flatten(), dim=0)))
+            directions.append(float(F.cosine_similarity(current.flatten(), previous.flatten(), dim=0).clamp(-1, 1)))
     return {'update_over_static': (update.flatten(1).norm(dim=1) / scale).tolist(),
             'memory_over_static': (memory[1:].flatten(1).norm(dim=1) / scale).tolist(),
             'update_cosine': directions}
@@ -83,6 +87,58 @@ def gt_footprint(sample):
     return xy[valid].float().cpu().numpy()
 
 
+def satellite_variant(sample, condition, wrong_dop):
+    if condition == 'correct':
+        return sample
+    result = dict(sample)
+    satellite = sample['satellite']
+    height, width = satellite.shape[-2:]
+    if condition == 'wrong':
+        with Image.open(wrong_dop) as image:
+            if image.width < width or image.height < height:
+                raise ValueError('Wrong DOP is smaller than the correct satellite crop')
+            left, top = (image.width - width) // 2, (image.height - height) // 2
+            crop = np.array(image.crop((left, top, left + width, top + height)).convert('RGB'), copy=True)
+        result['satellite'] = torch.from_numpy(crop).permute(2, 0, 1).float() / 255
+    else:
+        patch = 14
+        if height % patch or width % patch:
+            raise ValueError('Satellite crop must be divisible into 14-pixel patches')
+        rows, cols = height // patch, width // patch
+        tiles = satellite.reshape(3, rows, patch, cols, patch).permute(1, 3, 0, 2, 4)
+        order = torch.from_numpy(np.random.default_rng(42).permutation(rows * cols))
+        result['satellite'] = tiles.reshape(rows * cols, 3, patch, patch)[order].reshape(
+            rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape(3, height, width).contiguous()
+    return result
+
+
+def save_ablation(root):
+    conditions = ('correct', 'wrong', 'shuffled')
+    records = {name: json.loads((root / name / 'summary.json').read_text()) for name in conditions}
+    first = records['correct']
+    summary = {'checkpoint': first['checkpoint'], 'checkpoint_step': first['checkpoint_step'],
+               'sequence': first['sequence'], 'frame_ids': first['frame_ids'],
+               'alignment': 'direct SAH, no GT fit', 'conditions': records}
+    (root / 'summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False) + '\n')
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
+    for name in conditions:
+        record = records[name]
+        memory = record['metrics']['memory_over_static']
+        axes[0].plot(range(1, len(memory) + 1), memory, marker='o', label=name)
+        compare = record['fixed_final_uav_memory_comparison']
+        steps = sorted(int(step) for step in compare)
+        axes[1].plot(steps, [compare[str(step)]['camera_xy_error_m'] for step in steps],
+                     marker='o', label=name)
+    axes[0].set(xlabel='Solver call', ylabel='||Memory|| / ||Static||', title='Memory accumulation')
+    axes[1].set(xlabel='Memory from call', ylabel='Camera XY error (m)',
+                title='Fixed final UAV state, swapped Memory')
+    for ax in axes:
+        ax.grid(alpha=.3)
+        ax.legend()
+    fig.savefig(root / 'ablation.png', dpi=160)
+    plt.close(fig)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoint', required=True)
@@ -93,34 +149,35 @@ def main():
     p.add_argument('--calls', type=int, default=16)
     p.add_argument('--device', default='cuda')
     p.add_argument('--out', default='experiments/memory_diagnostic')
+    p.add_argument('--condition', choices=('correct', 'wrong', 'shuffled', 'all'), default='correct')
+    p.add_argument('--wrong-dop', default='/mnt/Data/RIght/MovingDrone_Tiles/airport10/tile04/dop.jpg')
     p.add_argument('--view', type=int, default=0)
     p.add_argument('--patch-y', type=int, default=0)
     p.add_argument('--patch-x', type=int, default=0)
     args = p.parse_args()
+    if args.condition == 'all':
+        root = Path(args.out)
+        root.mkdir(parents=True, exist_ok=True)
+        for name in ('correct', 'wrong', 'shuffled'):
+            subprocess.run([sys.executable, '-m', 'eval.terra_memory', *sys.argv[1:],
+                            '--condition', name, '--out', str(root / name)], check=True)
+        save_ablation(root)
+        print(f'Saved satellite-memory ablation to {root}')
+        return
     config = json.loads(Path(args.config).read_text())
     device = torch.device(args.device)
     data = TerraDataset([args.sequence], frames=8, stride=1, frame_step=args.frame_step,
                         image_size=config['train']['image_size'], crop_max_side=config['train']['crop_max_side'])
     index = next(i for i, (_, ids) in enumerate(data.dataset.index) if ids[0] == args.start_frame)
-    sample_cpu = data[index]
+    sample_cpu = satellite_variant(data[index], args.condition, args.wrong_dop)
     sample = move(sample_cpu, device)
     mc = config['model']
     model = Terra3RNetwork(enable_grm=True, grm={**mc['grm'], **config['stages']['2'].get('grm', {})})
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     weights = {key.replace('block.geom.', 'block.grm.', 1): value for key, value in checkpoint['model'].items()}
-    weights.pop('sah.pool_query', None)
-    obsolete = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
-                'sah.memory_write.', 'sah.memory_gate')
-    weights = {key: value for key, value in weights.items() if not key.startswith(obsolete)}
-    if 'sah.recurrent_delta_head.weight' in weights:
-        weights.pop('sah.recurrent_delta_head.weight')
-        weights.pop('sah.recurrent_delta_head.bias')
-    info = model.load_state_dict(weights, strict=False)
-    new_history = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
-                   'sah.memory_write.', 'sah.memory_gate', 'sah.recurrent_delta_head.')
-    missing = [key for key in info.missing_keys if not key.startswith(new_history)]
-    if missing or info.unexpected_keys:
-        raise RuntimeError(f'Checkpoint incompatible with this architecture: missing={missing}, unexpected={info.unexpected_keys}')
+    if 'sah.pool_query' in weights:
+        model.sah = PooledSatelliteAlignmentHead(embed_dim=model.embed_dim)
+    model.load_state_dict(weights, strict=True)
     model = model.to(device).eval()
     initializer = GRMInitializer(**config['roma_teacher'], device=device)
     output = Path(args.out); output.mkdir(parents=True, exist_ok=True)
@@ -142,6 +199,7 @@ def main():
         static = sat['static'].float().cpu()
         grid = sat['grid_size']
         torch.save({'memory': memory, 'static': static, 'grid_size': grid,
+                    'condition': args.condition,
                     'satellite': sample_cpu['satellite'], 'frame_ids': sample_cpu['frame_ids'],
                     'satellite_bounds': sample_cpu['satellite_bounds'],
                     'checkpoint': args.checkpoint, 'checkpoint_step': checkpoint.get('step')},
@@ -190,6 +248,9 @@ def main():
     axes[1].set_title('Final-call read attention (head mean)'); axes[1].axis('off')
     fig.savefig(output / 'read_attention.png', dpi=150); plt.close(fig)
     summary = {'checkpoint': args.checkpoint, 'checkpoint_step': checkpoint.get('step'),
+               'condition': args.condition,
+               'wrong_dop': args.wrong_dop if args.condition == 'wrong' else None,
+               'shuffle_seed': 42 if args.condition == 'shuffled' else None,
                'sequence': args.sequence, 'frame_ids': sample_cpu['frame_ids'].tolist(),
                'grid_size': list(grid), 'memory_update_enabled': model.block.grm.memory_update,
                'metrics': metrics, 'fixed_final_uav_memory_comparison': comparisons,
