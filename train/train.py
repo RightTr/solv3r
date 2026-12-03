@@ -296,14 +296,17 @@ def main(args_stage_config=None, model_setup=None, train_mode=None):
             weights = {key: value for key, value in weights.items()
                        if key in expected and value.shape == expected[key].shape}
         # Older SAH checkpoints used a satellite pooling query.
-        weights.pop('sah.pool_query', None)
+        obsolete = ('sah.pool_query', 'sah.history_slots', 'sah.history_read.',
+                    'sah.history_modulation.', 'sah.memory_write.', 'sah.memory_gate')
+        weights = {key: value for key, value in weights.items() if not key.startswith(obsolete)}
+        if 'sah.recurrent_delta_head.weight' in weights:
+            weights.pop('sah.recurrent_delta_head.weight')
+            weights.pop('sah.recurrent_delta_head.bias')
         info = model.load_state_dict(weights, strict=False)
         missing = [key for key in info.missing_keys
                    if not key.startswith(('block.grm.', 'sah.cross_attn.',
                                           'sah.query_norm.', 'sah.satellite_norm.',
-                                          'sah.history_slots', 'sah.history_read.',
-                                          'sah.history_modulation.', 'sah.memory_write.',
-                                          'sah.memory_gate', 'sah.recurrent_delta_head.'))]
+                                          'sah.recurrent_delta_head.'))]
         if missing or info.unexpected_keys:
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}')
     if model_setup is not None:

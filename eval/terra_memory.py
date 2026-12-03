@@ -109,6 +109,12 @@ def main():
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     weights = {key.replace('block.geom.', 'block.grm.', 1): value for key, value in checkpoint['model'].items()}
     weights.pop('sah.pool_query', None)
+    obsolete = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
+                'sah.memory_write.', 'sah.memory_gate')
+    weights = {key: value for key, value in weights.items() if not key.startswith(obsolete)}
+    if 'sah.recurrent_delta_head.weight' in weights:
+        weights.pop('sah.recurrent_delta_head.weight')
+        weights.pop('sah.recurrent_delta_head.bias')
     info = model.load_state_dict(weights, strict=False)
     new_history = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
                    'sah.memory_write.', 'sah.memory_gate', 'sah.recurrent_delta_head.')

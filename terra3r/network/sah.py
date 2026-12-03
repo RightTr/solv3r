@@ -34,21 +34,15 @@ class SatelliteAlignmentHead(nn.Module):
                                             nn.Linear(hidden_dim, hidden_dim))
         self.blocks = nn.ModuleList([Block(hidden_dim, num_heads, qk_norm=True) for _ in range(depth)])
         self.norm = nn.LayerNorm(hidden_dim)
-        self.history_slots = nn.Parameter(torch.randn(8, hidden_dim) * .02)
-        self.history_read = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
-        self.history_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden_dim, hidden_dim * 3))
-        nn.init.zeros_(self.history_modulation[-1].weight)
-        nn.init.zeros_(self.history_modulation[-1].bias)
-        self.memory_write = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
-        self.memory_gate = nn.Parameter(torch.zeros(()))
-        self.recurrent_delta_head = nn.Linear(hidden_dim, 4)
-        nn.init.zeros_(self.recurrent_delta_head.weight)
-        nn.init.zeros_(self.recurrent_delta_head.bias)
+        self.recurrent_delta_head = nn.Sequential(nn.Linear(hidden_dim * 2, hidden_dim),
+                                                  nn.GELU(), nn.Linear(hidden_dim, 4))
+        nn.init.zeros_(self.recurrent_delta_head[-1].weight)
+        nn.init.zeros_(self.recurrent_delta_head[-1].bias)
         self.delta_head = nn.Linear(hidden_dim, 8)
         nn.init.normal_(self.delta_head.weight, std=1e-4)
         nn.init.zeros_(self.delta_head.bias)
 
-    def _refine(self, z, sat_state, initial_phi=None, history=None, recurrent=False):
+    def _refine(self, z, sat_state, initial_phi=None, recurrent=False, new_observation_mask=None):
         uav = self.uav_projection(z[:, 0])
         satellite = self.satellite_projection(sat_state["static"] + sat_state["memory"])
         satellite = self.satellite_norm(satellite).unsqueeze(0)
@@ -58,11 +52,6 @@ class SatelliteAlignmentHead(nn.Module):
         for _ in range(self.refine_steps):
             phi_embedding = self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
             query = uav + phi_embedding
-            if history is not None:
-                context, _ = self.history_read(query.unsqueeze(0), history.unsqueeze(0),
-                                               history.unsqueeze(0), need_weights=False)
-                shift, scale, gate = self.history_modulation(context[0] + phi_embedding).chunk(3, dim=-1)
-                query = query + torch.tanh(gate) * ((1 + scale) * self.query_norm(query) + shift)
             context, _ = self.cross_attn(self.query_norm(query).unsqueeze(0), satellite, satellite,
                                          need_weights=False)
             h = query.unsqueeze(0) + context
@@ -71,7 +60,9 @@ class SatelliteAlignmentHead(nn.Module):
             summary = self.norm(h.mean(dim=1)[0])
             if recurrent:
                 # Per-window total bounds: yaw 0.1 rad, log scale 0.1, UV 0.05.
-                delta = torch.tanh(self.recurrent_delta_head(summary).float())
+                new_h = h if new_observation_mask is None else h[:, new_observation_mask]
+                new_summary = self.norm(new_h.mean(dim=1)[0])
+                delta = torch.tanh(self.recurrent_delta_head(torch.cat((summary, new_summary))).float())
                 delta = delta * delta.new_tensor((.1, .1, .05, .05)) / self.refine_steps
                 yaw = raw[3:5]
                 cos, sin = delta[0].cos(), delta[0].sin()
@@ -95,8 +86,8 @@ class SatelliteAlignmentHead(nn.Module):
     def stream(self, z, sat_state, state=None, new_observation_mask=None):
         """Update one alignment in a shared geometry frame and fixed satellite crop.
 
-        Mask out held or duplicate views when writing memory. If there are no new
-        views, the caller should retain its existing state without calling stream.
+        The recurrent readout uses both all views and the marked new views.
+        Geometry and the previous phi must use the same coordinate frame.
         """
         if new_observation_mask is not None and not new_observation_mask.any():
             if state is None:
@@ -106,13 +97,11 @@ class SatelliteAlignmentHead(nn.Module):
                     "raw_phi_steps": phi.expand(self.refine_steps, -1), "gravity": phi[:3],
                     "yaw_vector": phi[3:5], "log_scale": phi[5], "scale": phi[5].exp(),
                     "translation": phi[6:8]}, state
-        history = self.history_slots if state is None else state["history"]
         initial_phi = None if state is None else state["phi"]
-        output, h = self._refine(z, sat_state, initial_phi, history, recurrent=state is not None)
-        evidence = h if new_observation_mask is None else h[:, new_observation_mask]
-        update, _ = self.memory_write(history.unsqueeze(0), evidence, evidence, need_weights=False)
-        next_state = {"phi": output["phi"], "history": history + self.memory_gate * update[0]}
-        return output, next_state
+        output, _ = self._refine(z, sat_state, initial_phi, recurrent=state is not None,
+                                 new_observation_mask=new_observation_mask)
+        return output, {"phi": output["phi"]}
+
 
 
 def satellite_axes(phi):
@@ -128,6 +117,19 @@ def satellite_axes(phi):
     x_axis = cos * a + sin * b
     y_axis = sin * a - cos * b
     return phi, gravity, x_axis, y_axis
+
+
+def transform_alignment(phi, scale, rotation, translation):
+    """Express phi in a frame where canonical points = scale * local @ rotation + translation."""
+    phi, gravity, x_axis, y_axis = satellite_axes(phi)
+    gravity_local = rotation @ gravity
+    x_local = rotation @ x_axis
+    template = torch.cat((gravity_local, phi.new_tensor((1., 0.)), phi[5:]))
+    _, _, basis_x, basis_y = satellite_axes(template)
+    yaw = torch.stack(((x_local * basis_x).sum(), -(x_local * basis_y).sum()))
+    offset = phi[5].exp() * torch.stack(((translation * x_axis).sum(),
+                                         (translation * y_axis).sum()))
+    return torch.cat((gravity_local, yaw, (phi[5] + scale.log()).reshape(1), phi[6:8] + offset))
 
 
 def project_to_satellite(points, phi):

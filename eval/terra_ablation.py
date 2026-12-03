@@ -1,4 +1,4 @@
-"""Visualize Terra3R solver-call ablations on one MovingDrone validation window.
+"""Visualize offline or incremental Terra3R reconstruction on one UAV sequence.
 
 Example:
   python eval/terra_ablation.py --device cuda:0
@@ -16,11 +16,35 @@ import torch
 from dataloader import TerraDataset
 from terra3r.network import Terra3RNetwork
 from terra3r.network.sah import satellite_uv_to_xy
+from roma import GRMInitializer
 from train.train import move, predict
+
+
+def subset_frames(sample, count):
+    per_frame = ("rgb", "depth", "K", "poses", "absolute_poses", "frame_ids", "timestamps")
+    return {key: value[:count] if key in per_frame else value for key, value in sample.items()}
+
+
+def evaluate_prefixes(model, matching, sample, calls, mode, step):
+    """Incremental re-solves growing prefixes; no hidden state is carried between prefixes."""
+    frames = len(sample["rgb"])
+    per_frame_tokens = matching.shape[0] // frames
+    counts = [frames] if mode == "offline" else list(range(step, frames, step)) + [frames]
+    results = []
+    for count in counts:
+        window = subset_frames(sample, count)
+        prediction, _ = predict(model, window, steps=calls,
+                                match_initial=matching[:count * per_frame_tokens])
+        results.append((count, prediction))
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("offline", "incremental", "streaming"), default="offline")
+    parser.add_argument("--config", default="train/config/long_16.json")
+    parser.add_argument("--frames", type=int, default=8)
+    parser.add_argument("--incremental-step", type=int, default=1)
     parser.add_argument("--split", default="train/config/movingdrone_tiles_split.json")
     parser.add_argument("--sequence", default="/mnt/Data/RIght/MovingDrone_Tiles/rural1/tile01")
     parser.add_argument("--start-frame", type=int, default=120)
@@ -30,12 +54,18 @@ def main():
     parser.add_argument("--calls", type=int, nargs="+", default=[4, 8, 16])
     parser.add_argument("--out", default="experiments/terra3r_stage3/val_visualization/rural1_tile01")
     args = parser.parse_args()
-
+    if args.mode == "streaming":
+        raise SystemExit("Streaming mode is reserved and has not been implemented.")
+    if args.frames < 1 or args.incremental_step < 1:
+        parser.error("--frames and --incremental-step must be positive")
+    config = json.loads(Path(args.config).read_text())
     split = json.loads(Path(args.split).read_text())
     if args.sequence not in split["val"]:
         raise ValueError(f"Sequence must be in the validation split: {args.sequence}")
     # stride=1 selects the requested start frame exactly; this window mirrors the LoGeR rural1 example.
-    dataset = TerraDataset([args.sequence], frames=8, stride=1, frame_step=args.frame_step)
+    dataset = TerraDataset([args.sequence], frames=args.frames, stride=1, frame_step=args.frame_step,
+                           image_size=config["train"]["image_size"],
+                           crop_max_side=config["train"]["crop_max_side"])
     start = next((i for i, (_, ids) in enumerate(dataset.dataset.index)
                   if ids[0] == args.start_frame), None)
     if start is None:
@@ -44,8 +74,26 @@ def main():
     device = torch.device(args.device)
     sample = move(sample_cpu, device)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    model = Terra3RNetwork().to(device).eval()
-    model.load_state_dict(checkpoint["model"], strict=True)
+    model_config = config["model"]
+    grm = {**model_config["grm"], **config["stages"]["2"].get("grm", {})}
+    model = Terra3RNetwork(enable_grm=True, grm=grm)
+    weights = {key.replace("block.geom.", "block.grm.", 1): value
+               for key, value in checkpoint["model"].items()}
+    weights.pop("sah.pool_query", None)
+    obsolete = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
+                'sah.memory_write.', 'sah.memory_gate')
+    weights = {key: value for key, value in weights.items() if not key.startswith(obsolete)}
+    if 'sah.recurrent_delta_head.weight' in weights:
+        weights.pop('sah.recurrent_delta_head.weight')
+        weights.pop('sah.recurrent_delta_head.bias')
+    info = model.load_state_dict(weights, strict=False)
+    history = ("sah.history_slots", "sah.history_read.", "sah.history_modulation.",
+               "sah.memory_write.", "sah.memory_gate", "sah.recurrent_delta_head.")
+    missing = [key for key in info.missing_keys if not key.startswith(history)]
+    if missing or info.unexpected_keys:
+        raise RuntimeError(f"Checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}")
+    model = model.to(device).eval()
+    initializer = GRMInitializer(**config["roma_teacher"], device=device)
     output = Path(args.out)
     output.mkdir(parents=True, exist_ok=True)
 
@@ -64,8 +112,15 @@ def main():
                                 constrained_layout=True)
     autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
     with torch.no_grad(), autocast:
+        matching = initializer(sample, device)
         for axis, calls, color in zip(axes[0], args.calls, colors):
-            prediction, _ = predict(model, sample, steps=calls)
+            prefix_results = evaluate_prefixes(model, matching, sample, calls, args.mode, args.incremental_step)
+            prediction = prefix_results[-1][1]
+            prefix_metrics = []
+            for count, result in prefix_results:
+                prefix_xy = satellite_uv_to_xy(result["camera_sat_uv"].float(), bounds)
+                prefix_error = (prefix_xy - gt_xy[:count]).norm(dim=-1)
+                prefix_metrics.append({"frames": count, "camera_error_mean_m": float(prefix_error.mean())})
             camera_xy = satellite_uv_to_xy(prediction["camera_sat_uv"].float(), bounds).cpu().numpy()
             error = np.linalg.norm(camera_xy - gt_xy.cpu().numpy(), axis=-1)
             point_xy = satellite_uv_to_xy(prediction["pointmap_sat_uv"].float(), bounds).cpu().numpy()
@@ -73,6 +128,10 @@ def main():
             # Subsample dense point projections so the map stays readable.
             point_xy = point_xy[:, ::8, ::8].reshape(-1, 2)
             point_rgb = point_rgb[:, ::8, ::8].reshape(-1, 3)
+            point_xy = np.column_stack(((point_xy[:, 0] - bounds[0].item()) /
+                                        (bounds[2] - bounds[0]).item() * (width - 1),
+                                        (bounds[3].item() - point_xy[:, 1]) /
+                                        (bounds[3] - bounds[1]).item() * (height - 1)))
             phi = prediction["geo_state"]["phi"].float()
             sah_scale = float(phi[5].exp().cpu())
             # phi maps model-plane coordinates to square-normalized satellite UV.
@@ -103,6 +162,7 @@ def main():
                      xlabel="satellite crop x (px)", ylabel="satellite crop y (px)")
             axis.legend(loc="upper right", fontsize=9, framealpha=0.92)
             records[str(calls)] = {
+                "prefixes": prefix_metrics,
                 "camera_xy_m": camera_xy.tolist(),
                 "camera_error_m": error.tolist(),
                 "camera_error_mean_m": float(error.mean()),
@@ -138,6 +198,8 @@ def main():
     plt.close(cloud_fig)
 
     summary = {
+        "mode": args.mode,
+        "incremental_method": "independent growing-prefix solves" if args.mode == "incremental" else None,
         "sequence": args.sequence,
         "checkpoint": args.checkpoint,
         "checkpoint_step": checkpoint["step"],

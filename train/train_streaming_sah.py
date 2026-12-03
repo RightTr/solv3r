@@ -16,7 +16,7 @@ from terra3r.loss.geometry import masked_mean
 from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import pose_enc_to_extri_intri
-from terra3r.network.sah import project_to_satellite, satellite_xy_to_uv
+from terra3r.network.sah import project_to_satellite, satellite_xy_to_uv, transform_alignment
 from .train import load_base, move, rollout
 
 
@@ -97,14 +97,25 @@ def stream_loss(model, initializer, sample, cfg, training):
                     window['absolute_poses'][:, :3, 3].float(),
                     gt_points[:, ::sample_step, ::sample_step], valid[:, ::sample_step, ::sample_step])
         read_state = state
-        if training and state is not None and random.random() < cfg['perturb_probability']:
-            read_state = {**state, 'phi': perturb_phi(state['phi'], cfg['perturb_std'])}
+        if state is not None:
+            phi = state['phi']
+            if training and random.random() < cfg['perturb_probability']:
+                phi = perturb_phi(phi, cfg['perturb_std'])
+            read_state = {'phi': transform_alignment(phi, scale, rotation, translation)}
         mask = torch.ones(size, device=z.device, dtype=torch.bool)
         if index:
             mask[:size - stride] = False
-        output, state = model.sah.stream(z, sat, read_state, mask)
-        current = alignment_loss(output['phi'], geometry, sample['satellite_bounds'])
-        past = (torch.stack([alignment_loss(output['phi'], item, sample['satellite_bounds'])
+        output, local_state = model.sah.stream(z, sat, read_state, mask)
+        if index:
+            inverse_scale = scale.reciprocal()
+            inverse_rotation = rotation.T
+            inverse_translation = -inverse_scale * (translation @ inverse_rotation)
+            phi = transform_alignment(local_state['phi'], inverse_scale, inverse_rotation, inverse_translation)
+        else:
+            phi = local_state['phi']
+        state = {'phi': phi}
+        current = alignment_loss(phi, geometry, sample['satellite_bounds'])
+        past = (torch.stack([alignment_loss(phi, item, sample['satellite_bounds'])
                              for item in history]).mean() if history else current.new_zeros(()))
         losses.append(current + cfg['history_weight'] * past)
         components.append((current.detach(), past.detach()))
@@ -134,9 +145,16 @@ def main():
     source = torch.load(args.resume or args.init or cfg['init'], map_location='cpu', weights_only=False)
     weights = {k.replace('block.geom.', 'block.grm.', 1): v for k, v in source['model'].items()}
     weights.pop('sah.pool_query', None)
+    old_history = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
+                   'sah.memory_write.', 'sah.memory_gate')
+    weights = {k: v for k, v in weights.items() if not k.startswith(old_history)}
+    if 'sah.recurrent_delta_head.weight' in weights:
+        if args.resume:
+            raise ValueError('Previous recurrent architecture cannot be resumed; use --init for a new run')
+        weights.pop('sah.recurrent_delta_head.weight')
+        weights.pop('sah.recurrent_delta_head.bias')
     info = model.load_state_dict(weights, strict=False)
-    new_prefixes = ('sah.history_slots', 'sah.history_read.', 'sah.history_modulation.',
-                    'sah.memory_write.', 'sah.memory_gate', 'sah.recurrent_delta_head.')
+    new_prefixes = ('sah.recurrent_delta_head.',)
     missing = [key for key in info.missing_keys if not key.startswith(new_prefixes)]
     if missing or info.unexpected_keys:
         raise RuntimeError(f'Offline checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}')
