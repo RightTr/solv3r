@@ -300,7 +300,10 @@ def main(args_stage_config=None, model_setup=None, train_mode=None):
         info = model.load_state_dict(weights, strict=False)
         missing = [key for key in info.missing_keys
                    if not key.startswith(('block.grm.', 'sah.cross_attn.',
-                                          'sah.query_norm.', 'sah.satellite_norm.'))]
+                                          'sah.query_norm.', 'sah.satellite_norm.',
+                                          'sah.history_slots', 'sah.history_read.',
+                                          'sah.history_modulation.', 'sah.memory_write.',
+                                          'sah.memory_gate', 'sah.recurrent_delta_head.'))]
         if missing or info.unexpected_keys:
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}')
     if model_setup is not None:

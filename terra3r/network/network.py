@@ -87,7 +87,8 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     # ------------------------------------------------------------------ outputs
-    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None):
+    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None,
+               streaming=False, alignment_state=None, new_observation_mask=None):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
         world_points_conf, pose_enc (S, 9). The heads run per view, in chunks of decode_chunk_size views."""
         S = z.shape[0]
@@ -106,7 +107,10 @@ class Terra3RNetwork(nn.Module):
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(cat(cam_tokens))
-        geo = self.sah(z, sat_state)
+        if streaming:
+            geo, alignment_state = self.sah.stream(z, sat_state, alignment_state, new_observation_mask)
+        else:
+            geo = self.sah(z, sat_state)
         poses = pose_enc_to_extri_intri(pose_enc.float())[0]
         outputs = {
             "world_points": world_points,         # ray origin + direction x depth
@@ -122,6 +126,8 @@ class Terra3RNetwork(nn.Module):
             "camera_sat_uv": project_to_satellite(poses[:, :3, 3], geo["phi"]),
             "pointmap_sat_uv": project_to_satellite(world_points, geo["phi"]),
         }
+        if streaming:
+            outputs["alignment_state"] = alignment_state
         if satellite_bounds is not None:
             outputs.update(metric_alignment(depth, world_points, poses, geo["phi"],
                                             satellite_bounds, satellite_gsd, outputs["scale_pixel"]))

@@ -34,32 +34,85 @@ class SatelliteAlignmentHead(nn.Module):
                                             nn.Linear(hidden_dim, hidden_dim))
         self.blocks = nn.ModuleList([Block(hidden_dim, num_heads, qk_norm=True) for _ in range(depth)])
         self.norm = nn.LayerNorm(hidden_dim)
+        self.history_slots = nn.Parameter(torch.randn(8, hidden_dim) * .02)
+        self.history_read = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
+        self.history_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden_dim, hidden_dim * 3))
+        nn.init.zeros_(self.history_modulation[-1].weight)
+        nn.init.zeros_(self.history_modulation[-1].bias)
+        self.memory_write = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
+        self.memory_gate = nn.Parameter(torch.zeros(()))
+        self.recurrent_delta_head = nn.Linear(hidden_dim, 4)
+        nn.init.zeros_(self.recurrent_delta_head.weight)
+        nn.init.zeros_(self.recurrent_delta_head.bias)
         self.delta_head = nn.Linear(hidden_dim, 8)
         nn.init.normal_(self.delta_head.weight, std=1e-4)
         nn.init.zeros_(self.delta_head.bias)
 
-    def forward(self, z, sat_state, initial_phi=None):
+    def _refine(self, z, sat_state, initial_phi=None, history=None, recurrent=False):
         uav = self.uav_projection(z[:, 0])
         satellite = self.satellite_projection(sat_state["static"] + sat_state["memory"])
         satellite = self.satellite_norm(satellite).unsqueeze(0)
         raw = (uav.new_tensor((0., 0., 1., 1., 0., 0., .5, .5))
                if initial_phi is None else initial_phi.to(device=uav.device, dtype=uav.dtype))
-        raw_history, history = [], []
+        raw_history, phi_history = [], []
         for _ in range(self.refine_steps):
-            query = uav + self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
+            phi_embedding = self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
+            query = uav + phi_embedding
+            if history is not None:
+                context, _ = self.history_read(query.unsqueeze(0), history.unsqueeze(0),
+                                               history.unsqueeze(0), need_weights=False)
+                shift, scale, gate = self.history_modulation(context[0] + phi_embedding).chunk(3, dim=-1)
+                query = query + torch.tanh(gate) * ((1 + scale) * self.query_norm(query) + shift)
             context, _ = self.cross_attn(self.query_norm(query).unsqueeze(0), satellite, satellite,
                                          need_weights=False)
             h = query.unsqueeze(0) + context
             for block in self.blocks:
                 h = block(h)
-            raw = raw + self.delta_head(self.norm(h.mean(dim=1)[0])).float()
+            summary = self.norm(h.mean(dim=1)[0])
+            if recurrent:
+                # Per-window total bounds: yaw 0.1 rad, log scale 0.1, UV 0.05.
+                delta = torch.tanh(self.recurrent_delta_head(summary).float())
+                delta = delta * delta.new_tensor((.1, .1, .05, .05)) / self.refine_steps
+                yaw = raw[3:5]
+                cos, sin = delta[0].cos(), delta[0].sin()
+                yaw = torch.stack((yaw[0] * cos - yaw[1] * sin,
+                                   yaw[1] * cos + yaw[0] * sin))
+                raw = torch.cat((raw[:3], yaw, raw[5:6] + delta[1:2], raw[6:8] + delta[2:4]))
+            else:
+                raw = raw + self.delta_head(summary).float()
             raw_history.append(raw)
-            history.append(activate_phi(raw))
-        phi = history[-1]
-        return {"phi": phi, "phi_steps": torch.stack(history),
-                "raw_phi_steps": torch.stack(raw_history), "gravity": phi[:3],
-                "yaw_vector": phi[3:5], "log_scale": phi[5],
-                "scale": phi[5].exp(), "translation": phi[6:8]}
+            phi_history.append(activate_phi(raw))
+        phi = phi_history[-1]
+        result = {"phi": phi, "phi_steps": torch.stack(phi_history),
+                  "raw_phi_steps": torch.stack(raw_history), "gravity": phi[:3],
+                  "yaw_vector": phi[3:5], "log_scale": phi[5],
+                  "scale": phi[5].exp(), "translation": phi[6:8]}
+        return result, h
+
+    def forward(self, z, sat_state, initial_phi=None):
+        return self._refine(z, sat_state, initial_phi)[0]
+
+    def stream(self, z, sat_state, state=None, new_observation_mask=None):
+        """Update one alignment in a shared geometry frame and fixed satellite crop.
+
+        Mask out held or duplicate views when writing memory. If there are no new
+        views, the caller should retain its existing state without calling stream.
+        """
+        if new_observation_mask is not None and not new_observation_mask.any():
+            if state is None:
+                raise ValueError("The first window needs new observations")
+            phi = state["phi"]
+            return {"phi": phi, "phi_steps": phi.expand(self.refine_steps, -1),
+                    "raw_phi_steps": phi.expand(self.refine_steps, -1), "gravity": phi[:3],
+                    "yaw_vector": phi[3:5], "log_scale": phi[5], "scale": phi[5].exp(),
+                    "translation": phi[6:8]}, state
+        history = self.history_slots if state is None else state["history"]
+        initial_phi = None if state is None else state["phi"]
+        output, h = self._refine(z, sat_state, initial_phi, history, recurrent=state is not None)
+        evidence = h if new_observation_mask is None else h[:, new_observation_mask]
+        update, _ = self.memory_write(history.unsqueeze(0), evidence, evidence, need_weights=False)
+        next_state = {"phi": output["phi"], "history": history + self.memory_gate * update[0]}
+        return output, next_state
 
 
 def satellite_axes(phi):
