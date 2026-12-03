@@ -8,21 +8,21 @@
       "geometry_feedback": true,
       "feedback_gate_init": 0.0
     },
-    "roma_checkpoint": null,
-    "roma_block_index": 0
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt",
+    "roma_block_index": 4
   },
   "roma_teacher": {
-    "dino_checkpoint": "/home/right/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
-    "roma_checkpoint": "/home/right/loftr_based_loc/orthotrack/checkpoints/matchanything_roma/model.safetensors"
+    "dino_checkpoint": "/home/pi/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt"
   },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
-    "checkpoint": "/home/right/solv3r-slam/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_stage1"
+    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
+    "output": "experiments/terra3r_long_roma5_stage1"
   },
   "train": {
     "stage": 1,
-    "steps": 1000,
+    "steps": 2000,
     "frames": 8,
     "stride": 8,
     "image_size": [
@@ -31,19 +31,19 @@
     ],
     "crop_max_side": 1036,
     "lr": 0.0001,
-    "warmup": 100,
+    "warmup": 500,
     "accumulate": 1,
     "gradient_checkpointing": false,
     "device": "cuda",
-    "teacher_device": "cpu",
+    "teacher_device": "cuda",
     "weight_decay": 0.01,
     "grad_clip": 1.0,
     "seed": 42
   },
   "validation": {
-    "validate_every": 100,
+    "validate_every": 500,
     "val_stride": 24,
-    "val_max_windows": null
+    "val_max_windows": 36
   },
   "stages": {
     "1": {
@@ -62,7 +62,6 @@
         0
       ],
       "loss": {
-        "lambda_hidden": 0.5,
         "lambda_sat": 0.05,
         "lambda_geo": 0.0,
         "lambda_distill": 0.0,
@@ -72,21 +71,23 @@
           "point_xy": 1.0,
           "point_3d": 0.0
         },
+        "lambda_hidden": 0.5,
         "lambda_spatial": 1.0
       },
-      "hidden_mask_ratio": 0.15,
       "grm": {
         "memory_update": false,
         "geometry_feedback": false
-      }
+      },
+      "hidden_mask_ratio": 0.15
     },
     "2": {
       "name": "joint_geography_and_geometry",
       "train": {
-        "steps": 3000,
+        "steps": 10000,
         "lr": 5e-05,
-        "output": "experiments/terra3r_stage2",
-        "gradient_checkpointing": true
+        "gradient_checkpointing": true,
+        "warmup": 500,
+        "output": "experiments/terra3r_long_roma5_stage2"
       },
       "differentiable_calls": 8,
       "pre_calls_start": [
@@ -102,7 +103,6 @@
         0
       ],
       "loss": {
-        "lambda_hidden": 0.5,
         "lambda_sat": 0.05,
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
@@ -111,17 +111,19 @@
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 1.0
-        }
+        },
+        "lambda_hidden": 0.5
       },
       "hidden_mask_ratio": 0.15
     },
     "3": {
       "name": "random_depth_stability",
       "train": {
-        "steps": 3000,
+        "steps": 10000,
         "lr": 2e-05,
-        "output": "experiments/terra3r_stage3",
-        "gradient_checkpointing": false
+        "gradient_checkpointing": false,
+        "warmup": 500,
+        "output": "experiments/terra3r_long_roma5_stage3"
       },
       "differentiable_calls": 8,
       "pre_calls_start": [
@@ -138,7 +140,6 @@
         16
       ],
       "loss": {
-        "lambda_hidden": 0.5,
         "lambda_sat": 0.05,
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
@@ -147,7 +148,8 @@
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 1.0
-        }
+        },
+        "lambda_hidden": 0.5
       },
       "hidden_mask_ratio": 0.15
     }

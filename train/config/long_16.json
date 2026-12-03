@@ -35,7 +35,7 @@
     "accumulate": 1,
     "gradient_checkpointing": false,
     "device": "cuda",
-    "teacher_device": "cpu",
+    "teacher_device": "cuda",
     "weight_decay": 0.01,
     "grad_clip": 1.0,
     "seed": 42

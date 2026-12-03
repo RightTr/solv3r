@@ -26,14 +26,6 @@ from dataloader import TerraDataset
 from roma import GRMInitializer
 
 
-def stage_settings(config, stage):
-    return config['stages'][str(stage)]
-
-
-def make_criterion(stage):
-    return Terra3RLoss(**stage['loss'])
-
-
 def sample_pre_calls(stage, progress):
     """Stage 3 interpolates Solv3R-style no-grad calls from [0,8] to [16,40]."""
     begin, end = stage['pre_calls_start'], stage['pre_calls_end']
@@ -229,9 +221,8 @@ def make_args():
     seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'default.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
-    stage_probe = argparse.ArgumentParser(add_help=False)
-    stage_probe.add_argument('--stage', type=int)
-    selected, _ = stage_probe.parse_known_args()
+    seed_parser.add_argument('--stage', type=int, choices=(1, 2, 3))
+    selected, _ = seed_parser.parse_known_args()
     stage_id = selected.stage or config['train']['stage']
     defaults = {**config['paths'], **config['train'], **config['validation'],
                 **config['stages'][str(stage_id)].get('train', {})}
@@ -239,7 +230,6 @@ def make_args():
     parser.add_argument('--split')
     parser.add_argument('--checkpoint')
     parser.add_argument('--output')
-    parser.add_argument('--stage', type=int, choices=(1,2,3))
     parser.add_argument('--steps', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--stride', type=int)
@@ -261,7 +251,7 @@ def make_args():
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
-    stage = stage_settings(config, args.stage)
+    stage = config['stages'][str(args.stage)]
     if args.stage > 1 and not (args.init or args.resume):
         parser.error('Stage 2/3 must start with --init previous/latest.pt or --resume this/latest.pt')
     if args.init and args.resume:
@@ -269,8 +259,8 @@ def make_args():
     return args, stage, config
 
 
-def main():
-    args, stage, config = make_args()
+def main(args_stage_config=None, model_setup=None, train_mode=None):
+    args, stage, config = args_stage_config or make_args()
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
@@ -313,9 +303,13 @@ def main():
                                           'sah.query_norm.', 'sah.satellite_norm.'))]
         if missing or info.unexpected_keys:
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}')
+    if model_setup is not None:
+        model_setup(model)
     model = model.to(device).train()
     keep_frozen_eval(model)
-    criterion = make_criterion(stage)
+    if train_mode is not None:
+        train_mode(model)
+    criterion = Terra3RLoss(**stage['loss'])
     teacher = None
     teacher_device = torch.device(args.teacher_device)
     initializer = None
@@ -327,8 +321,8 @@ def main():
         teacher = Solv3R.from_pretrained(args.checkpoint, device=str(teacher_device))
         teacher.eval()
         teacher.requires_grad_(False)
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
-                                  lr=args.lr, weight_decay=args.weight_decay)
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
         decay = .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
@@ -376,7 +370,6 @@ def main():
             (losses['total'] / args.accumulate).backward()
             for key, value in losses.items():
                 loss_sums[key] = loss_sums.get(key, 0.) + float(value.detach()) / args.accumulate
-        params = [p for p in model.parameters() if p.requires_grad]
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -418,6 +411,8 @@ def main():
                                 records.append((int(val_pre), int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
+            if train_mode is not None:
+                train_mode(model)
             validation_results = []
             for val_pre in stage.get('validation_pre_calls', [0]):
                 for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
