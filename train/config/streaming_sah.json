@@ -1,0 +1,44 @@
+{
+  "model": {
+    "enable_grm": true,
+    "grm": {
+      "hidden_dim": 1024,
+      "num_heads": 8,
+      "memory_update": true,
+      "geometry_feedback": true,
+      "feedback_gate_init": 0.0
+    },
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt",
+    "roma_block_index": 4
+  },
+  "roma_teacher": {
+    "dino_checkpoint": "/home/pi/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
+    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt"
+  },
+  "base_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
+  "split": "train/config/movingdrone_tiles_split.json",
+  "init": "experiments/terra3r_long_roma5_8_16_8_stage2/latest.pt",
+  "output": "experiments/terra3r_streaming_sah",
+  "device": "cuda",
+  "window_size": 8,
+  "window_stride": 4,
+  "unroll_windows": 4,
+  "solver_calls": 16,
+  "stride": 8,
+  "val_stride": 24,
+  "image_size": [
+    252,
+    448
+  ],
+  "crop_max_side": 1036,
+  "point_stride": 14,
+  "steps": 5000,
+  "lr": 5e-05,
+  "grad_clip": 1.0,
+  "history_weight": 1.0,
+  "perturb_probability": 0.5,
+  "perturb_std": 0.02,
+  "validate_every": 500,
+  "val_max_windows": 36,
+  "seed": 42
+}
