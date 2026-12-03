@@ -60,8 +60,8 @@ class SatelliteAlignmentHead(nn.Module):
                 "scale": phi[5].exp(), "translation": phi[6:8]}
 
 
-def project_to_satellite(points, phi):
-    """Project local 3D points to normalized satellite image coordinates (u, v)."""
+def satellite_axes(phi):
+    """Local axes corresponding to satellite image u, v and up."""
     phi = activate_phi(phi)
     gravity = phi[:3]
     ex = gravity.new_tensor((1., 0., 0.))
@@ -72,6 +72,12 @@ def project_to_satellite(points, phi):
     cos, sin = phi[3], phi[4]
     x_axis = cos * a + sin * b
     y_axis = sin * a - cos * b
+    return phi, gravity, x_axis, y_axis
+
+
+def project_to_satellite(points, phi):
+    """Project local 3D points to normalized satellite image coordinates (u, v)."""
+    phi, _, x_axis, y_axis = satellite_axes(phi)
     xy = torch.stack(((points.float() * x_axis).sum(-1), (points.float() * y_axis).sum(-1)), dim=-1)
     return phi[5].exp() * xy + phi[6:8]
 
@@ -94,3 +100,28 @@ def satellite_xy_to_uv(xy, bounds):
     low, high = bounds[:2], bounds[2:]
     span = (high - low).max()
     return (xy - (low + high) / 2) / span * xy.new_tensor((1., -1.)) + .5
+
+
+def metric_alignment(depth, points, poses, phi, bounds, gsd=None, scale_pixel=None):
+    """Map local geometry to projected metres, with height relative to the first camera."""
+    phi, gravity, x_axis, y_axis = satellite_axes(phi)
+    bounds = torch.as_tensor(bounds, device=phi.device, dtype=phi.dtype)
+    span = (bounds[2:] - bounds[:2]).max()
+    scale_metric = phi[5].exp() * span
+    if gsd is not None and scale_pixel is not None:
+        gsd = torch.as_tensor(gsd, device=phi.device, dtype=phi.dtype).flatten()
+        if gsd.numel() == 1 or torch.allclose(gsd[0], gsd[1]):
+            scale_metric = scale_pixel * gsd[0]
+    origin = poses[0, :3, 3].float()
+
+    def transform(x):
+        xy = satellite_uv_to_xy(project_to_satellite(x, phi), bounds)
+        height = ((x.float() - origin) * gravity).sum(-1) * scale_metric
+        return torch.cat((xy, height.unsqueeze(-1)), dim=-1)
+
+    rotation = torch.stack((x_axis, -y_axis, gravity))
+    metric_poses = torch.cat((rotation @ poses[:, :3, :3].float(),
+                              transform(poses[:, :3, 3]).unsqueeze(-1)), dim=-1)
+    result = {"scale_metric": scale_metric, "metric_depth": depth.float() * scale_metric,
+              "metric_poses": metric_poses, "metric_points": transform(points)}
+    return result

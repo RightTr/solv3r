@@ -39,5 +39,5 @@ class SatelliteEnc(nn.Module):
         features = features + position.to(features.dtype)
         static = self.output_projection(features[0])
         return {"static": static, "memory": torch.zeros_like(static), "xy": crop_xy[0],
-                "grid_size": (grid_h, grid_w)}
+                "grid_size": (grid_h, grid_w), "image_size": (height, width)}
 

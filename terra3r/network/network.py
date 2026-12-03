@@ -12,7 +12,7 @@ from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import SatelliteAlignmentHead, project_to_satellite
+from .sah import SatelliteAlignmentHead, project_to_satellite, metric_alignment
 from .cameras import pose_enc_to_extri_intri
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
@@ -87,7 +87,7 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     # ------------------------------------------------------------------ outputs
-    def decode(self, z, H, W, pos, sat_state):
+    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
         world_points_conf, pose_enc (S, 9). The heads run per view, in chunks of decode_chunk_size views."""
         S = z.shape[0]
@@ -107,7 +107,8 @@ class Terra3RNetwork(nn.Module):
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(cat(cam_tokens))
         geo = self.sah(z, sat_state)
-        return {
+        poses = pose_enc_to_extri_intri(pose_enc.float())[0]
+        outputs = {
             "world_points": world_points,         # ray origin + direction x depth
             "world_points_conf": conf,
             "depth": depth,
@@ -116,9 +117,15 @@ class Terra3RNetwork(nn.Module):
             "pose_enc": pose_enc,
             "geo_state": geo,
             "phi_steps": geo["phi_steps"],
-            "camera_sat_uv": project_to_satellite(pose_enc_to_extri_intri(pose_enc.float())[0][:, :3, 3], geo["phi"]),
+            "scale_norm": geo["scale"],
+            "scale_pixel": geo["scale"] * (max(sat_state["image_size"]) - 1),
+            "camera_sat_uv": project_to_satellite(poses[:, :3, 3], geo["phi"]),
             "pointmap_sat_uv": project_to_satellite(world_points, geo["phi"]),
         }
+        if satellite_bounds is not None:
+            outputs.update(metric_alignment(depth, world_points, poses, geo["phi"],
+                                            satellite_bounds, satellite_gsd, outputs["scale_pixel"]))
+        return outputs
 
     def decode_cameras(self, z, pos):
         """Pose encodings (S, 9) only: the ray-head transformer and the camera head, without the dense outputs."""
