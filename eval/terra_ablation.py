@@ -16,6 +16,7 @@ from torch import nn
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dataloader import TerraDataset
 from roma import GRMInitializer
+from solv3r.model import Solv3R, cameras_from_pose_enc
 from terra3r.network import Terra3RNetwork
 from terra3r.network.layers import Block
 from terra3r.network.sah import activate_phi, satellite_uv_to_xy
@@ -68,6 +69,22 @@ def pixels(xy, bounds, shape):
                             (ymax - xy[:, 1]) / (ymax - ymin) * (height - 1)))
 
 
+def fit_sim3(src, dst):
+    """Fit one 3D similarity to all camera centres, then reuse it for the cloud."""
+    src, dst = np.asarray(src, dtype=np.float64), np.asarray(dst, dtype=np.float64)
+    src_mean, dst_mean = src.mean(0), dst.mean(0)
+    src_zero, dst_zero = src - src_mean, dst - dst_mean
+    u, singular, vt = np.linalg.svd(dst_zero.T @ src_zero / len(src))
+    reflection = np.diag((1., 1., np.sign(np.linalg.det(u @ vt))))
+    rotation = u @ reflection @ vt
+    variance = np.mean(np.sum(src_zero ** 2, axis=1))
+    if variance <= 1e-12:
+        raise ValueError("Solv3R camera centres have zero variance; cannot fit Sim(3)")
+    scale = float(np.sum(singular * np.diag(reflection)) / variance)
+    translation = dst_mean - scale * rotation @ src_mean
+    return scale, rotation, translation
+
+
 def subset_frames(sample, count):
     per_frame = ("rgb", "depth", "K", "poses", "absolute_poses", "frame_ids", "timestamps")
     return {key: value[:count] if key in per_frame else value for key, value in sample.items()}
@@ -102,6 +119,10 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--roma-device", default="cuda:1")
     parser.add_argument("--calls", type=int, default=16)
+    parser.add_argument("--include-solv3r", action="store_true",
+                        help="Add original Solv3R with one GT-fitted Sim(3) over all input frames")
+    parser.add_argument("--solv3r-checkpoint", default=None)
+    parser.add_argument("--solv3r-calls", type=int, default=16)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
@@ -153,10 +174,12 @@ def main():
            [:, ::args.point_stride, ::args.point_stride].reshape(-1, 3))
     records = {}
     pointmaps = {}
-    figure, axes = plt.subplots(1, len(inputs), figsize=(7 * len(inputs), 7), constrained_layout=True)
+    panels = len(inputs) + int(args.include_solv3r)
+    figure, axes = plt.subplots(1, panels, figsize=(7 * panels, 7), constrained_layout=True)
     axes = np.atleast_1d(axes)
+    terra_axes = axes[1:] if args.include_solv3r else axes
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        for axis, (name, image) in zip(axes, inputs.items()):
+        for axis, (name, image) in zip(terra_axes, inputs.items()):
             sample_cpu = {**source, "satellite": torch.from_numpy(np.ascontiguousarray(image))
                           .permute(2, 0, 1).float()}
             sample = move(sample_cpu, device)
@@ -188,9 +211,57 @@ def main():
                      title=name.capitalize(), xlabel="DOP crop x (px)", ylabel="DOP crop y (px)")
             axis.legend(fontsize=9)
             print(f"{name}: {metrics}", flush=True)
+    if args.include_solv3r:
+        # Free Terra and RoMa before solving the same 60-view batch with Solv3R.
+        del model, initializer, prediction, sample, initial
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        baseline = Solv3R.from_pretrained(args.solv3r_checkpoint or config["paths"]["checkpoint"],
+                                          device=device)
+        with torch.no_grad():
+            context = baseline.encode(source["rgb"].to(device))
+            solved = baseline.solve(context, calls=args.solv3r_calls)
+            decoded = baseline.decode(solved, context)
+            cameras, _ = cameras_from_pose_enc(decoded["pose_enc"], source["rgb"].shape[-2:])
+            local_camera = cameras[:, :3, 3].float().cpu().numpy()
+            local_points = decoded["world_points"][:, ::args.point_stride, ::args.point_stride]
+            local_points = local_points.float().cpu().numpy().reshape(-1, 3)
+        gt_camera = source["absolute_poses"][:, :3, 3].numpy()
+        sim_scale, sim_rotation, sim_translation = fit_sim3(local_camera, gt_camera)
+        aligned_camera = sim_scale * local_camera @ sim_rotation.T + sim_translation
+        aligned_points = sim_scale * local_points @ sim_rotation.T + sim_translation
+        camera = aligned_camera[:, :2]
+        pointmap = aligned_points[:, :2]
+        point_px = pixels(pointmap, bounds, (height, width))
+        camera_px = pixels(camera, bounds, (height, width))
+        camera_error = np.linalg.norm(camera - gt_xy, axis=1)
+        records["solv3r"] = {"metrics": {"camera_xy_mean_m": float(camera_error.mean()),
+                                         "camera_xy_rmse_m": float(np.sqrt(np.mean(camera_error ** 2)))},
+                              "camera_xy_m": camera.tolist(),
+                              "alignment": "single_3d_sim3_fit_to_all_camera_centres",
+                              "sim3_scale": sim_scale,
+                              "sim3_rotation": sim_rotation.tolist(),
+                              "sim3_translation_m": sim_translation.tolist(),
+                              "calls": args.solv3r_calls,
+                              "checkpoint": baseline.source}
+        axis = axes[0]
+        axis.imshow(correct, alpha=.55)
+        axis.scatter(*point_px.T, c=np.clip(rgb, 0, 1), s=2, alpha=.7,
+                     linewidths=0, rasterized=True)
+        axis.plot(*gt_px.T, "o-", color="#111827", linewidth=2, markersize=4, label="GT")
+        axis.plot(*camera_px.T, "o-", color="#ec008c", linewidth=2, markersize=4,
+                  label=f"Solv3R · {camera_error.mean():.1f} m")
+        axis.set(title="Solv3R · one GT Sim(3)", xlabel="DOP crop x (px)", ylabel="DOP crop y (px)")
+        axis.legend(fontsize=9)
+        print(f"solv3r: camera_xy_mean_m={camera_error.mean():.3f}, sim3_scale={sim_scale:.4f}", flush=True)
+        pad = max(height, width) * .04
+        for axis in axes:
+            axis.set(xlim=(-pad, width + pad), ylim=(height + pad, -pad))
     figure.suptitle(f"{Path(args.sequence).parent.name}/{Path(args.sequence).name} · "
-                    f"frames {source['frame_ids'].tolist()} · checkpoint {checkpoint['step']} · {args.calls} calls")
-    figure.savefig(output / "sah_2d.png", dpi=160, bbox_inches="tight")
+                    f"{args.frames} frames from {source['frame_ids'][0]} to {source['frame_ids'][-1]} "
+                    f"· Terra step {checkpoint['step']} · {args.calls} calls")
+    figure.savefig(output / ("sah_solv3r_2d.png" if args.include_solv3r else "sah_2d.png"),
+                   dpi=160, bbox_inches="tight")
     plt.close(figure)
     correct_camera = np.asarray(records["correct"]["camera_xy_m"])
     for name in ("wrong", "shuffled") if args.conditions == "all" else ():
@@ -199,11 +270,13 @@ def main():
             np.linalg.norm(camera - correct_camera, axis=1).mean())
         records[name]["mean_point_change_from_correct_m"] = float(
             np.linalg.norm(pointmaps[name] - pointmaps["correct"], axis=1).mean())
-    (output / "metrics.json").write_text(json.dumps({"checkpoint": args.checkpoint,
+    (output / ("metrics_4panel.json" if args.include_solv3r else "metrics.json")).write_text(json.dumps({"checkpoint": args.checkpoint,
         "checkpoint_step": checkpoint["step"], "sequence": args.sequence,
         "frame_ids": source["frame_ids"].tolist(), "frame_step": args.frame_step,
         "wrong_dop": args.wrong_dop if args.conditions == "all" else None,
-        "point_stride": args.point_stride, "alignment": "direct_sah_no_gt_fit",
+        "point_stride": args.point_stride,
+        "alignment": ("solv3r_single_3d_sim3_gt_fit;_terra_direct_sah_no_gt_fit"
+                      if args.include_solv3r else "direct_sah_no_gt_fit"),
         "conditions": records}, indent=2) + "\n")
     print(output)
 

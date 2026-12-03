@@ -163,13 +163,14 @@ def metric_scale(scale_norm, scale_pixel, bounds, gsd):
     """Convert pixel scale to metres and check the map metadata."""
     bounds = torch.as_tensor(bounds, device=scale_norm.device, dtype=torch.float64)
     gsd = torch.as_tensor(gsd, device=scale_norm.device, dtype=torch.float64).flatten()
-    if gsd.numel() > 1 and not torch.allclose(gsd, gsd[:1].expand_as(gsd), rtol=1e-4, atol=1e-6):
-        raise ValueError("Satellite GSD must be isotropic")
-    span = (bounds[2:] - bounds[:2]).max()
+    if gsd.numel() != 2 or not torch.isfinite(gsd).all() or (gsd <= 0).any():
+        raise ValueError("Satellite GSD must contain positive X and Y pixel sizes")
+    spans = bounds[2:] - bounds[:2]
+    span = spans.max()
     pixel_span = scale_pixel.double() / scale_norm.double()
-    if not torch.isclose(span, pixel_span * gsd[0], rtol=1e-4, atol=1e-4):
+    if not torch.isclose((spans / gsd).max(), pixel_span, rtol=1e-4, atol=1e-4):
         raise ValueError("Satellite bounds, crop size and GSD are inconsistent")
-    return scale_pixel * gsd[0].to(scale_pixel.dtype)
+    return (scale_norm.double() * span).to(scale_pixel.dtype)
 
 
 def metric_alignment(depth, points, poses, phi, bounds, gsd=None, scale_pixel=None):
