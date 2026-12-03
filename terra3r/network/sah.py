@@ -27,7 +27,9 @@ class SatelliteAlignmentHead(nn.Module):
         self.refine_steps = refine_steps
         self.uav_projection = nn.Linear(embed_dim, hidden_dim)
         self.satellite_projection = nn.Linear(embed_dim, hidden_dim)
-        self.pool_query = nn.Parameter(torch.randn(hidden_dim) * .02)
+        self.query_norm = nn.LayerNorm(hidden_dim)
+        self.satellite_norm = nn.LayerNorm(hidden_dim)
+        self.cross_attn = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
         self.phi_projection = nn.Sequential(nn.Linear(8, hidden_dim), nn.GELU(),
                                             nn.Linear(hidden_dim, hidden_dim))
         self.blocks = nn.ModuleList([Block(hidden_dim, num_heads, qk_norm=True) for _ in range(depth)])
@@ -39,18 +41,18 @@ class SatelliteAlignmentHead(nn.Module):
     def forward(self, z, sat_state, initial_phi=None):
         uav = self.uav_projection(z[:, 0])
         satellite = self.satellite_projection(sat_state["static"] + sat_state["memory"])
-        weights = (satellite.float() @ self.pool_query.float() / satellite.shape[-1] ** .5).softmax(dim=0)
-        summary = (weights.to(satellite.dtype)[:, None] * satellite).sum(dim=0, keepdim=True)
-        tokens = torch.cat((uav, summary), dim=0)
-        raw = (tokens.new_tensor((0., 0., 1., 1., 0., 0., .5, .5))
-               if initial_phi is None else initial_phi.to(device=tokens.device, dtype=tokens.dtype))
+        satellite = self.satellite_norm(satellite).unsqueeze(0)
+        raw = (uav.new_tensor((0., 0., 1., 1., 0., 0., .5, .5))
+               if initial_phi is None else initial_phi.to(device=uav.device, dtype=uav.dtype))
         raw_history, history = [], []
         for _ in range(self.refine_steps):
-            conditioned = tokens + self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
-            h = conditioned.unsqueeze(0)
+            query = uav + self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
+            context, _ = self.cross_attn(self.query_norm(query).unsqueeze(0), satellite, satellite,
+                                         need_weights=False)
+            h = query.unsqueeze(0) + context
             for block in self.blocks:
                 h = block(h)
-            raw = raw + self.delta_head(self.norm(h[0, -1])).float()
+            raw = raw + self.delta_head(self.norm(h.mean(dim=1)[0])).float()
             raw_history.append(raw)
             history.append(activate_phi(raw))
         phi = history[-1]
@@ -102,16 +104,27 @@ def satellite_xy_to_uv(xy, bounds):
     return (xy - (low + high) / 2) / span * xy.new_tensor((1., -1.)) + .5
 
 
+def metric_scale(scale_norm, scale_pixel, bounds, gsd):
+    """Convert pixel scale to metres and check the map metadata."""
+    bounds = torch.as_tensor(bounds, device=scale_norm.device, dtype=torch.float64)
+    gsd = torch.as_tensor(gsd, device=scale_norm.device, dtype=torch.float64).flatten()
+    if gsd.numel() > 1 and not torch.allclose(gsd, gsd[:1].expand_as(gsd), rtol=1e-4, atol=1e-6):
+        raise ValueError("Satellite GSD must be isotropic")
+    span = (bounds[2:] - bounds[:2]).max()
+    pixel_span = scale_pixel.double() / scale_norm.double()
+    if not torch.isclose(span, pixel_span * gsd[0], rtol=1e-4, atol=1e-4):
+        raise ValueError("Satellite bounds, crop size and GSD are inconsistent")
+    return scale_pixel * gsd[0].to(scale_pixel.dtype)
+
+
 def metric_alignment(depth, points, poses, phi, bounds, gsd=None, scale_pixel=None):
     """Map local geometry to projected metres, with height relative to the first camera."""
     phi, gravity, x_axis, y_axis = satellite_axes(phi)
-    bounds = torch.as_tensor(bounds, device=phi.device, dtype=phi.dtype)
+    bounds = torch.as_tensor(bounds, device=phi.device)
     span = (bounds[2:] - bounds[:2]).max()
-    scale_metric = phi[5].exp() * span
+    scale_metric = (phi[5].exp() * span).float()
     if gsd is not None and scale_pixel is not None:
-        gsd = torch.as_tensor(gsd, device=phi.device, dtype=phi.dtype).flatten()
-        if gsd.numel() == 1 or torch.allclose(gsd[0], gsd[1]):
-            scale_metric = scale_pixel * gsd[0]
+        scale_metric = metric_scale(phi[5].exp(), scale_pixel, bounds, gsd)
     origin = poses[0, :3, 3].float()
 
     def transform(x):

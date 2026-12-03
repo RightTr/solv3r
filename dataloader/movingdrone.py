@@ -274,7 +274,7 @@ class MovingDroneDataset(BaseSequenceDataset):
             cache["dop"] = {
                 "dop_path": str(path),
                 "dop_year": dop_key.removeprefix("dop_"),
-                "dop_bounds": torch.tensor(dop["bounds"], dtype=torch.float32),
+                "dop_bounds": torch.tensor(dop["bounds"], dtype=torch.float64),
                 "dop_size_hw": size,
             }
         return cache["dop"]

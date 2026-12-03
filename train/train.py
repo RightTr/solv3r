@@ -20,7 +20,7 @@ from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
 from terra3r.loss.spatial import spatial_loss
 from terra3r.network import Terra3RNetwork
-from terra3r.network.sah import satellite_uv_to_xy
+from terra3r.network.sah import satellite_uv_to_xy, metric_scale
 from terra3r.network.cameras import pose_enc_to_extri_intri
 from dataloader import TerraDataset
 from roma import GRMInitializer
@@ -158,6 +158,27 @@ def teacher_predict(teacher, sample, teacher_device, student_device):
     return {key: value.detach().to(student_device) for key, value in output.items() if torch.is_tensor(value)}
 
 
+def scale_metrics(pred, sample):
+    """Report scale and trajectory-derived relative scale error when observable."""
+    scale_norm = pred['scale_norm'].detach().float()
+    scale_pixel = pred['scale_pixel'].detach().float()
+    scale_metric = metric_scale(scale_norm, scale_pixel, sample['satellite_bounds'], sample['satellite_gsd'])
+    metrics = {'scale_norm': float(scale_norm), 'scale_pixel': float(scale_pixel),
+               'scale_metric': float(scale_metric)}
+    poses = pose_enc_to_extri_intri(pred['pose_enc'].detach().float())[0]
+    local = poses[:, :3, 3]
+    gt = sample['absolute_poses'][:, :3, 3].float()
+    valid = torch.isfinite(local).all(-1) & torch.isfinite(gt).all(-1)
+    local_dist = torch.pdist(local[valid])
+    gt_dist = torch.pdist(gt[valid])
+    denom = local_dist.square().sum()
+    if local_dist.numel() and denom > 1e-12:
+        reference = (local_dist * gt_dist).sum() / denom
+        if reference > 1e-12:
+            metrics['scale_relative_error'] = float((scale_metric - reference).abs() / reference)
+    return metrics
+
+
 def geographic_errors(pred, sample):
     metrics = {}
     bounds = sample.get('satellite_bounds')
@@ -284,8 +305,12 @@ def main():
             expected = model.state_dict()
             weights = {key: value for key, value in weights.items()
                        if key in expected and value.shape == expected[key].shape}
+        # Older SAH checkpoints used a satellite pooling query.
+        weights.pop('sah.pool_query', None)
         info = model.load_state_dict(weights, strict=False)
-        missing = [key for key in info.missing_keys if not key.startswith('block.grm.')]
+        missing = [key for key in info.missing_keys
+                   if not key.startswith(('block.grm.', 'sah.cross_attn.',
+                                          'sah.query_norm.', 'sah.satellite_norm.'))]
         if missing or info.unexpected_keys:
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={info.unexpected_keys}')
     model = model.to(device).train()
@@ -355,7 +380,7 @@ def main():
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
-        log = {**loss_sums, **geographic_errors(pred, sample), 'step': step+1, 'stage': args.stage,
+        log = {**loss_sums, **geographic_errors(pred, sample), **scale_metrics(pred, sample), 'step': step+1, 'stage': args.stage,
                'pre_steps': pre, 'unroll': stage['differentiable_calls'],
                'memory_rms': float(sat['memory'].detach().float().square().mean().sqrt()),
                'feedback_gate': float(model.block.geo_feedback_gate.detach()),
@@ -380,15 +405,16 @@ def main():
                                                        match_initial=match_initial,
                                                        mask_ratio=stage.get('hidden_mask_ratio', .15) if criterion.lambda_hidden else 0.,
                                                        capture_spatial=bool(criterion.lambda_spatial))
-                                if hidden_target is not None:
+                                if criterion.lambda_hidden:
                                     sat_val['distill_hidden'] = model.block.grm.hidden_adapter(sat_val['match_hidden'])
                                 spatial = (spatial_loss(model.block.grm.read, sat_val['read_query'],
                                                         sat_val['read_satellite'], sat_val['xy'], val,
                                                         patch_size=model.patch_size)
                                            if criterion.lambda_spatial else None)
-                                result = criterion(out, t_val, val, sat_val, hidden_target, spatial)
+                                result = criterion(out, t_val, val, sat_val, match_initial, spatial)
                                 values = {key: float(value.detach()) for key, value in result.items()}
                                 values.update(geographic_errors(out, val))
+                                values.update(scale_metrics(out, val))
                                 records.append((int(val_pre), int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
@@ -398,7 +424,9 @@ def main():
                     rows = [r for p, c, r in records if p == val_pre and c == val_calls]
                     if not rows:
                         continue
-                    metrics = {key: sum(row[key] for row in rows) / len(rows) for key in rows[0]}
+                    keys = set().union(*(row.keys() for row in rows))
+                    metrics = {key: sum(row[key] for row in rows if key in row) /
+                               sum(key in row for row in rows) for key in keys}
                     validation_results.append({'pre_steps': val_pre, 'calls': val_calls, **metrics})
                     with (output / 'train.log').open('a', encoding='utf-8') as handle:
                         handle.write(json.dumps({'split':'validation','step':step+1,'stage':args.stage,
