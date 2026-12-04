@@ -56,8 +56,6 @@ class RotaryPositionEmbedding2D(nn.Module):
 
     def forward(self, tokens, positions):
         """tokens (B, heads, N, D), positions (B, N, 2) integer (y, x)."""
-        assert tokens.size(-1) % 2 == 0, "Feature dimension must be even"
-        assert positions.ndim == 3 and positions.shape[-1] == 2, "Positions must have shape (batch_size, n_tokens, 2)"
         feature_dim = tokens.size(-1) // 2
         max_position = int(positions.max()) + 1
         cos_comp, sin_comp = self._compute_frequency_components(feature_dim, max_position, tokens.device, tokens.dtype)

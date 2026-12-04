@@ -43,10 +43,8 @@ class DinoV2Encoder(nn.Module):
         dim = x.shape[-1]
         h0, w0 = h // self.patch_size, w // self.patch_size
         M = int(math.sqrt(N))
-        assert N == M * M
         patch_pos_embed = nn.functional.interpolate(patch_pos_embed.reshape(1, M, M, dim).permute(0, 3, 1, 2),
                                                     mode="bicubic", antialias=self.interpolate_antialias, size=(h0, w0))
-        assert (h0, w0) == patch_pos_embed.shape[-2:]
         patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
         return torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1).to(previous_dtype)
 

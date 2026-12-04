@@ -9,7 +9,7 @@ description = "Solv3R: 3D Looped Transformer as a Multi-view Solver"
 readme = "README.md"
 requires-python = ">= 3.11, < 3.13"
 license = "Apache-2.0"
-license-files = ["LICENSE", "roma/LICENSE"]
+license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.5",
     "huggingface_hub",
@@ -34,7 +34,7 @@ Homepage = "https://ubc-vision.github.io/solv3r/"
 Repository = "https://github.com/ubc-vision/solv3r"
 
 [tool.setuptools]
-packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader", "roma", "roma.transformer", "roma.transformer.layers"]
+packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader", "terra3r", "terra3r.network", "terra3r.loss"]
 
 [tool.setuptools.package-data]
 "solv3r.viewer" = ["*.js", "*.css"]

@@ -34,20 +34,15 @@ class SatelliteAlignmentHead(nn.Module):
                                             nn.Linear(hidden_dim, hidden_dim))
         self.blocks = nn.ModuleList([Block(hidden_dim, num_heads, qk_norm=True) for _ in range(depth)])
         self.norm = nn.LayerNorm(hidden_dim)
-        self.recurrent_delta_head = nn.Sequential(nn.Linear(hidden_dim * 2, hidden_dim),
-                                                  nn.GELU(), nn.Linear(hidden_dim, 4))
-        nn.init.zeros_(self.recurrent_delta_head[-1].weight)
-        nn.init.zeros_(self.recurrent_delta_head[-1].bias)
         self.delta_head = nn.Linear(hidden_dim, 8)
         nn.init.normal_(self.delta_head.weight, std=1e-4)
         nn.init.zeros_(self.delta_head.bias)
 
-    def _refine(self, z, sat_state, initial_phi=None, recurrent=False, new_observation_mask=None):
+    def forward(self, z, sat_state):
         uav = self.uav_projection(z[:, 0])
-        satellite = self.satellite_projection(sat_state["static"] + sat_state["memory"])
+        satellite = self.satellite_projection(sat_state["state"])
         satellite = self.satellite_norm(satellite).unsqueeze(0)
-        raw = (uav.new_tensor((0., 0., 1., 1., 0., 0., .5, .5))
-               if initial_phi is None else initial_phi.to(device=uav.device, dtype=uav.dtype))
+        raw = uav.new_tensor((0., 0., 1., 1., 0., 0., .5, .5))
         raw_history, phi_history = [], []
         for _ in range(self.refine_steps):
             phi_embedding = self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
@@ -58,19 +53,7 @@ class SatelliteAlignmentHead(nn.Module):
             for block in self.blocks:
                 h = block(h)
             summary = self.norm(h.mean(dim=1)[0])
-            if recurrent:
-                # Per-window total bounds: yaw 0.1 rad, log scale 0.1, UV 0.05.
-                new_h = h if new_observation_mask is None else h[:, new_observation_mask]
-                new_summary = self.norm(new_h.mean(dim=1)[0])
-                delta = torch.tanh(self.recurrent_delta_head(torch.cat((summary, new_summary))).float())
-                delta = delta * delta.new_tensor((.1, .1, .05, .05)) / self.refine_steps
-                yaw = raw[3:5]
-                cos, sin = delta[0].cos(), delta[0].sin()
-                yaw = torch.stack((yaw[0] * cos - yaw[1] * sin,
-                                   yaw[1] * cos + yaw[0] * sin))
-                raw = torch.cat((raw[:3], yaw, raw[5:6] + delta[1:2], raw[6:8] + delta[2:4]))
-            else:
-                raw = raw + self.delta_head(summary).float()
+            raw = raw + self.delta_head(summary).float()
             raw_history.append(raw)
             phi_history.append(activate_phi(raw))
         phi = phi_history[-1]
@@ -78,29 +61,7 @@ class SatelliteAlignmentHead(nn.Module):
                   "raw_phi_steps": torch.stack(raw_history), "gravity": phi[:3],
                   "yaw_vector": phi[3:5], "log_scale": phi[5],
                   "scale": phi[5].exp(), "translation": phi[6:8]}
-        return result, h
-
-    def forward(self, z, sat_state, initial_phi=None):
-        return self._refine(z, sat_state, initial_phi)[0]
-
-    def stream(self, z, sat_state, state=None, new_observation_mask=None):
-        """Update one alignment in a shared geometry frame and fixed satellite crop.
-
-        The recurrent readout uses both all views and the marked new views.
-        Geometry and the previous phi must use the same coordinate frame.
-        """
-        if new_observation_mask is not None and not new_observation_mask.any():
-            if state is None:
-                raise ValueError("The first window needs new observations")
-            phi = state["phi"]
-            return {"phi": phi, "phi_steps": phi.expand(self.refine_steps, -1),
-                    "raw_phi_steps": phi.expand(self.refine_steps, -1), "gravity": phi[:3],
-                    "yaw_vector": phi[3:5], "log_scale": phi[5], "scale": phi[5].exp(),
-                    "translation": phi[6:8]}, state
-        initial_phi = None if state is None else state["phi"]
-        output, _ = self._refine(z, sat_state, initial_phi, recurrent=state is not None,
-                                 new_observation_mask=new_observation_mask)
-        return output, {"phi": output["phi"]}
+        return result
 
 
 
@@ -160,16 +121,9 @@ def satellite_xy_to_uv(xy, bounds):
 
 
 def metric_scale(scale_norm, scale_pixel, bounds, gsd):
-    """Convert pixel scale to metres and check the map metadata."""
+    """Convert the normalized scale to metres using the crop bounds."""
     bounds = torch.as_tensor(bounds, device=scale_norm.device, dtype=torch.float64)
-    gsd = torch.as_tensor(gsd, device=scale_norm.device, dtype=torch.float64).flatten()
-    if gsd.numel() != 2 or not torch.isfinite(gsd).all() or (gsd <= 0).any():
-        raise ValueError("Satellite GSD must contain positive X and Y pixel sizes")
-    spans = bounds[2:] - bounds[:2]
-    span = spans.max()
-    pixel_span = scale_pixel.double() / scale_norm.double()
-    if not torch.isclose((spans / gsd).max(), pixel_span, rtol=1e-4, atol=1e-4):
-        raise ValueError("Satellite bounds, crop size and GSD are inconsistent")
+    span = (bounds[2:] - bounds[:2]).max()
     return (scale_norm.double() * span).to(scale_pixel.dtype)
 
 

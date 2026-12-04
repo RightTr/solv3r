@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from .block import SolverBlock
+from .joint import CorrespondenceHead
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
@@ -31,7 +32,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8,
-                 enable_grm=False, grm=None):
+                 joint=None):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -40,11 +41,12 @@ class Terra3RNetwork(nn.Module):
 
         self.encoder = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.embed_dim = embed_dim
+        self.joint_interval = int((joint or {}).get("interval", 4))
         self.rope = RotaryPositionEmbedding2D(frequency=100)
         self.position_getter = PositionGetter()
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
-        self.block = SolverBlock(embed_dim, num_heads, rope=self.rope, enable_grm=enable_grm, grm=grm)
+        self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -61,14 +63,15 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.sah = SatelliteAlignmentHead(embed_dim=embed_dim)
+        self.correspondence = CorrespondenceHead(embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder((images - self._mean) / self._std)
 
-    def encode_satellite(self, images):
-        return self.satellite_encoder(images)
+    def encode_satellite(self, images, gsd=None):
+        return self.satellite_encoder(images, gsd=gsd)
 
     def view_tokens(self, S, reference_first=True):
         """Camera and register tokens (S, 5, C). With reference_first, view 0 takes the reference camera token."""
@@ -87,8 +90,7 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     # ------------------------------------------------------------------ outputs
-    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None,
-               streaming=False, alignment_state=None, new_observation_mask=None):
+    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
         world_points_conf, pose_enc (S, 9). The heads run per view, in chunks of decode_chunk_size views."""
         S = z.shape[0]
@@ -107,10 +109,7 @@ class Terra3RNetwork(nn.Module):
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(cat(cam_tokens))
-        if streaming:
-            geo, alignment_state = self.sah.stream(z, sat_state, alignment_state, new_observation_mask)
-        else:
-            geo = self.sah(z, sat_state)
+        geo = self.sah(z, sat_state)
         poses = pose_enc_to_extri_intri(pose_enc.float())[0]
         outputs = {
             "world_points": world_points,         # ray origin + direction x depth
@@ -126,8 +125,6 @@ class Terra3RNetwork(nn.Module):
             "camera_sat_uv": project_to_satellite(poses[:, :3, 3], geo["phi"]),
             "pointmap_sat_uv": project_to_satellite(world_points, geo["phi"]),
         }
-        if streaming:
-            outputs["alignment_state"] = alignment_state
         if satellite_bounds is not None:
             outputs.update(metric_alignment(depth, world_points, poses, geo["phi"],
                                             satellite_bounds, satellite_gsd, outputs["scale_pixel"]))

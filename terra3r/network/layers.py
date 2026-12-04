@@ -14,7 +14,6 @@ class Attention(nn.Module):
 
     def __init__(self, dim, num_heads=8, qkv_bias=True, proj_bias=True, qk_norm=False, rope=None):
         super().__init__()
-        assert dim % num_heads == 0, "dim should be divisible by num_heads"
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
@@ -82,5 +81,4 @@ class PatchEmbed(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         _, _, H, W = x.shape
-        assert H % self.patch_size[0] == 0 and W % self.patch_size[1] == 0, f"image size {H}x{W} is not a multiple of the patch size"
         return self.proj(x).flatten(2).transpose(1, 2)

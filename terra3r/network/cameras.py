@@ -76,7 +76,6 @@ def quat_to_mat(quaternions: Tensor) -> Tensor:
 
 def to4x4(pose: Tensor) -> Tensor:
     """(..., 3, 4) -> (..., 4, 4) with the homogeneous row [0, 0, 0, 1]."""
-    assert pose.shape[-2:] == (3, 4), f"Expected 3x4 pose, got {pose.shape}"
     batch_shape = pose.shape[:-2]
     constants = torch.tensor([0.0, 0.0, 0.0, 1.0], device=pose.device, dtype=pose.dtype)
     constants = constants.view(*([1] * len(batch_shape)), 1, 4).expand(*batch_shape, 1, 4)

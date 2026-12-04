@@ -1,4 +1,4 @@
-"""DINOv2 satellite patch features with full-image Fourier positions."""
+"""DINOv2 satellite patch features with crop-relative Fourier positions."""
 
 import math
 
@@ -17,17 +17,18 @@ class SatelliteEnc(nn.Module):
         self.backbone.requires_grad_(False)
         self.position_projection = nn.Linear(32, embed_dim)
         self.output_projection = nn.Linear(embed_dim, embed_dim)
+        self.gsd_projection = nn.Linear(2, embed_dim, bias=False)
         self.register_buffer("frequencies", 2.0 ** torch.arange(8), persistent=False)
         self.register_buffer("_mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("_std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1), persistent=False)
 
-    def forward(self, images):
+    def forward(self, images, gsd=None):
         """Encode satellite patches using normalized input-image positions."""
         _, _, height, width = images.shape
         grid_h, grid_w = height // self.patch_size, width // self.patch_size
         device = images.device
-        y = (torch.arange(grid_h, device=device, dtype=torch.float32) + .5) / grid_h
-        x = (torch.arange(grid_w, device=device, dtype=torch.float32) + .5) / grid_w
+        y = (torch.arange(grid_h, device=device, dtype=torch.float32) * self.patch_size + (self.patch_size - 1) / 2) / (height - 1)
+        x = (torch.arange(grid_w, device=device, dtype=torch.float32) * self.patch_size + (self.patch_size - 1) / 2) / (width - 1)
         yy, xx = torch.meshgrid(y, x, indexing="ij")
         crop_xy = torch.stack((xx, yy), dim=-1).reshape(1, -1, 2)
         angles = 2 * math.pi * crop_xy[..., None] * self.frequencies.float()
@@ -38,6 +39,9 @@ class SatelliteEnc(nn.Module):
             features = self.backbone((images - self._mean) / self._std)
         features = features + position.to(features.dtype)
         static = self.output_projection(features[0])
-        return {"static": static, "memory": torch.zeros_like(static), "xy": crop_xy[0],
+        if gsd is not None:
+            scale = torch.as_tensor(gsd, device=static.device, dtype=torch.float32).reshape(2)
+            static = static + self.gsd_projection(scale.log().to(self.gsd_projection.weight.dtype))
+        return {"static": static, "state": static.clone(), "xy": crop_xy[0],
                 "grid_size": (grid_h, grid_w), "image_size": (height, width)}
 

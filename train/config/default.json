@@ -1,24 +1,13 @@
 {
   "model": {
-    "enable_grm": true,
-    "grm": {
-      "hidden_dim": 1024,
-      "num_heads": 8,
-      "memory_update": true,
-      "geometry_feedback": true,
-      "feedback_gate_init": 0.0
-    },
-    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt",
-    "roma_block_index": 4
-  },
-  "roma_teacher": {
-    "dino_checkpoint": "/home/pi/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth",
-    "roma_checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/matchanything_roma/matchanything_roma.ckpt"
+    "joint": {
+      "interval": 4
+    }
   },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_long_roma5_stage1"
+    "output": "experiments/terra3r_joint_stage1"
   },
   "train": {
     "stage": 1,
@@ -33,7 +22,7 @@
     "lr": 0.0001,
     "warmup": 500,
     "accumulate": 1,
-    "gradient_checkpointing": false,
+    "gradient_checkpointing": true,
     "device": "cuda",
     "teacher_device": "cuda",
     "weight_decay": 0.01,
@@ -47,8 +36,8 @@
   },
   "stages": {
     "1": {
-      "name": "learn_uav_sat_correspondence",
-      "differentiable_calls": 4,
+      "name": "joint_correspondence",
+      "differentiable_calls": 16,
       "pre_calls_start": [
         0,
         0
@@ -71,14 +60,8 @@
           "point_xy": 1.0,
           "point_3d": 0.0
         },
-        "lambda_hidden": 0.5,
         "lambda_spatial": 1.0
-      },
-      "grm": {
-        "memory_update": false,
-        "geometry_feedback": false
-      },
-      "hidden_mask_ratio": 0.15
+      }
     },
     "2": {
       "name": "joint_geography_and_geometry",
@@ -87,9 +70,9 @@
         "lr": 5e-05,
         "gradient_checkpointing": true,
         "warmup": 500,
-        "output": "experiments/terra3r_long_roma5_stage2"
+        "output": "experiments/terra3r_joint_stage2"
       },
-      "differentiable_calls": 8,
+      "differentiable_calls": 16,
       "pre_calls_start": [
         0,
         0
@@ -112,20 +95,19 @@
           "point_xy": 1.0,
           "point_3d": 1.0
         },
-        "lambda_hidden": 0.5
-      },
-      "hidden_mask_ratio": 0.15
+        "lambda_spatial": 1.0
+      }
     },
     "3": {
       "name": "random_depth_stability",
       "train": {
         "steps": 10000,
         "lr": 2e-05,
-        "gradient_checkpointing": false,
+        "gradient_checkpointing": true,
         "warmup": 500,
-        "output": "experiments/terra3r_long_roma5_stage3"
+        "output": "experiments/terra3r_joint_stage3"
       },
-      "differentiable_calls": 8,
+      "differentiable_calls": 16,
       "pre_calls_start": [
         0,
         8
@@ -149,9 +131,8 @@
           "point_xy": 1.0,
           "point_3d": 1.0
         },
-        "lambda_hidden": 0.5
-      },
-      "hidden_mask_ratio": 0.15
+        "lambda_spatial": 1.0
+      }
     }
   }
 }
