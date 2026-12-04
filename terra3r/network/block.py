@@ -8,7 +8,6 @@ import torch
 from torch import nn
 
 from .layers import Attention, LayerScale, Mlp
-from .joint import SatelliteJointOperator
 
 
 class GatedAttentionBlock(nn.Module):
@@ -47,7 +46,6 @@ class SolverBlock(nn.Module):
         self.inj = nn.Linear(dim, dim)
         self.register_buffer("target_rms", torch.ones(4))
         self.requires_grad_(False)
-        self.joint_adapter = SatelliteJointOperator(dim, num_heads, mlp_ratio)
 
     def _frame(self, z, x0, pos):
         return self.frame_attn(z + self.inj(self.inj_norm(x0)), self.g_frame, pos)
@@ -55,15 +53,10 @@ class SolverBlock(nn.Module):
     def _rescale(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
-    def forward(self, z, x0, pos, sat_state, joint_call=True):
+    def forward(self, z, x0, pos):
         S, P, C = z.shape
         y = self._frame(z, x0, pos)
         y = self.global_attn(y.reshape(1, S * P, C), self.g_global)
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
         z = self._rescale(y, rms).reshape(S, P, C)
-        if joint_call:
-            z, satellite, align = self.joint_adapter(
-                z, sat_state['state'], sat_state['static'], sat_state['align_token'])
-            sat_state = {**sat_state, 'state': satellite, 'align_token': align}
-        return z, sat_state
-
+        return z

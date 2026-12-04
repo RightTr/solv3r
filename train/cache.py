@@ -21,7 +21,7 @@ class TeacherCache:
             digest.update(source.read_bytes())
         for name in ('dataloader/base.py', 'dataloader/movingdrone.py', 'dataloader/dataset.py'):
             digest.update((root / name).read_bytes())
-        self.version = f'cache-v3:16:{torch.__version__}:{precision}:{digest.hexdigest()}'
+        self.version = f'cache-v4:32:{torch.__version__}:{precision}:{digest.hexdigest()}'
 
     def key(self, sample, kind='uav'):
         sequence = Path(sample['sequence'])

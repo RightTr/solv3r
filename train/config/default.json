@@ -1,13 +1,9 @@
 {
-  "model": {
-    "joint": {
-      "interval": 4
-    }
-  },
+  "model": {},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_joint_stage1"
+    "output": "experiments/terra3r_two_pass_stage1"
   },
   "train": {
     "stage": 1,
@@ -38,103 +34,46 @@
   },
   "stages": {
     "1": {
-      "name": "joint_correspondence",
+      "name": "satellite_alignment",
       "differentiable_calls": 16,
-      "pre_calls_start": [
-        0,
-        0
-      ],
-      "pre_calls_end": [
-        0,
-        0
-      ],
-      "perturb_probability": 0.0,
-      "validation_pre_calls": [
-        0
-      ],
       "loss": {
-        "lambda_sat": 0.05,
-        "lambda_geo": 0.0,
+        "lambda_geo": 1.0,
         "lambda_distill": 0.0,
-        "satellite_weights": {
-          "camera_xy": 1.0,
-          "point_xy": 1.0,
-          "point_3d": 0.2
-        },
         "lambda_spatial": 1.0
       }
     },
     "2": {
-      "name": "joint_geography_and_geometry",
+      "name": "solver_finetune",
       "train": {
         "steps": 15000,
         "lr": 5e-05,
         "warmup": 500,
-        "output": "experiments/terra3r_joint_stage2"
+        "output": "experiments/terra3r_two_pass_stage2"
       },
       "differentiable_calls": 16,
-      "pre_calls_start": [
-        0,
-        0
-      ],
-      "pre_calls_end": [
-        0,
-        0
-      ],
-      "perturb_probability": 0.0,
-      "validation_pre_calls": [
-        0
-      ],
       "loss": {
-        "lambda_sat": 0.05,
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
-        "satellite_weights": {
-          "camera_xy": 1.0,
-          "point_xy": 1.0,
-          "point_3d": 1.0
-        },
         "lambda_spatial": 1.0
       }
     },
     "3": {
-      "name": "random_depth_stability",
+      "name": "continued_solver_finetune",
       "train": {
         "steps": 10000,
         "lr": 2e-05,
         "warmup": 500,
-        "output": "experiments/terra3r_joint_stage3"
+        "output": "experiments/terra3r_two_pass_stage3"
       },
       "differentiable_calls": 16,
-      "pre_calls_start": [
-        0,
-        8
-      ],
-      "pre_calls_end": [
-        16,
-        40
-      ],
-      "perturb_probability": 0.15,
-      "validation_pre_calls": [
-        0,
-        16
-      ],
       "loss": {
-        "lambda_sat": 0.05,
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
-        "satellite_weights": {
-          "camera_xy": 1.0,
-          "point_xy": 1.0,
-          "point_3d": 1.0
-        },
         "lambda_spatial": 1.0
       }
     }
   },
   "experiment": {
-    "freeze_z_feedback": false,
-    "evaluate_wrong_satellite": true,
-    "log_phi_refinement": true
+    "evaluate_wrong_satellite": true
   }
 }

@@ -3,7 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from .satellite import target_points
+from .targets import target_points
 
 
 def correspondence_targets(satellite_xy, targets, patch_size, min_valid):

@@ -17,7 +17,6 @@ class SatelliteEnc(nn.Module):
         self.backbone.requires_grad_(False)
         self.position_projection = nn.Linear(32, embed_dim)
         self.output_projection = nn.Linear(embed_dim, embed_dim)
-        self.align_token = nn.Parameter(torch.zeros(1, embed_dim))
         self.gsd_projection = nn.Linear(2, embed_dim, bias=False)
         self.register_buffer("frequencies", 2.0 ** torch.arange(8), persistent=False)
         self.register_buffer("_mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1), persistent=False)
@@ -44,6 +43,6 @@ class SatelliteEnc(nn.Module):
         if gsd is not None:
             scale = torch.as_tensor(gsd, device=static.device, dtype=torch.float32).reshape(2)
             static = static + self.gsd_projection(scale.log().to(self.gsd_projection.weight.dtype))
-        return {"static": static, "state": static.clone(), "align_token": self.align_token, "xy": crop_xy[0],
+        return {"features": static, "xy": crop_xy[0],
                 "grid_size": (grid_h, grid_w), "image_size": (height, width)}
 
