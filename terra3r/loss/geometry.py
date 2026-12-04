@@ -21,11 +21,12 @@ def geometry_loss(outputs, targets):
     """
     from dvlt.common.constants import DataField
     from dvlt.common.rays import compute_world_rays
-    from dvlt.model_components.loss import MultiTaskLoss, PointLoss, DepthLoss, CameraLoss
+    from dvlt.model_components.loss import MultiTaskLoss, PointLoss, DepthLoss, RayLoss, CameraLoss
 
     criterion = MultiTaskLoss(losses={
         'pmap': {'loss_class': PointLoss, 'weight': 1., 'kwargs': {'grad_loss': None, 'disable_conf': True}},
         'depth': {'loss_class': DepthLoss, 'weight': 1., 'kwargs': {'grad_loss': 'edge', 'disable_conf': True}},
+        'ray': {'loss_class': RayLoss, 'weight': 1., 'kwargs': {}},
         'cam': {'loss_class': CameraLoss, 'weight': 1., 'kwargs': {}},
     }, normalize=True, skip_missing=False)
     depth = targets['depth'].float()
@@ -57,5 +58,5 @@ def geometry_loss(outputs, targets):
                    ('world_points', 'world_points_conf', 'depth', 'depth_conf', 'rays', 'pose_enc')}
     total, metrics, _ = criterion(predictions, batch)
     return {'geo_total': total, 'geo_point': metrics['loss_pmap'],
-            'geo_depth': metrics['loss_depth'],
+            'geo_depth': metrics['loss_depth'], 'geo_ray': metrics['loss_ray'],
             'geo_camera': metrics['loss_cam']}
