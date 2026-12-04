@@ -1,5 +1,6 @@
 """On-disk cache for frozen teacher and encoder outputs."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -18,14 +19,22 @@ class TeacherCache:
         root = Path(__file__).resolve().parent.parent
         for source in sorted((root / 'solv3r').rglob('*.py')):
             digest.update(source.read_bytes())
-        self.version = f'cache-v2:16:{torch.__version__}:{precision}:{digest.hexdigest()}'
+        for name in ('dataloader/base.py', 'dataloader/movingdrone.py', 'dataloader/dataset.py'):
+            digest.update((root / name).read_bytes())
+        self.version = f'cache-v3:16:{torch.__version__}:{precision}:{digest.hexdigest()}'
 
-    def key(self, sample):
-        image = sample['rgb'].contiguous().cpu()
-        digest = hashlib.sha256(self.version.encode())
-        digest.update(str((tuple(image.shape), str(image.dtype))).encode())
-        digest.update(image.numpy().tobytes())
-        return self.directory / f'{digest.hexdigest()}.pt'
+    def key(self, sample, kind='uav'):
+        sequence = Path(sample['sequence'])
+        source = sequence / 'video.mp4' if kind == 'uav' else Path(sample['satellite_dop_path'])
+        stat = source.stat()
+        metadata = {'kind': kind, 'path': str(source.resolve()), 'size': stat.st_size,
+                    'mtime_ns': stat.st_mtime_ns, 'version': self.version}
+        if kind == 'uav':
+            metadata.update(frames=sample['frame_ids'].tolist(), shape=list(sample['rgb'].shape))
+        else:
+            metadata.update(crop=sample['satellite_crop_box'].tolist(), shape=list(sample['satellite'].shape))
+        key = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
+        return self.directory / f'{kind}-{key}.pt'
 
     def get(self, path, device):
         if path.exists():
@@ -59,10 +68,6 @@ class FeatureCache(TeacherCache):
                      'terra3r/network/network.py', 'terra3r/network/satellite_enc.py'):
             digest.update((Path(__file__).resolve().parent.parent / name).read_bytes())
         self.version = digest.hexdigest()
-
-    def key(self, image, kind):
-        path = super().key({'rgb': image})
-        return path.with_name(kind + '-' + path.name)
 
     def get(self, path, device):
         if path.exists():
