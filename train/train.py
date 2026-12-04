@@ -6,7 +6,8 @@ import json
 import math
 import os
 import random
-from contextlib import nullcontext
+import shutil
+import time
 from pathlib import Path
 
 import torch
@@ -17,16 +18,15 @@ from torch.utils.data.distributed import DistributedSampler
 from .cache import FeatureCache, TeacherCache
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
-from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
 from solv3r import Solv3R
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
-from terra3r.loss.spatial import spatial_loss
+from terra3r.loss.spatial import spatial_loss, matching_recall
 from terra3r.network import Terra3RNetwork
-from terra3r.network.sah import satellite_uv_to_xy, metric_scale
+from terra3r.network.sah import satellite_uv_to_xy, metric_scale, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri
 
 
@@ -47,8 +47,7 @@ def keep_frozen_eval(model):
     model.camera_head.eval()
 
 
-def rollout(model, x0, pos, sat_state, steps, pre_steps=0,
-            perturb=False, use_checkpoint=False):
+def rollout(model, x0, pos, sat_state, steps, pre_steps=0, perturb=False):
     z = x0.clone()
     static = sat_state['static']
     for step in range(pre_steps + steps):
@@ -66,18 +65,8 @@ def rollout(model, x0, pos, sat_state, steps, pre_steps=0,
                 reset = torch.rand(z.shape[0], device=z.device) < .5
                 z = torch.where(reset[:, None, None], x0, z)
         apply_joint = (step + 1) % model.joint_interval == 0
-        def run(current, satellite, static, align, apply_joint=apply_joint):
-            updated, state = model.block(
-                current, x0, pos, {'state': satellite, 'static': static, 'align_token': align},
-                joint_call=apply_joint)
-            return updated, state['state'], state['align_token']
         with torch.set_grad_enabled(torch.is_grad_enabled() and differentiable):
-            if use_checkpoint and differentiable and torch.is_grad_enabled():
-                z, satellite, align = checkpoint(run, z, sat_state['state'], static,
-                                                 sat_state['align_token'], use_reentrant=False)
-            else:
-                z, satellite, align = run(z, sat_state['state'], static, sat_state['align_token'])
-        sat_state = {**sat_state, 'state': satellite, 'align_token': align}
+            z, sat_state = model.block(z, x0, pos, sat_state, joint_call=apply_joint)
     sat_state['uav_patches'] = z[:, model.patch_start_idx:].reshape(-1, z.shape[-1])
     return z, sat_state
 
@@ -90,8 +79,7 @@ def load_base(model, path):
     model.satellite_encoder.backbone.requires_grad_(False)
 
 
-def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False,
-            sat_state=None, global_phi=None):
+def predict(model, sample, steps, pre_steps=0, perturb=False, sat_state=None, global_phi=None):
     """Solve a window; pass the returned satellite state and raw global_phi to the next.
 
     All windows must already use the same reconstruction frame and satellite crop.
@@ -107,15 +95,14 @@ def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpoin
     sat = (model.encode_satellite(satellite, sample.get('satellite_gsd'),
                                   features=sample.get('satellite_features'))
            if sat_state is None else sat_state)
-    z, sat = rollout(model, x0, pos, sat, steps, pre_steps=pre_steps, perturb=perturb, use_checkpoint=gradient_checkpointing)
+    z, sat = rollout(model, x0, pos, sat, steps, pre_steps=pre_steps, perturb=perturb)
     pred = model.decode(z, h, w, pos, sat, global_phi=global_phi)
     return pred, sat
 
 
 def scene_loss(model, sample, stage, criterion, teacher_output,
-               pre_steps=0, perturb=False, gradient_checkpointing=False, spatial_options=None):
-    pred, sat = predict(model, sample, stage['differentiable_calls'], pre_steps, perturb,
-                        gradient_checkpointing)
+               pre_steps=0, perturb=False, spatial_options=None):
+    pred, sat = predict(model, sample, stage['differentiable_calls'], pre_steps, perturb)
     spatial = (spatial_loss(model.correspondence, sat['uav_patches'], sat['state'],
                             sat['xy'], sample, patch_size=model.patch_size, **(spatial_options or {}))
                if criterion.lambda_spatial else None)
@@ -124,14 +111,29 @@ def scene_loss(model, sample, stage, criterion, teacher_output,
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion):
+    def __init__(self, model, criterion, device):
         super().__init__()
         self.model = model
         self.criterion = criterion
+        self.streams = [torch.cuda.Stream(device=device) for _ in range(2)]
 
-    def forward(self, sample, stage, teacher_output, pre_steps, perturb, gradient_checkpointing, spatial_options):
-        return scene_loss(self.model, sample, stage, self.criterion, teacher_output,
-                          pre_steps, perturb, gradient_checkpointing, spatial_options)
+    def forward(self, windows, stage, spatial_options):
+        current = torch.cuda.current_stream()
+        results = []
+        for stream, (sample, teacher_output, pre_steps, perturb) in zip(self.streams, windows):
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                results.append(scene_loss(self.model, sample, stage, self.criterion, teacher_output,
+                                          pre_steps, perturb, spatial_options))
+        for stream in self.streams:
+            current.wait_stream(stream)
+        losses = {key: torch.stack([result[2][key] for result in results]).mean()
+                  for key in results[0][2]}
+        return results, losses
+
+
+def window_batch(samples):
+    return samples
 
 
 def move(sample, device):
@@ -203,16 +205,37 @@ def geographic_errors(pred, sample):
     return metrics
 
 
-def save_state(output, model, optimizer, scheduler, step, args, stage, rank_rng=None):
+
+def refinement_errors(pred, sample):
+    camera = pose_enc_to_extri_intri(pred['pose_enc'].float())[0][:, :3, 3]
+    gt_camera = sample['absolute_poses'][:, :2, 3].float()
+    points, mask = target_points(sample)
+    bounds = sample['satellite_bounds']
+    values = {}
+    for index, phi in enumerate(pred['phi_steps'], 1):
+        xy = satellite_uv_to_xy(project_to_satellite(camera, phi), bounds)
+        valid_camera = torch.isfinite(xy).all(-1) & torch.isfinite(gt_camera).all(-1)
+        if bool(valid_camera.any()):
+            values[f'phi{index}_camera_xy_error_m'] = float((xy[valid_camera] - gt_camera[valid_camera]).norm(dim=-1).mean())
+        xy_points = satellite_uv_to_xy(project_to_satellite(pred['world_points'], phi), bounds)
+        valid = mask & torch.isfinite(xy_points).all(-1)
+        if bool(valid.any()):
+            values[f'phi{index}_point_xy_error_m'] = float((xy_points[valid] - points[..., :2][valid]).norm(dim=-1).mean())
+    return values
+
+def save_state(output, model, optimizer, scheduler, step, args, stage, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 stage_config=stage, torch_rng=torch.get_rng_state(), python_rng=random.getstate(),
-                 cuda_rng=torch.cuda.get_rng_state_all() if args.device.startswith('cuda') else None,
-                 architecture='satellite_joint_v1', joint_interval=model.joint_interval, rank_rng=rank_rng)
+                 stage_config=stage, architecture='satellite_joint_v1',
+                 joint_interval=model.joint_interval, rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
     temporary.replace(path)
+    if best:
+        temporary = output / 'best.pt.tmp'
+        shutil.copyfile(path, temporary)
+        temporary.replace(output / 'best.pt')
 
 
 def make_args():
@@ -234,20 +257,15 @@ def make_args():
     parser.add_argument('--stride', type=int)
     parser.add_argument('--lr', type=float)
     parser.add_argument('--warmup', type=int)
-    parser.add_argument('--accumulate', type=int)
     parser.add_argument('--validate-every', type=int)
     parser.add_argument('--resume')
     parser.add_argument('--init', help='load model weights only from previous stage checkpoint')
-    parser.add_argument('--gradient-checkpointing', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--num-workers', type=int, default=0)
-    parser.add_argument('--pin-memory', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--spatial-chunk-size', type=int, default=128)
-    parser.add_argument('--spatial-checkpointing', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--log-every', type=int, default=25)
+    parser.add_argument('--freeze-z-feedback', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--teacher-cache', default=None)
     parser.add_argument('--feature-cache', default=None)
-    parser.add_argument('--device')
-    parser.add_argument('--teacher-device')
     parser.add_argument('--weight-decay', type=float)
     parser.add_argument('--grad-clip', type=float)
     parser.add_argument('--seed', type=int)
@@ -264,16 +282,12 @@ def make_args():
 def main():
     args, stage, config = make_args()
     from dataloader import TerraDataset
-    world_size = int(os.environ.get('WORLD_SIZE', 1))
-    rank = int(os.environ.get('RANK', 0))
-    local_rank = int(os.environ.get('LOCAL_RANK', 0))
-    distributed = world_size > 1
-    if distributed:
-        torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend='nccl')
-        device = torch.device('cuda', local_rank)
-    else:
-        device = torch.device(args.device)
+    world_size = int(os.environ['WORLD_SIZE'])
+    rank = int(os.environ['RANK'])
+    local_rank = int(os.environ['LOCAL_RANK'])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend='nccl')
+    device = torch.device('cuda', local_rank)
     random.seed(args.seed + rank)
     torch.manual_seed(args.seed + rank)
     output = Path(args.output)
@@ -282,8 +296,8 @@ def main():
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'stage': stage}, indent=2))
-    if distributed:
-        dist.barrier()
+    dist.barrier()
+    experiment = config.get('experiment', {})
     split = json.loads(Path(args.split).read_text())
     train_set = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                              image_size=args.image_size, crop_max_side=args.crop_max_side)
@@ -293,34 +307,35 @@ def main():
         count = min(len(val_set), args.val_max_windows)
         indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
         val_set = torch.utils.data.Subset(val_set, indices)
-    loader_options = dict(num_workers=args.num_workers, pin_memory=args.pin_memory)
-    if args.num_workers:
-        loader_options.update(persistent_workers=True, prefetch_factor=2, multiprocessing_context='spawn')
-    sampler = DistributedSampler(train_set, shuffle=True, seed=args.seed) if distributed else None
-    train_loader = DataLoader(train_set, batch_size=None, shuffle=sampler is None, sampler=sampler, **loader_options)
+    loader_options = dict(num_workers=args.num_workers, pin_memory=True,
+                          persistent_workers=True, prefetch_factor=2, multiprocessing_context='spawn')
+    sampler = DistributedSampler(train_set, shuffle=True, seed=args.seed)
+    train_loader = DataLoader(train_set, batch_size=2, sampler=sampler,
+                              collate_fn=window_batch, drop_last=True, **loader_options)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
-    spatial_options = dict(chunk_size=args.spatial_chunk_size, use_checkpoint=args.spatial_checkpointing)
+    spatial_options = dict(chunk_size=args.spatial_chunk_size)
     model_config = config.get('model', {})
     model = Terra3RNetwork(joint=model_config.get('joint'))
     load_base(model, args.checkpoint)
     if args.init:
         previous = torch.load(args.init, map_location='cpu', weights_only=False)
         model.load_state_dict(previous['model'], strict=True)
+    freeze_z = (experiment.get('freeze_z_feedback', False)
+                if args.freeze_z_feedback is None else args.freeze_z_feedback)
+    if freeze_z:
+        model.block.joint_adapter.gate_z.data.zero_()
+        model.block.joint_adapter.gate_z.requires_grad_(False)
     model = model.to(device).train()
     keep_frozen_eval(model)
     criterion = Terra3RLoss(**stage['loss'])
     teacher = None
-    teacher_device = device if distributed else torch.device(args.teacher_device)
+    teacher_device = device
     if stage['loss']['lambda_distill'] > 0:
         teacher = Solv3R.from_pretrained(args.checkpoint, device=str(teacher_device))
         teacher.eval()
         teacher.requires_grad_(False)
-    teacher_cache = (TeacherCache(args.teacher_cache, args.checkpoint,
-                                  'bf16' if teacher_device.type == 'cuda' else 'fp32')
-                     if teacher is not None and args.teacher_cache else None)
-    feature_cache = (FeatureCache(args.feature_cache, args.checkpoint,
-                                  'bf16' if device.type == 'cuda' else 'fp32')
-                     if args.feature_cache else None)
+    teacher_cache = TeacherCache(args.teacher_cache, args.checkpoint, 'bf16') if teacher else None
+    feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     def schedule(step):
@@ -329,115 +344,105 @@ def main():
         return warmup * decay
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     start = 0
+    best_score = float('inf')
     if args.resume:
         state = torch.load(args.resume, map_location='cpu', weights_only=False)
         model.load_state_dict(state['model'], strict=True)
+        if freeze_z:
+            model.block.joint_adapter.gate_z.data.zero_()
         optimizer.load_state_dict(state['optimizer'])
         scheduler.load_state_dict(state['scheduler'])
         start = int(state['step'])
-        rng = (state['rank_rng'][rank] if distributed and state.get('rank_rng')
-               else {'torch': state['torch_rng'], 'python': state['python_rng'], 'cuda': None})
+        best_score = state.get('best_score', float('inf'))
+        rng = state['rank_rng'][rank]
         torch.set_rng_state(rng['torch'].cpu())
         random.setstate(rng['python'])
-        if device.type == 'cuda':
-            if rng['cuda'] is not None:
-                torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
-            elif state.get('cuda_rng') is not None:
-                torch.cuda.set_rng_state_all(state['cuda_rng'])
-    training_step = TrainingStep(model, criterion)
-    if distributed:
-        training_step = DistributedDataParallel(training_step, device_ids=[local_rank],
-                                                broadcast_buffers=False, find_unused_parameters=True)
-    if feature_cache:
-        feature_cache.bind(model)
-    amp = lambda: torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext()
-    epoch = 0
-    if sampler is not None:
-        epoch, offset = divmod(start * args.accumulate, len(train_loader))
-        sampler.set_epoch(epoch)
-    else:
-        offset = 0
+        torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
+    training_step = DistributedDataParallel(TrainingStep(model, criterion, device), device_ids=[local_rank],
+                                            broadcast_buffers=False, find_unused_parameters=True)
+    feature_cache.bind(model)
+    epoch, offset = divmod(start, len(train_loader))
+    sampler.set_epoch(epoch)
     iterator = iter(train_loader)
     for _ in range(offset):
         next(iterator)
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps,
                     desc=f"Stage {args.stage}: {stage.get('name', '')}", unit='step', disable=rank != 0)
+    last_log_time, last_log_step = time.monotonic(), start
     for step in progress:
         optimizer.zero_grad(set_to_none=True)
-        loss_sums = {}
-        for microbatch in range(args.accumulate):
-            try:
-                sample = next(iterator)
-            except StopIteration:
-                epoch += 1
-                if sampler is not None:
-                    sampler.set_epoch(epoch)
-                iterator = iter(train_loader)
-                sample = next(iterator)
-            cache_path = teacher_cache.key(sample) if teacher_cache else None
-            feature_paths = ({'uav_features': feature_cache.key(sample['rgb'], 'uav'),
-                              'satellite_features': feature_cache.key(sample['satellite'], 'satellite')}
-                             if feature_cache else {})
-            sample = move(sample, device)
-            sample['world_points'], sample['point_mask'] = target_points(sample)
-            pre = sample_pre_calls(stage, step / max(args.steps - 1, 1))
-            perturb = pre > 0 and random.random() < stage['perturb_probability']
-            sync = (training_step.no_sync() if distributed and microbatch + 1 < args.accumulate
-                    else nullcontext())
-            with sync, amp():
-                if feature_cache:
-                    for key, path in feature_paths.items():
-                        cached = feature_cache.get(path, device)
-                        if cached is None:
-                            with torch.no_grad():
-                                if key == 'uav_features':
-                                    cached = model.encode_images(sample['rgb'])
-                                else:
-                                    encoder = model.satellite_encoder
-                                    cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-                            feature_cache.put(path, cached)
-                        sample[key] = cached
+        try:
+            samples = next(iterator)
+        except StopIteration:
+            epoch += 1
+            sampler.set_epoch(epoch)
+            iterator = iter(train_loader)
+            samples = next(iterator)
+        windows = []
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            for sample in samples:
+                cache_path = teacher_cache.key(sample) if teacher_cache else None
+                feature_paths = {'uav_features': feature_cache.key(sample['rgb'], 'uav'),
+                                 'satellite_features': feature_cache.key(sample['satellite'], 'satellite')}
+                sample = move(sample, device)
+                sample['world_points'], sample['point_mask'] = target_points(sample)
+                pre = sample_pre_calls(stage, step / max(args.steps - 1, 1))
+                perturb = pre > 0 and random.random() < stage['perturb_probability']
+                for key, path in feature_paths.items():
+                    cached = feature_cache.get(path, device)
+                    if cached is None:
+                        with torch.no_grad():
+                            if key == 'uav_features':
+                                cached = model.encode_images(sample['rgb'])
+                            else:
+                                encoder = model.satellite_encoder
+                                cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+                        feature_cache.put(path, cached)
+                    sample[key] = cached
                 target = teacher_cache.get(cache_path, device) if teacher_cache else None
                 if teacher is not None and target is None:
                     target = teacher_predict(teacher, sample, teacher_device, device)
-                    if teacher_cache:
-                        teacher_cache.put(cache_path, target)
-                pred, sat, losses = training_step(sample, stage, target, pre, perturb,
-                                                  args.gradient_checkpointing, spatial_options)
-                (losses['total'] / args.accumulate).backward()
-            for key, value in losses.items():
-                loss_sums[key] = loss_sums.get(key, 0.) + value.detach() / args.accumulate
+                    teacher_cache.put(cache_path, target)
+                windows.append((sample, target, pre, perturb))
+            results, losses = training_step(windows, stage, spatial_options)
+            losses['total'].backward()
+        pred, sat, _ = results[0]
+        sample, _, pre, _ = windows[0]
+        loss_sums = {key: value.detach() for key, value in losses.items()}
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
         if rank == 0 and ((step + 1) % args.log_every == 0 or (step + 1) % args.validate_every == 0 or step + 1 == args.steps):
-            log = {**{key: float(value) for key, value in loss_sums.items()}, **geographic_errors(pred, sample), **scale_metrics(pred, sample), 'step': step+1, 'stage': args.stage,
+            now = time.monotonic()
+            throughput = (step + 1 - last_log_step) * world_size * len(windows) / (now - last_log_time)
+            last_log_time, last_log_step = now, step + 1
+            log = {**{key: float(value) for key, value in loss_sums.items()},
+                   'windows_per_second': throughput, **geographic_errors(pred, sample), **scale_metrics(pred, sample), 'step': step+1, 'stage': args.stage,
                    'pre_steps': pre, 'unroll': stage['differentiable_calls'],
                    'satellite_state_rms': float(sat['state'].detach().float().square().mean().sqrt()),
                    'feedback_gate': float(model.block.joint_adapter.gate_z.detach()),
                    'scale': float(pred['geo_state']['scale'].detach()),
                    'lr': float(optimizer.param_groups[0]['lr']),
-                   'gpu_peak_bytes': torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0}
+                   'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
-            progress.set_postfix(loss=f"{log['total']:.4f}", spatial=f"{log['spatial']:.4f}")
+            progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")
         if (step + 1) % args.validate_every == 0 or (step + 1) == args.steps:
-            rank_rng = None
-            if distributed:
-                local_rng = {'torch': torch.get_rng_state(), 'python': random.getstate(),
-                             'cuda': torch.cuda.get_rng_state(device)}
-                rank_rng = [None] * world_size
-                dist.all_gather_object(rank_rng, local_rng)
+            local_rng = {'torch': torch.get_rng_state(), 'python': random.getstate(),
+                         'cuda': torch.cuda.get_rng_state(device)}
+            rank_rng = [None] * world_size
+            dist.all_gather_object(rank_rng, local_rng)
             if rank != 0:
                 dist.barrier()
                 continue
             model.eval()
             records = []
+            wrong_samples = {}
             with torch.no_grad():
                 for val in tqdm(val_loader, desc='Validation', unit='scene', leave=False):
                     val = move(val, device)
                     val['world_points'], val['point_mask'] = target_points(val)
-                    with amp():
+                    with torch.autocast('cuda', dtype=torch.bfloat16):
                         t_val = teacher_predict(teacher, val, teacher_device, device) if teacher else None
                         for val_pre in stage.get('validation_pre_calls', [0]):
                             for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
@@ -450,6 +455,38 @@ def main():
                                 values = {key: float(value.detach()) for key, value in result.items()}
                                 values.update(geographic_errors(out, val))
                                 values.update(scale_metrics(out, val))
+                                values.update(matching_recall(model.correspondence, sat_val['uav_patches'],
+                                                              sat_val['state'], sat_val['xy'], val,
+                                                              patch_size=model.patch_size,
+                                                              chunk_size=args.spatial_chunk_size))
+                                if all(key in values for key in ('camera_xy_error_m', 'point_xy_error_m',
+                                                                  'scale_relative_error')):
+                                    span = float((val['satellite_bounds'][2:] - val['satellite_bounds'][:2]).max())
+                                    values['alignment_score'] = ((values['camera_xy_error_m'] +
+                                                                   values['point_xy_error_m']) / span +
+                                                                  values['scale_relative_error'])
+                                if experiment.get('log_phi_refinement'):
+                                    values.update(refinement_errors(out, val))
+                                if experiment.get('evaluate_wrong_satellite'):
+                                    dop_path = val['satellite_dop_path']
+                                    if dop_path not in wrong_samples:
+                                        wrong_samples[dop_path] = None
+                                        for candidate in val_set:
+                                            if candidate['satellite_dop_path'] != dop_path:
+                                                wrong_samples[dop_path] = candidate['satellite']
+                                                break
+                                    wrong_image = wrong_samples[dop_path]
+                                    if wrong_image is not None:
+                                        wrong_image = torch.nn.functional.interpolate(
+                                            wrong_image[None].to(device), size=val['satellite'].shape[-2:],
+                                            mode='bilinear', align_corners=False)[0]
+                                        wrong = {**val, 'satellite': wrong_image}
+                                        wrong_out, _ = predict(model, wrong, val_calls, pre_steps=val_pre)
+                                        wrong_metrics = geographic_errors(wrong_out, wrong)
+                                        for key in ('camera_xy_error_m', 'point_xy_error_m'):
+                                            if key in wrong_metrics and key in values:
+                                                values['wrong_' + key] = wrong_metrics[key]
+                                                values['wrong_minus_correct_' + key] = wrong_metrics[key] - values[key]
                                 records.append((int(val_pre), int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
@@ -473,12 +510,17 @@ def main():
             (val_dir / f'step_{step + 1:06d}.json').write_text(
                 json.dumps({'step': step + 1, 'stage': args.stage,
                             'results': validation_results}, indent=2) + '\n')
-            save_state(output, model, optimizer, scheduler, step + 1, args, stage, rank_rng=rank_rng)
-            if distributed:
-                dist.barrier()
+            reference = next((row for row in validation_results
+                              if row['pre_steps'] == 0 and row['calls'] == stage['differentiable_calls']), None)
+            score = reference.get('alignment_score') if reference else None
+            improved = score is not None and math.isfinite(score) and score < best_score
+            if improved:
+                best_score = score
+            save_state(output, model, optimizer, scheduler, step + 1, args, stage,
+                       rank_rng=rank_rng, best_score=best_score, best=improved)
+            dist.barrier()
 
-    if distributed:
-        dist.destroy_process_group()
+    dist.destroy_process_group()
 
 
 if __name__ == '__main__':

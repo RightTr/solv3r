@@ -40,13 +40,11 @@ run_stage() {
     previous="$(stage_output "$((stage - 1))")"
     checkpoint_arg=(--init "$previous/latest.pt")
   fi
-  "$python_cmd" -m train.train --config "$config" --stage "$stage" "${checkpoint_arg[@]}" "$@"
+  "$python_cmd" -m torch.distributed.run --standalone --nproc_per_node="${GPUS:-2}" -m train.train --config "$config" --stage "$stage" "${checkpoint_arg[@]}" "$@"
 }
 
 if (( $# == 0 )); then
-  for stage in 1 2 3; do
-    run_stage "$stage"
-  done
+  run_stage 1
 else
   stage="$1"
   shift

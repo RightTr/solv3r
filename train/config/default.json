@@ -11,7 +11,7 @@
   },
   "train": {
     "stage": 1,
-    "steps": 2000,
+    "steps": 15000,
     "frames": 8,
     "stride": 8,
     "image_size": [
@@ -21,23 +21,17 @@
     "crop_max_side": 1036,
     "lr": 0.0001,
     "warmup": 500,
-    "accumulate": 1,
-    "gradient_checkpointing": true,
-    "device": "cuda",
-    "teacher_device": "cuda",
     "weight_decay": 0.01,
     "grad_clip": 1.0,
     "seed": 42,
     "num_workers": 4,
-    "pin_memory": true,
-    "spatial_chunk_size": 512,
-    "spatial_checkpointing": true,
+    "spatial_chunk_size": 1024,
     "log_every": 25,
     "teacher_cache": "experiments/teacher_cache",
     "feature_cache": "experiments/feature_cache"
   },
   "validation": {
-    "validate_every": 500,
+    "validate_every": 1000,
     "val_stride": 24,
     "val_max_windows": 36
   },
@@ -72,9 +66,8 @@
     "2": {
       "name": "joint_geography_and_geometry",
       "train": {
-        "steps": 10000,
+        "steps": 15000,
         "lr": 5e-05,
-        "gradient_checkpointing": true,
         "warmup": 500,
         "output": "experiments/terra3r_joint_stage2"
       },
@@ -108,7 +101,6 @@
       "train": {
         "steps": 10000,
         "lr": 2e-05,
-        "gradient_checkpointing": true,
         "warmup": 500,
         "output": "experiments/terra3r_joint_stage3"
       },
@@ -138,5 +130,10 @@
         "lambda_spatial": 1.0
       }
     }
+  },
+  "experiment": {
+    "freeze_z_feedback": false,
+    "evaluate_wrong_satellite": true,
+    "log_phi_refinement": true
   }
 }
