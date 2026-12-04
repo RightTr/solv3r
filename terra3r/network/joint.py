@@ -20,14 +20,16 @@ class SatelliteJointOperator(nn.Module):
         self.gate_z = nn.Parameter(torch.tensor(.01))
         self.gate_s = nn.Parameter(torch.tensor(.01))
 
-    def forward(self, z, s, s0):
+    def forward(self, z, s, s0, align_token):
         shape = z.shape
         uav = self.z_norm(z.reshape(1, -1, shape[-1])) + self.modality_z
         sat = self.s_norm(s + self.s0_inj(self.s0_norm(s0))).unsqueeze(0) + self.modality_s
-        tokens = torch.cat((uav, sat), dim=1)
+        align = self.s_norm(align_token).unsqueeze(0) + self.modality_s
+        tokens = torch.cat((uav, sat, align), dim=1)
         delta = self.joint(tokens) - tokens
-        dz, ds = delta.split((uav.shape[1], sat.shape[1]), dim=1)
-        return z + self.gate_z * dz.reshape(shape), s + self.gate_s * ds.squeeze(0)
+        dz, ds, da = delta.split((uav.shape[1], sat.shape[1], 1), dim=1)
+        return (z + self.gate_z * dz.reshape(shape), s + self.gate_s * ds.squeeze(0),
+                align_token + self.gate_s * da.squeeze(0))
 
 
 class CorrespondenceHead(nn.Module):

@@ -55,7 +55,7 @@
         "lambda_geo": 0.0,
         "lambda_distill": 0.0,
         "satellite_weights": {
-          "sah": 0.0,
+          "sah": 1.0,
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 0.0
@@ -90,7 +90,7 @@
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
         "satellite_weights": {
-          "sah": 0.0,
+          "sah": 1.0,
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 1.0
@@ -126,7 +126,7 @@
         "lambda_geo": 1.0,
         "lambda_distill": 0.5,
         "satellite_weights": {
-          "sah": 0.0,
+          "sah": 1.0,
           "camera_xy": 1.0,
           "point_xy": 1.0,
           "point_3d": 1.0

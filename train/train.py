@@ -61,16 +61,18 @@ def rollout(model, x0, pos, sat_state, steps, pre_steps=0,
                 reset = torch.rand(z.shape[0], device=z.device) < .5
                 z = torch.where(reset[:, None, None], x0, z)
         apply_joint = (step + 1) % joint_interval == 0
-        def run(current, satellite, static, apply_joint=apply_joint):
-            updated, state = model.block(current, x0, pos, {'state': satellite, 'static': static},
-                                         joint_call=apply_joint)
-            return updated, state['state']
+        def run(current, satellite, static, align, apply_joint=apply_joint):
+            updated, state = model.block(
+                current, x0, pos, {'state': satellite, 'static': static, 'align_token': align},
+                joint_call=apply_joint)
+            return updated, state['state'], state['align_token']
         with torch.set_grad_enabled(torch.is_grad_enabled() and differentiable):
             if use_checkpoint and differentiable and torch.is_grad_enabled():
-                z, satellite = checkpoint(run, z, sat_state['state'], static, use_reentrant=False)
+                z, satellite, align = checkpoint(run, z, sat_state['state'], static,
+                                                 sat_state['align_token'], use_reentrant=False)
             else:
-                z, satellite = run(z, sat_state['state'], static)
-        sat_state = {**sat_state, 'state': satellite}
+                z, satellite, align = run(z, sat_state['state'], static, sat_state['align_token'])
+        sat_state = {**sat_state, 'state': satellite, 'align_token': align}
     sat_state['uav_patches'] = z[:, model.patch_start_idx:].reshape(-1, z.shape[-1])
     return z, sat_state
 
@@ -83,16 +85,22 @@ def load_base(model, path):
     model.satellite_encoder.backbone.requires_grad_(False)
 
 
-def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False):
+def predict(model, sample, steps, pre_steps=0, perturb=False, gradient_checkpointing=False,
+            sat_state=None, global_phi=None):
+    """Solve a window; pass the returned satellite state and raw global_phi to the next.
+
+    All windows must already use the same reconstruction frame and satellite crop.
+    """
     images, satellite = sample['rgb'], sample['satellite'][None]
     _, _, h, w = images.shape
     with torch.no_grad():
         features = model.encode_images(images)
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
-    sat = model.encode_satellite(satellite, sample.get('satellite_gsd'))
+    sat = (model.encode_satellite(satellite, sample.get('satellite_gsd'))
+           if sat_state is None else sat_state)
     z, sat = rollout(model, x0, pos, sat, steps, pre_steps=pre_steps, perturb=perturb, use_checkpoint=gradient_checkpointing)
-    pred = model.decode(z, h, w, pos, sat)
+    pred = model.decode(z, h, w, pos, sat, global_phi=global_phi)
     return pred, sat
 
 

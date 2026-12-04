@@ -62,7 +62,8 @@ class SolverBlock(nn.Module):
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
         z = self._rescale(y, rms).reshape(S, P, C)
         if joint_call:
-            z, satellite = self.joint_adapter(z, sat_state['state'], sat_state['static'])
-            sat_state = {**sat_state, 'state': satellite}
+            z, satellite, align = self.joint_adapter(
+                z, sat_state['state'], sat_state['static'], sat_state['align_token'])
+            sat_state = {**sat_state, 'state': satellite, 'align_token': align}
         return z, sat_state
 

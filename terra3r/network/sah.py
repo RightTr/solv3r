@@ -27,9 +27,7 @@ class SatelliteAlignmentHead(nn.Module):
         self.refine_steps = refine_steps
         self.uav_projection = nn.Linear(embed_dim, hidden_dim)
         self.satellite_projection = nn.Linear(embed_dim, hidden_dim)
-        self.query_norm = nn.LayerNorm(hidden_dim)
-        self.satellite_norm = nn.LayerNorm(hidden_dim)
-        self.cross_attn = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
+        self.empty_georeference = nn.Parameter(torch.zeros(hidden_dim))
         self.phi_projection = nn.Sequential(nn.Linear(8, hidden_dim), nn.GELU(),
                                             nn.Linear(hidden_dim, hidden_dim))
         self.blocks = nn.ModuleList([Block(hidden_dim, num_heads, qk_norm=True) for _ in range(depth)])
@@ -38,22 +36,22 @@ class SatelliteAlignmentHead(nn.Module):
         nn.init.normal_(self.delta_head.weight, std=1e-4)
         nn.init.zeros_(self.delta_head.bias)
 
-    def forward(self, z, sat_state):
+    def forward(self, z, sat_state, global_phi=None):
         uav = self.uav_projection(z[:, 0])
-        satellite = self.satellite_projection(sat_state["state"])
-        satellite = self.satellite_norm(satellite).unsqueeze(0)
-        raw = uav.new_tensor((0., 0., 1., 1., 0., 0., .5, .5))
+        satellite = self.satellite_projection(sat_state["align_token"])
+        tokens = torch.cat((uav, satellite), dim=0).unsqueeze(0)
+        raw = (uav.new_tensor((0., 0., 1., 1., 0., 0., .5, .5)).float()
+               if global_phi is None else global_phi.float())
         raw_history, phi_history = [], []
-        for _ in range(self.refine_steps):
-            phi_embedding = self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
-            query = uav + phi_embedding
-            context, _ = self.cross_attn(self.query_norm(query).unsqueeze(0), satellite, satellite,
-                                         need_weights=False)
-            h = query.unsqueeze(0) + context
+        for step in range(self.refine_steps):
+            if step == 0 and global_phi is None:
+                condition = self.empty_georeference
+            else:
+                condition = self.phi_projection(raw.to(self.phi_projection[0].weight.dtype))
+            h = tokens + condition
             for block in self.blocks:
                 h = block(h)
-            summary = self.norm(h.mean(dim=1)[0])
-            raw = raw + self.delta_head(summary).float()
+            raw = raw + self.delta_head(self.norm(h[0, -1])).float()
             raw_history.append(raw)
             phi_history.append(activate_phi(raw))
         phi = phi_history[-1]

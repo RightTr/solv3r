@@ -44,10 +44,14 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01):
     phi = activate_phi(geo['phi'])
     if weights['sah'] and 'phi' in targets:
         gt = activate_phi(targets['phi'].to(phi.device))
-        gt_mask = targets.get('phi_mask', torch.ones_like(gt, dtype=torch.bool)).bool()
-        steps = geo['phi_steps']
-        sah_loss = masked_mean(F.smooth_l1_loss(steps.float(), gt.expand_as(steps), reduction='none', beta=delta),
-                               gt_mask.expand_as(steps))
+        steps = geo['phi_steps'].float()
+        direction = (1 - (steps[:, :3] * gt[:3]).sum(-1) +
+                     1 - (steps[:, 3:5] * gt[3:5]).sum(-1))
+        scale = (steps[:, 5] - gt[5]).abs()
+        translation = (steps[:, 6:8] - gt[6:8]).abs().sum(-1)
+        decay = steps.new_tensor(.6) ** torch.arange(
+            len(steps) - 1, -1, -1, device=steps.device)
+        sah_loss = (decay * (direction + scale + translation)).mean()
     points_gt, valid_points = target_points(targets)
     pred_pose = pose_enc_to_extri_intri(outputs['pose_enc'].float())[0]
     gt_pose = targets['absolute_poses'].float()

@@ -90,7 +90,7 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     # ------------------------------------------------------------------ outputs
-    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None):
+    def decode(self, z, H, W, pos, sat_state, satellite_bounds=None, satellite_gsd=None, global_phi=None):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
         world_points_conf, pose_enc (S, 9). The heads run per view, in chunks of decode_chunk_size views."""
         S = z.shape[0]
@@ -109,7 +109,7 @@ class Terra3RNetwork(nn.Module):
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(cat(cam_tokens))
-        geo = self.sah(z, sat_state)
+        geo = self.sah(z, sat_state, global_phi=global_phi)
         poses = pose_enc_to_extri_intri(pose_enc.float())[0]
         outputs = {
             "world_points": world_points,         # ray origin + direction x depth
@@ -119,6 +119,7 @@ class Terra3RNetwork(nn.Module):
             "rays": rays,
             "pose_enc": pose_enc,
             "geo_state": geo,
+            "global_phi": geo["raw_phi_steps"][-1],
             "phi_steps": geo["phi_steps"],
             "scale_norm": geo["scale"],
             "scale_pixel": geo["scale"] * (max(sat_state["image_size"]) - 1),
