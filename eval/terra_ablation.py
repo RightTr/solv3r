@@ -15,7 +15,7 @@ from train.train import geometry_metrics, move, predict
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checkpoint', default='experiments/terra3r_joint/best.pt')
+    parser.add_argument('--checkpoint', default='experiments/terra3r_recurrent_alignment/best.pt')
     parser.add_argument('--config', default='train/config/default.json')
     parser.add_argument('--sequence', required=True)
     parser.add_argument('--start-frame', type=int, default=0)

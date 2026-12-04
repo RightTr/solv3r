@@ -12,7 +12,7 @@ from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import SatelliteAlignmentHead
+from .sah import AlignmentUpdate, activate_phi
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -60,7 +60,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
-        self.alignment_head = SatelliteAlignmentHead(embed_dim)
+        self.alignment_update = AlignmentUpdate(embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -91,13 +91,18 @@ class Terra3RNetwork(nn.Module):
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = sat0
+        alignment = self.alignment_update.token
+        phi = activate_phi(self.alignment_update.initial_phi)
+        phi_steps = []
         if on_refinement is not None:
-            on_refinement(0, z, sat[:, 0])
+            on_refinement(0, z, {'phi': phi, 'phi_steps': phi.unsqueeze(0)})
         for step in range(calls):
-            z, sat = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos)
+            z, sat, alignment = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos, alignment)
+            alignment, phi = self.alignment_update(alignment, phi)
+            phi_steps.append(phi)
             if on_refinement is not None:
-                on_refinement(step + 1, z, sat[:, 0])
-        return z, sat[:, 0]
+                on_refinement(step + 1, z, {'phi': phi, 'phi_steps': torch.stack(phi_steps)})
+        return z, {'phi': phi, 'phi_steps': torch.stack(phi_steps)}
 
     # ------------------------------------------------------------------ outputs
     def decode(self, z, H, W, pos):

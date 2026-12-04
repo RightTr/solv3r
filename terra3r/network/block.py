@@ -65,6 +65,7 @@ class JointSolverBlock(nn.Module):
         self.joint_global = deepcopy(block.global_attn).requires_grad_(True)
         self.joint_gates = nn.Parameter(block.g_global.detach().clone())
         self.joint_scale = nn.Parameter(torch.tensor(0.01))
+        self.alignment_scale = nn.Parameter(torch.tensor(1.0))
 
     def initialize_from(self, block):
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
@@ -74,14 +75,17 @@ class JointSolverBlock(nn.Module):
             self.satellite_gates.copy_(block.g_frame)
             self.joint_gates.copy_(block.g_global)
 
-    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos):
+    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment):
         views, patches, dim = z.shape
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
                                    self.satellite_gates, satellite_pos)
         uav = block.global_attn(uav, block.g_global)
-        base = torch.cat((uav, sat), dim=1)
+        base = torch.cat((uav, sat, alignment), dim=1)
         joint = self.joint_global(base, self.joint_gates)
-        y = base + self.joint_scale * (joint - base)
-        uav, sat = y.split((views * patches, sat.shape[1]), dim=1)
-        return block._rescale(uav).reshape(views, patches, dim), block._rescale(sat)
+        update = joint - base
+        uav_update, sat_update, align_update = update.split((views * patches, sat.shape[1], 1), dim=1)
+        uav = block._rescale(uav + self.joint_scale * uav_update).reshape(views, patches, dim)
+        sat = block._rescale(sat + self.joint_scale * sat_update)
+        alignment = alignment + self.alignment_scale * align_update
+        return uav, sat, alignment

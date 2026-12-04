@@ -3,7 +3,7 @@
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_joint"
+    "output": "experiments/terra3r_recurrent_alignment"
   },
   "train": {
     "steps": 15000,

@@ -56,13 +56,13 @@ def predict(model, sample, steps=16, on_refinement=None):
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
     sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'))
-    def decode(state, sat_token):
+    def decode(state, geo_state):
         output = model.decode(state, h, w, pos)
-        output['geo_state'] = model.alignment_head(state, sat_token)
+        output['geo_state'] = geo_state
         return output
-    callback = (lambda step, state, token: on_refinement(step, decode(state, token))) if on_refinement else None
-    z, sat_token = model.solve(x0, pos, sat, calls=steps, on_refinement=callback)
-    return decode(z, sat_token)
+    callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))) if on_refinement else None
+    z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback)
+    return decode(z, geo)
 
 
 def scene_loss(model, sample, calls, criterion):
@@ -116,7 +116,7 @@ def geometry_metrics(pred, sample):
 def save_state(output, model, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='single_stage_terra_alignment_v1', rank_rng=rank_rng, best_score=best_score)
+                 architecture='terra_recurrent_alignment_v1', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)

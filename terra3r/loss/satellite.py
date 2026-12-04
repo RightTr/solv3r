@@ -74,7 +74,7 @@ def _satellite_loss(outputs, targets, weights=None, delta=0.01):
 
 
 def satellite_loss(outputs, targets, weights=None):
-    steps = outputs['geo_state']['phi_steps']
+    steps = outputs['geo_state']['phi_steps'][-4:]
     losses = [_satellite_loss({**outputs, 'geo_state': {'phi': phi}}, targets, weights) for phi in steps]
     step_weights = [0.6 ** (len(losses) - 1 - i) for i in range(len(losses))]
     total = sum(w * loss['sat_total'] for w, loss in zip(step_weights, losses)) / sum(step_weights)
