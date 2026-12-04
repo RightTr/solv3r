@@ -1,4 +1,4 @@
-"""Compare satellite-conditioned and original Solv3R two-pass geometry."""
+"""Compare correct, wrong and shuffled satellite images for Terra."""
 import argparse
 import json
 from pathlib import Path
@@ -15,16 +15,16 @@ from train.train import geometry_metrics, move, predict
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checkpoint', default='experiments/terra3r_joint_alignment_stage1/best.pt')
+    parser.add_argument('--checkpoint', default='experiments/terra3r_single_stage_alignment_stage1/best.pt')
     parser.add_argument('--config', default='train/config/default.json')
     parser.add_argument('--sequence', required=True)
     parser.add_argument('--start-frame', type=int, default=0)
     parser.add_argument('--frames', type=int, default=8)
     parser.add_argument('--frame-step', type=int, default=1)
     parser.add_argument('--wrong-dop', required=True)
-    parser.add_argument('--calls', type=int, default=16, help='Solver calls in each pass')
+    parser.add_argument('--calls', type=int, default=16, help='Terra solver calls')
     parser.add_argument('--device', default='cuda:0')
-    parser.add_argument('--out', default='experiments/terra3r_joint_alignment_ablation.json')
+    parser.add_argument('--out', default='experiments/terra3r_single_stage_alignment_ablation.json')
     args = parser.parse_args()
 
     from dataloader import TerraDataset
@@ -50,8 +50,7 @@ def main():
     results = {}
     refinements = []
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
-        for name, image in (('correct', source['satellite']), ('wrong', wrong), ('shuffled', shuffled),
-                            ('original', source['satellite'])):
+        for name, image in (('correct', source['satellite']), ('wrong', wrong), ('shuffled', shuffled)):
             sample = move({**source, 'satellite': image}, device)
             sample['world_points'], sample['point_mask'] = target_points(sample)
             def metrics_for(output):
@@ -59,15 +58,14 @@ def main():
                 return {**geometry_metrics(output, sample), **{k: float(v) for k, v in values.items()}}
             def record(step, output):
                 refinements.append({'joint_call': step, **metrics_for(output)})
-            output, _ = predict(model, sample, steps=args.calls, use_satellite=name != 'original',
-                                on_refinement=record if name == 'correct' else None)
+            output = predict(model, sample, steps=args.calls, on_refinement=record if name == 'correct' else None)
             metrics = metrics_for(output)
             results[name] = metrics
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps({'checkpoint': args.checkpoint, 'step': checkpoint['step'],
                                   'sequence': args.sequence, 'frame_ids': source['frame_ids'].tolist(),
-                                  'calls_per_pass': args.calls, 'conditions': results,
+                                  'terra_calls': args.calls, 'conditions': results,
                                   'refinements': refinements}, indent=2) + '\n')
     print(output)
 

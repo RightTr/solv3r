@@ -40,6 +40,5 @@ class SatelliteEnc(nn.Module):
                 features = self.backbone((images - self._mean) / self._std)
         features = features + position.to(features.dtype)
         static = self.output_projection(features[0])
-        return {"features": static, "xy": crop_xy[0],
-                "grid_size": (grid_h, grid_w), "image_size": (height, width)}
+        return {"features": static, "grid_size": (grid_h, grid_w)}
 

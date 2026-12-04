@@ -46,8 +46,8 @@ def load_base(model, path):
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
-def predict(model, sample, steps=16, use_satellite=True, on_refinement=None):
-    """Run the frozen UAV solver and then the satellite-conditioned solver."""
+def predict(model, sample, steps=16, on_refinement=None):
+    """Run the joint Terra solver and decode the UAV geometry and alignment."""
     images = sample['rgb']
     _, _, h, w = images.shape
     with torch.no_grad():
@@ -56,23 +56,20 @@ def predict(model, sample, steps=16, use_satellite=True, on_refinement=None):
             features = model.encode_images(images)
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
-    sat = (model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'))
-           if use_satellite else None)
+    sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'))
     def decode(state, sat_token):
         output = model.decode(state, h, w, pos)
         output['geo_state'] = model.alignment_head(state, sat_token)
         return output
-    if sat is None:
-        return decode(model.solve_uav(x0, pos, 2 * steps), model.satellite_encoder.view_token[0]), None
     callback = (lambda step, state, token: on_refinement(step, decode(state, token))) if on_refinement else None
     z, sat_token = model.solve(x0, pos, sat, calls=steps, on_refinement=callback)
-    return decode(z, sat_token), sat
+    return decode(z, sat_token)
 
 
 def scene_loss(model, sample, stage, criterion, teacher_output):
-    pred, sat = predict(model, sample, stage['differentiable_calls'])
+    pred = predict(model, sample, stage['differentiable_calls'])
     losses = criterion(pred, teacher_output, sample)
-    return pred, sat, losses
+    return pred, losses
 
 
 class TrainingStep(torch.nn.Module):
@@ -95,8 +92,8 @@ class TrainingStep(torch.nn.Module):
         if self.streams is not None:
             for stream in self.streams:
                 current.wait_stream(stream)
-        losses = {key: torch.stack([result[2][key] for result in results]).mean()
-                  for key in results[0][2]}
+        losses = {key: torch.stack([result[1][key] for result in results]).mean()
+                  for key in results[0][1]}
         return results, losses
 
 
@@ -114,7 +111,7 @@ def teacher_predict(teacher, sample, teacher_device, student_device):
     with torch.no_grad():
         images = sample['rgb'].to(teacher_device)
         ctx = teacher.encode(images)
-        t_z = teacher.solve(ctx, calls=32)
+        t_z = teacher.solve(ctx, calls=16)
         output = teacher.decode(t_z, ctx)
     return {key: value.detach().to(student_device) for key, value in output.items() if torch.is_tensor(value)}
 
@@ -143,7 +140,7 @@ def geometry_metrics(pred, sample):
 def save_state(output, model, optimizer, scheduler, step, args, stage, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 stage_config=stage, architecture='decoupled_joint_alignment_v1', rank_rng=rank_rng, best_score=best_score)
+                 stage_config=stage, architecture='single_stage_terra_alignment_v1', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -323,7 +320,7 @@ def main():
             losses['total'].backward()
             if measure:
                 events[2].record()
-        pred, sat, _ = results[0]
+        pred, _ = results[0]
         sample, _ = windows[0]
         loss_sums = {key: value.detach() for key, value in losses.items()}
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
@@ -341,7 +338,7 @@ def main():
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1, 'stage': args.stage,
-                   'calls_per_pass': stage['differentiable_calls'],
+                   'solver_calls': stage['differentiable_calls'],
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
@@ -373,23 +370,17 @@ def main():
                                                            **{key: float(value) for key, value in metrics.items()}})
                             callback = (record_refinement if val_index == 0 and
                                         val_calls == stage['differentiable_calls'] else None)
-                            out, _ = predict(model, val, val_calls, on_refinement=callback)
+                            out = predict(model, val, val_calls, on_refinement=callback)
                             result = criterion(out, t_val, val)
                             values = {key: float(value.detach()) for key, value in result.items()}
                             values.update(geometry_metrics(out, val))
-                            baseline, _ = predict(model, val, val_calls, use_satellite=False)
-                            baseline_values = {**geometry_metrics(baseline, val),
-                                               **{key: float(value) for key, value in criterion(baseline, t_val, val).items()}}
-                            for key, value in baseline_values.items():
-                                values['original_' + key] = value
-                                values['correct_minus_original_' + key] = values[key] - value
                             if experiment.get('evaluate_wrong_satellite'):
                                 wrong_image = wrong_satellite.image(val['satellite_dop_path'])
                                 if wrong_image is not None:
                                     wrong_image = torch.nn.functional.interpolate(
                                         wrong_image[None].to(device), size=val['satellite'].shape[-2:],
                                         mode='bilinear', align_corners=False)[0]
-                                    wrong_out, _ = predict(model, {**val, 'satellite': wrong_image}, val_calls)
+                                    wrong_out = predict(model, {**val, 'satellite': wrong_image}, val_calls)
                                     wrong_metrics = {**geometry_metrics(wrong_out, val),
                                                      **{key: float(value) for key, value in criterion(wrong_out, t_val, val).items()}}
                                     for key, value in wrong_metrics.items():
@@ -406,11 +397,11 @@ def main():
                 keys = set().union(*(row.keys() for row in rows))
                 metrics = {key: sum(row[key] for row in rows if key in row) /
                            sum(key in row for row in rows) for key in keys}
-                validation_results.append({'calls_per_pass': val_calls, **metrics})
+                validation_results.append({'solver_calls': val_calls, **metrics})
                 with (output / 'train.log').open('a', encoding='utf-8') as handle:
                     handle.write(json.dumps({'split':'validation','step':step+1,'stage':args.stage,
-                                             'calls_per_pass':val_calls,**metrics}) + '\n')
-                tqdm.write(f"stage={args.stage} step={step+1} calls_per_pass={val_calls} "
+                                             'solver_calls':val_calls,**metrics}) + '\n')
+                tqdm.write(f"stage={args.stage} step={step+1} solver_calls={val_calls} "
                            f"train={log['total']:.4f} val={metrics['total']:.4f}")
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
@@ -418,7 +409,7 @@ def main():
                 json.dumps({'step': step + 1, 'stage': args.stage,
                             'results': validation_results, 'refinements_first_window': refinement_records}, indent=2) + '\n')
             reference = next((row for row in validation_results
-                              if row['calls_per_pass'] == stage['differentiable_calls']), None)
+                              if row['solver_calls'] == stage['differentiable_calls']), None)
             score = reference.get('total') if reference else None
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:

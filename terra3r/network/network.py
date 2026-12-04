@@ -83,16 +83,9 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    @torch.no_grad()
-    def solve_uav(self, x0, pos, calls):
-        z = x0.clone()
-        for _ in range(calls):
-            z = self.block(z, x0, pos)
-        return z
-
     def solve(self, x0, pos, satellite, calls=16, on_refinement=None):
-        """One Terra layer: frozen UAV solve followed by three-stage joint calls."""
-        z = self.solve_uav(x0, pos, calls)
+        """Run the shared three-stage Terra block from the encoded views."""
+        z = x0.clone()
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1

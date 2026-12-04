@@ -53,14 +53,6 @@ class SolverBlock(nn.Module):
     def _rescale(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
-    def forward(self, z, x0, pos):
-        S, P, C = z.shape
-        y = self._frame(z, x0, pos)
-        y = self.global_attn(y.reshape(1, S * P, C), self.g_global)
-        rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
-        z = self._rescale(y, rms).reshape(S, P, C)
-        return z
-
 class JointSolverBlock(nn.Module):
     """Independent frame attention, UAV global attention, then joint global attention."""
 
