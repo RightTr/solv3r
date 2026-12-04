@@ -1,4 +1,4 @@
-"""Stage-aware Terra3R training on MovingDrone scene windows."""
+"""Joint Terra3R training on MovingDrone scene windows."""
 from __future__ import annotations
 
 import argparse
@@ -16,13 +16,12 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
-from .cache import FeatureCache, TeacherCache
+from .cache import FeatureCache
 from .validation import WrongSatellite
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from solv3r import Solv3R
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
@@ -66,9 +65,9 @@ def predict(model, sample, steps=16, on_refinement=None):
     return decode(z, sat_token)
 
 
-def scene_loss(model, sample, stage, criterion, teacher_output):
-    pred = predict(model, sample, stage['differentiable_calls'])
-    losses = criterion(pred, teacher_output, sample)
+def scene_loss(model, sample, calls, criterion):
+    pred = predict(model, sample, calls)
+    losses = criterion(pred, sample)
     return pred, losses
 
 
@@ -80,15 +79,15 @@ class TrainingStep(torch.nn.Module):
         self.streams = ([torch.cuda.Stream(device=device) for _ in range(2)]
                         if cuda_streams == 2 else None)
 
-    def forward(self, windows, stage):
+    def forward(self, windows, calls):
         current = torch.cuda.current_stream() if self.streams is not None else None
         results = []
-        for index, (sample, teacher_output) in enumerate(windows):
+        for index, sample in enumerate(windows):
             stream = self.streams[index] if self.streams is not None else None
             if stream is not None:
                 stream.wait_stream(current)
             with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                results.append(scene_loss(self.model, sample, stage, self.criterion, teacher_output))
+                results.append(scene_loss(self.model, sample, calls, self.criterion))
         if self.streams is not None:
             for stream in self.streams:
                 current.wait_stream(stream)
@@ -106,29 +105,6 @@ def move(sample, device):
             for key, value in sample.items()}
 
 
-def teacher_predict(teacher, sample, teacher_device, student_device):
-    # Do not use inference_mode(): loss terms may need to save detached teacher targets.
-    with torch.no_grad():
-        images = sample['rgb'].to(teacher_device)
-        ctx = teacher.encode(images)
-        t_z = teacher.solve(ctx, calls=16)
-        output = teacher.decode(t_z, ctx)
-    return {key: value.detach().to(student_device) for key, value in output.items() if torch.is_tensor(value)}
-
-
-def cached_teacher(cache, path, teacher, sample, device, checkpoint):
-    if cache is None:
-        return None, teacher
-    output = cache.get(path, device)
-    if output is None:
-        if teacher is None:
-            teacher = Solv3R.from_pretrained(checkpoint, device=str(device)).eval()
-            teacher.requires_grad_(False)
-        output = teacher_predict(teacher, sample, device, device)
-        cache.put(path, output)
-    return output, teacher
-
-
 def geometry_metrics(pred, sample):
     depth = pred['depth'].detach().float().squeeze(-1)
     target = sample['depth'].float()
@@ -137,10 +113,10 @@ def geometry_metrics(pred, sample):
     return {'depth_abs_rel': float((error[mask] / target[mask]).mean())} if mask.any() else {}
 
 
-def save_state(output, model, optimizer, scheduler, step, args, stage, rank_rng=None, best_score=None, best=False):
+def save_state(output, model, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 stage_config=stage, architecture='single_stage_terra_alignment_v1', rank_rng=rank_rng, best_score=best_score)
+                 architecture='single_stage_terra_alignment_v1', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -156,27 +132,22 @@ def make_args():
     seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'default.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
-    seed_parser.add_argument('--stage', type=int, choices=(1, 2, 3))
-    selected, _ = seed_parser.parse_known_args()
-    stage_id = selected.stage or config['train']['stage']
-    defaults = {**config['paths'], **config['train'], **config['validation'],
-                **config['stages'][str(stage_id)].get('train', {})}
+    defaults = {**config['paths'], **config['train'], **config['validation']}
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
     parser.add_argument('--split')
     parser.add_argument('--checkpoint')
     parser.add_argument('--output')
     parser.add_argument('--steps', type=int)
+    parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--stride', type=int)
     parser.add_argument('--lr', type=float)
     parser.add_argument('--warmup', type=int)
     parser.add_argument('--validate-every', type=int)
     parser.add_argument('--resume')
-    parser.add_argument('--init', help='load model weights only from previous stage checkpoint')
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--cuda-streams', type=int, choices=(1, 2), default=2)
     parser.add_argument('--log-every', type=int, default=25)
-    parser.add_argument('--teacher-cache', default=None)
     parser.add_argument('--feature-cache', default=None)
     parser.add_argument('--weight-decay', type=float)
     parser.add_argument('--grad-clip', type=float)
@@ -187,12 +158,11 @@ def make_args():
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
-    stage = config['stages'][str(args.stage)]
-    return args, stage, config
+    return args, config
 
 
 def main():
-    args, stage, config = make_args()
+    args, config = make_args()
     from dataloader import TerraDataset
     world_size = int(os.environ['WORLD_SIZE'])
     rank = int(os.environ['RANK'])
@@ -207,7 +177,7 @@ def main():
         output = Path(__file__).resolve().parent.parent / output
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
-        (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'stage': stage}, indent=2))
+        (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'loss': config['loss']}, indent=2))
     dist.barrier()
     experiment = config.get('experiment', {})
     split = json.loads(Path(args.split).read_text())
@@ -230,15 +200,9 @@ def main():
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
-    if args.init:
-        previous = torch.load(args.init, map_location='cpu', weights_only=False)
-        model.load_state_dict(previous['model'], strict=True)
     model = model.to(device).train()
     keep_frozen_eval(model)
-    criterion = Terra3RLoss(**stage['loss'])
-    teacher = None
-    teacher_cache = (TeacherCache(args.teacher_cache, args.checkpoint, 'bf16')
-                     if stage['loss']['lambda_distill'] > 0 else None)
+    criterion = Terra3RLoss(**config['loss'])
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
@@ -269,7 +233,7 @@ def main():
     for _ in range(offset):
         next(iterator)
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps,
-                    desc=f"Stage {args.stage}: {stage.get('name', '')}", unit='step', disable=rank != 0)
+                    desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
     cache_hits = cache_lookups = 0
     for step in progress:
@@ -288,7 +252,6 @@ def main():
         windows = []
         with torch.autocast('cuda', dtype=torch.bfloat16):
             for sample in samples:
-                cache_path = teacher_cache.key(sample) if teacher_cache else None
                 feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
                                  'satellite_features': feature_cache.key(sample, 'satellite')}
                 sample = move(sample, device)
@@ -306,22 +269,18 @@ def main():
                                 cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
                         feature_cache.put(path, cached)
                     sample[key] = cached
-                if teacher_cache is not None:
-                    cache_lookups += 1
-                    cache_hits += int(cache_path.exists())
-                target, teacher = cached_teacher(teacher_cache, cache_path, teacher, sample, device, args.checkpoint)
-                windows.append((sample, target))
+                windows.append(sample)
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            results, losses = training_step(windows, stage)
+            results, losses = training_step(windows, args.solver_calls)
             if measure:
                 events[1].record()
             losses['total'].backward()
             if measure:
                 events[2].record()
         pred, _ = results[0]
-        sample, _ = windows[0]
+        sample = windows[0]
         loss_sums = {key: value.detach() for key, value in losses.items()}
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
@@ -337,8 +296,8 @@ def main():
                    'forward_time_ms': events[0].elapsed_time(events[1]),
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
-                   'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1, 'stage': args.stage,
-                   'solver_calls': stage['differentiable_calls'],
+                   'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
+                   'solver_calls': args.solver_calls,
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
@@ -358,63 +317,59 @@ def main():
             refinement_records = []
             with torch.no_grad():
                 for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
-                    cache_path = teacher_cache.key(val) if teacher_cache else None
                     val = move(val, device)
                     val['world_points'], val['point_mask'] = target_points(val)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
-                        t_val, teacher = cached_teacher(teacher_cache, cache_path, teacher, val, device, args.checkpoint)
-                        for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
-                            def record_refinement(call, output):
-                                metrics = criterion(output, t_val, val)
-                                refinement_records.append({'joint_call': call, **geometry_metrics(output, val),
-                                                           **{key: float(value) for key, value in metrics.items()}})
-                            callback = (record_refinement if val_index == 0 and
-                                        val_calls == stage['differentiable_calls'] else None)
-                            out = predict(model, val, val_calls, on_refinement=callback)
-                            result = criterion(out, t_val, val)
-                            values = {key: float(value.detach()) for key, value in result.items()}
-                            values.update(geometry_metrics(out, val))
-                            if experiment.get('evaluate_wrong_satellite'):
-                                wrong_image = wrong_satellite.image(val['satellite_dop_path'])
-                                if wrong_image is not None:
-                                    wrong_image = torch.nn.functional.interpolate(
-                                        wrong_image[None].to(device), size=val['satellite'].shape[-2:],
-                                        mode='bilinear', align_corners=False)[0]
-                                    wrong_out = predict(model, {**val, 'satellite': wrong_image}, val_calls)
-                                    wrong_metrics = {**geometry_metrics(wrong_out, val),
-                                                     **{key: float(value) for key, value in criterion(wrong_out, t_val, val).items()}}
-                                    for key, value in wrong_metrics.items():
-                                        values['wrong_' + key] = value
-                                        values['wrong_minus_correct_' + key] = value - values[key]
-                            records.append((int(val_calls), values))
+                        val_calls = args.solver_calls
+                        def record_refinement(call, output):
+                            metrics = criterion(output, val)
+                            refinement_records.append({'joint_call': call, **geometry_metrics(output, val),
+                                                       **{key: float(value) for key, value in metrics.items()}})
+                        callback = record_refinement if val_index == 0 else None
+                        out = predict(model, val, val_calls, on_refinement=callback)
+                        result = criterion(out, val)
+                        values = {key: float(value.detach()) for key, value in result.items()}
+                        values.update(geometry_metrics(out, val))
+                        if experiment.get('evaluate_wrong_satellite'):
+                            wrong_image = wrong_satellite.image(val['satellite_dop_path'])
+                            if wrong_image is not None:
+                                wrong_image = torch.nn.functional.interpolate(
+                                    wrong_image[None].to(device), size=val['satellite'].shape[-2:],
+                                    mode='bilinear', align_corners=False)[0]
+                                wrong_out = predict(model, {**val, 'satellite': wrong_image}, val_calls)
+                                wrong_metrics = {**geometry_metrics(wrong_out, val),
+                                                 **{key: float(value) for key, value in criterion(wrong_out, val).items()}}
+                                for key, value in wrong_metrics.items():
+                                    values['wrong_' + key] = value
+                                    values['wrong_minus_correct_' + key] = value - values[key]
+                        records.append((int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
             validation_results = []
-            for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
-                rows = [r for c, r in records if c == val_calls]
-                if not rows:
-                    continue
+            val_calls = args.solver_calls
+            rows = [r for c, r in records if c == val_calls]
+            if rows:
                 keys = set().union(*(row.keys() for row in rows))
                 metrics = {key: sum(row[key] for row in rows if key in row) /
                            sum(key in row for row in rows) for key in keys}
                 validation_results.append({'solver_calls': val_calls, **metrics})
                 with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                    handle.write(json.dumps({'split':'validation','step':step+1,'stage':args.stage,
+                    handle.write(json.dumps({'split':'validation','step':step+1,
                                              'solver_calls':val_calls,**metrics}) + '\n')
-                tqdm.write(f"stage={args.stage} step={step+1} solver_calls={val_calls} "
+                tqdm.write(f"step={step+1} solver_calls={val_calls} "
                            f"train={log['total']:.4f} val={metrics['total']:.4f}")
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
             (val_dir / f'step_{step + 1:06d}.json').write_text(
-                json.dumps({'step': step + 1, 'stage': args.stage,
+                json.dumps({'step': step + 1,
                             'results': validation_results, 'refinements_first_window': refinement_records}, indent=2) + '\n')
             reference = next((row for row in validation_results
-                              if row['solver_calls'] == stage['differentiable_calls']), None)
+                              if row['solver_calls'] == args.solver_calls), None)
             score = reference.get('total') if reference else None
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score
-            save_state(output, model, optimizer, scheduler, step + 1, args, stage,
+            save_state(output, model, optimizer, scheduler, step + 1, args,
                        rank_rng=rank_rng, best_score=best_score, best=improved)
             dist.barrier()
 

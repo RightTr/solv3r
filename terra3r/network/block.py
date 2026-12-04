@@ -50,7 +50,8 @@ class SolverBlock(nn.Module):
     def _frame(self, z, x0, pos):
         return self.frame_attn(z + self.inj(self.inj_norm(x0)), self.g_frame, pos)
 
-    def _rescale(self, y, rms):
+    def _rescale(self, y):
+        rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
 class JointSolverBlock(nn.Module):
@@ -82,6 +83,5 @@ class JointSolverBlock(nn.Module):
         base = torch.cat((uav, sat), dim=1)
         joint = self.joint_global(base, self.joint_gates)
         y = base + self.joint_scale * (joint - base)
-        rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
-        uav, sat = block._rescale(y, rms).split((views * patches, sat.shape[1]), dim=1)
-        return uav.reshape(views, patches, dim), sat
+        uav, sat = y.split((views * patches, sat.shape[1]), dim=1)
+        return block._rescale(uav).reshape(views, patches, dim), block._rescale(sat)

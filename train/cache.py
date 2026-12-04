@@ -1,4 +1,4 @@
-"""On-disk cache for frozen teacher and encoder outputs."""
+"""On-disk cache for frozen encoder outputs."""
 import hashlib
 import json
 import os
@@ -8,7 +8,7 @@ import tempfile
 import torch
 
 
-class TeacherCache:
+class FeatureCache:
     def __init__(self, directory, checkpoint, precision):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -21,7 +21,7 @@ class TeacherCache:
             digest.update(source.read_bytes())
         for name in ('dataloader/base.py', 'dataloader/movingdrone.py', 'dataloader/dataset.py'):
             digest.update((root / name).read_bytes())
-        self.version = f'cache-v5:16:{torch.__version__}:{precision}:{digest.hexdigest()}'
+        self.version = f'feature-cache-v1:{torch.__version__}:{precision}:{digest.hexdigest()}'
 
     def key(self, sample, kind='uav'):
         sequence = Path(sample['sequence'])
@@ -36,15 +36,6 @@ class TeacherCache:
         key = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
         return self.directory / f'{kind}-{key}.pt'
 
-    def get(self, path, device):
-        if path.exists():
-            return {k: v.to(device, non_blocking=True) for k, v in
-                    torch.load(path, map_location='cpu', weights_only=True).items()}
-        return None
-
-    def put(self, path, output):
-        self._save(path, {k: output[k].detach().cpu() for k in ('depth', 'rays', 'pose_enc')})
-
     def _save(self, path, data):
         with tempfile.NamedTemporaryFile(dir=self.directory, suffix='.tmp', delete=False) as handle:
             temporary = handle.name
@@ -55,9 +46,6 @@ class TeacherCache:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-
-
-class FeatureCache(TeacherCache):
     def bind(self, model):
         digest = hashlib.sha256(self.version.encode())
         for name, tensor in model.state_dict().items():

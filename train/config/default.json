@@ -3,10 +3,9 @@
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_single_stage_alignment_stage1"
+    "output": "experiments/terra3r_joint"
   },
   "train": {
-    "stage": 1,
     "steps": 15000,
     "frames": 8,
     "stride": 8,
@@ -22,72 +21,25 @@
     "seed": 42,
     "num_workers": 4,
     "log_every": 25,
-    "teacher_cache": "experiments/teacher_cache",
     "feature_cache": "experiments/feature_cache",
-    "cuda_streams": 2
+    "cuda_streams": 2,
+    "solver_calls": 16
   },
   "validation": {
     "validate_every": 1000,
     "val_stride": 24,
     "val_max_windows": 36
   },
-  "stages": {
-    "1": {
-      "name": "satellite_alignment",
-      "differentiable_calls": 16,
-      "loss": {
-        "lambda_geo": 1.0,
-        "lambda_distill": 0.0,
-        "lambda_alignment": 0.05,
-        "alignment_weights": {
-          "camera_xy": 1.0,
-          "point_xy": 1.0,
-          "point_3d": 0.2
-        }
-      }
-    },
-    "2": {
-      "name": "solver_finetune",
-      "train": {
-        "steps": 15000,
-        "lr": 5e-05,
-        "warmup": 500,
-        "output": "experiments/terra3r_single_stage_alignment_stage2"
-      },
-      "differentiable_calls": 16,
-      "loss": {
-        "lambda_geo": 1.0,
-        "lambda_distill": 0.0,
-        "lambda_alignment": 0.05,
-        "alignment_weights": {
-          "camera_xy": 1.0,
-          "point_xy": 1.0,
-          "point_3d": 0.2
-        }
-      }
-    },
-    "3": {
-      "name": "continued_solver_finetune",
-      "train": {
-        "steps": 10000,
-        "lr": 2e-05,
-        "warmup": 500,
-        "output": "experiments/terra3r_single_stage_alignment_stage3"
-      },
-      "differentiable_calls": 16,
-      "loss": {
-        "lambda_geo": 1.0,
-        "lambda_distill": 0.0,
-        "lambda_alignment": 0.05,
-        "alignment_weights": {
-          "camera_xy": 1.0,
-          "point_xy": 1.0,
-          "point_3d": 0.2
-        }
-      }
-    }
-  },
   "experiment": {
     "evaluate_wrong_satellite": true
+  },
+  "loss": {
+    "lambda_geo": 1.0,
+    "lambda_alignment": 0.05,
+    "alignment_weights": {
+      "camera_xy": 1.0,
+      "point_xy": 1.0,
+      "point_3d": 0.2
+    }
   }
 }

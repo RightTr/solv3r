@@ -15,7 +15,7 @@ from train.train import geometry_metrics, move, predict
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checkpoint', default='experiments/terra3r_single_stage_alignment_stage1/best.pt')
+    parser.add_argument('--checkpoint', default='experiments/terra3r_joint/best.pt')
     parser.add_argument('--config', default='train/config/default.json')
     parser.add_argument('--sequence', required=True)
     parser.add_argument('--start-frame', type=int, default=0)
@@ -46,7 +46,7 @@ def main():
     device = torch.device(args.device)
     model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
     model.load_state_dict(checkpoint['model'])
-    criterion = Terra3RLoss(**config['stages']['1']['loss'])
+    criterion = Terra3RLoss(**config['loss'])
     results = {}
     refinements = []
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
@@ -54,7 +54,7 @@ def main():
             sample = move({**source, 'satellite': image}, device)
             sample['world_points'], sample['point_mask'] = target_points(sample)
             def metrics_for(output):
-                values = criterion(output, None, sample)
+                values = criterion(output, sample)
                 return {**geometry_metrics(output, sample), **{k: float(v) for k, v in values.items()}}
             def record(step, output):
                 refinements.append({'joint_call': step, **metrics_for(output)})
