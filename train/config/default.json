@@ -27,7 +27,14 @@
     "teacher_device": "cuda",
     "weight_decay": 0.01,
     "grad_clip": 1.0,
-    "seed": 42
+    "seed": 42,
+    "num_workers": 4,
+    "pin_memory": true,
+    "spatial_chunk_size": 512,
+    "spatial_checkpointing": true,
+    "log_every": 25,
+    "teacher_cache": "experiments/teacher_cache",
+    "feature_cache": "experiments/feature_cache"
   },
   "validation": {
     "validate_every": 500,

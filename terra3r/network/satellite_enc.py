@@ -23,7 +23,7 @@ class SatelliteEnc(nn.Module):
         self.register_buffer("_mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("_std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1), persistent=False)
 
-    def forward(self, images, gsd=None):
+    def forward(self, images, gsd=None, features=None):
         """Encode satellite patches using normalized input-image positions."""
         _, _, height, width = images.shape
         grid_h, grid_w = height // self.patch_size, width // self.patch_size
@@ -36,8 +36,9 @@ class SatelliteEnc(nn.Module):
         x_angles, y_angles = angles.unbind(dim=-2)
         fourier = torch.cat((x_angles.sin(), x_angles.cos(), y_angles.sin(), y_angles.cos()), dim=-1)
         position = self.position_projection(fourier.to(self.position_projection.weight.dtype))
-        with torch.no_grad():
-            features = self.backbone((images - self._mean) / self._std)
+        if features is None:
+            with torch.no_grad():
+                features = self.backbone((images - self._mean) / self._std)
         features = features + position.to(features.dtype)
         static = self.output_projection(features[0])
         if gsd is not None:

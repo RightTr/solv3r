@@ -70,8 +70,8 @@ class Terra3RNetwork(nn.Module):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder((images - self._mean) / self._std)
 
-    def encode_satellite(self, images, gsd=None):
-        return self.satellite_encoder(images, gsd=gsd)
+    def encode_satellite(self, images, gsd=None, features=None):
+        return self.satellite_encoder(images, gsd=gsd, features=features)
 
     def view_tokens(self, S, reference_first=True):
         """Camera and register tokens (S, 5, C). With reference_first, view 0 takes the reference camera token."""

@@ -8,7 +8,7 @@ from .satellite import target_points
 
 
 def spatial_loss(read, query, satellite, satellite_xy, targets, patch_size=14, sigma_px=4.,
-                 chunk_size=128, min_valid=.5):
+                 chunk_size=128, min_valid=.5, use_checkpoint=True):
     points, valid = target_points(targets)
     if 'visibility_mask' in targets:
         valid = valid & targets['visibility_mask'].bool()
@@ -43,5 +43,5 @@ def spatial_loss(read, query, satellite, satellite_xy, targets, patch_size=14, s
         for start in range(0, xy.shape[0], chunk_size):
             arguments = (q[start:start + chunk_size], k, xy[start:start + chunk_size], sat_xy.float())
             total = total + (checkpoint(chunk_loss, *arguments, use_reentrant=False)
-                             if torch.is_grad_enabled() else chunk_loss(*arguments))
+                             if use_checkpoint and torch.is_grad_enabled() else chunk_loss(*arguments))
         return total / xy.shape[0]
