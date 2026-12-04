@@ -3,7 +3,7 @@
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_two_pass_stage1"
+    "output": "experiments/terra3r_joint_alignment_stage1"
   },
   "train": {
     "stage": 1,
@@ -21,7 +21,6 @@
     "grad_clip": 1.0,
     "seed": 42,
     "num_workers": 4,
-    "spatial_chunk_size": 1024,
     "log_every": 25,
     "teacher_cache": "experiments/teacher_cache",
     "feature_cache": "experiments/feature_cache",
@@ -39,7 +38,12 @@
       "loss": {
         "lambda_geo": 1.0,
         "lambda_distill": 0.0,
-        "lambda_spatial": 1.0
+        "lambda_alignment": 0.05,
+        "alignment_weights": {
+          "camera_xy": 1.0,
+          "point_xy": 1.0,
+          "point_3d": 0.2
+        }
       }
     },
     "2": {
@@ -48,13 +52,18 @@
         "steps": 15000,
         "lr": 5e-05,
         "warmup": 500,
-        "output": "experiments/terra3r_two_pass_stage2"
+        "output": "experiments/terra3r_joint_alignment_stage2"
       },
       "differentiable_calls": 16,
       "loss": {
         "lambda_geo": 1.0,
-        "lambda_distill": 0.5,
-        "lambda_spatial": 1.0
+        "lambda_distill": 0.0,
+        "lambda_alignment": 0.05,
+        "alignment_weights": {
+          "camera_xy": 1.0,
+          "point_xy": 1.0,
+          "point_3d": 0.2
+        }
       }
     },
     "3": {
@@ -63,13 +72,18 @@
         "steps": 10000,
         "lr": 2e-05,
         "warmup": 500,
-        "output": "experiments/terra3r_two_pass_stage3"
+        "output": "experiments/terra3r_joint_alignment_stage3"
       },
       "differentiable_calls": 16,
       "loss": {
         "lambda_geo": 1.0,
-        "lambda_distill": 0.5,
-        "lambda_spatial": 1.0
+        "lambda_distill": 0.0,
+        "lambda_alignment": 0.05,
+        "alignment_weights": {
+          "camera_xy": 1.0,
+          "point_xy": 1.0,
+          "point_3d": 0.2
+        }
       }
     }
   },

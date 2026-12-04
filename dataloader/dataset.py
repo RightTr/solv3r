@@ -26,7 +26,6 @@ class TerraDataset(Dataset):
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds']
         h, w = sample['satellite_dop_size_hw']
         dx, dy = (xmax - xmin) / (w - 1), (ymax - ymin) / (h - 1)
-        sample['satellite_gsd'] = torch.stack((dx, dy))
         sample['satellite_bounds'] = torch.stack((xmin + left * dx, ymax - (bottom - 1) * dy,
                                                    xmin + (right - 1) * dx, ymax - top * dy))
         return sample

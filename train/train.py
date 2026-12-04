@@ -25,8 +25,7 @@ from tqdm.auto import tqdm
 from solv3r import Solv3R
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
-from terra3r.loss.targets import target_points
-from terra3r.loss.spatial import spatial_loss, matching_recall
+from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
 
 
@@ -43,11 +42,11 @@ def load_base(model, path):
     state = {key.removeprefix('net.'): value
              for key, value in remap_checkpoint(load_file(str(path))).items()}
     model.load_state_dict(state, strict=False)
-    model.refiner.load_state_dict(model.block.state_dict(), strict=False)
+    model.refiner.initialize_from(model.block)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
-def predict(model, sample, steps=16, use_satellite=True):
+def predict(model, sample, steps=16, use_satellite=True, on_refinement=None):
     """Run the frozen UAV solver and then the satellite-conditioned solver."""
     images = sample['rgb']
     _, _, h, w = images.shape
@@ -57,22 +56,22 @@ def predict(model, sample, steps=16, use_satellite=True):
             features = model.encode_images(images)
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
-    sat = (model.encode_satellite(sample['satellite'][None], sample.get('satellite_gsd'),
-                                  features=sample.get('satellite_features'))
+    sat = (model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'))
            if use_satellite else None)
-    z, uav = model.solve(x0, pos, None if sat is None else sat['features'],
-                         calls=steps)
-    if sat is not None:
-        sat['uav_patches'] = uav[:, model.patch_start_idx:].reshape(-1, uav.shape[-1])
-    return model.decode(z, h, w, pos), sat
+    def decode(state, sat_token):
+        output = model.decode(state, h, w, pos)
+        output['geo_state'] = model.alignment_head(state, sat_token)
+        return output
+    if sat is None:
+        return decode(model.solve_uav(x0, pos, 2 * steps), model.satellite_encoder.view_token[0]), None
+    callback = (lambda step, state, token: on_refinement(step, decode(state, token))) if on_refinement else None
+    z, sat_token = model.solve(x0, pos, sat, calls=steps, on_refinement=callback)
+    return decode(z, sat_token), sat
 
 
-def scene_loss(model, sample, stage, criterion, teacher_output, spatial_options=None):
+def scene_loss(model, sample, stage, criterion, teacher_output):
     pred, sat = predict(model, sample, stage['differentiable_calls'])
-    spatial = (spatial_loss(model.matcher, sat['uav_patches'], sat['features'], sat['xy'],
-                            sample, patch_size=model.patch_size, **(spatial_options or {}))
-               if criterion.lambda_spatial else None)
-    losses = criterion(pred, teacher_output, sample, spatial)
+    losses = criterion(pred, teacher_output, sample)
     return pred, sat, losses
 
 
@@ -84,7 +83,7 @@ class TrainingStep(torch.nn.Module):
         self.streams = ([torch.cuda.Stream(device=device) for _ in range(2)]
                         if cuda_streams == 2 else None)
 
-    def forward(self, windows, stage, spatial_options):
+    def forward(self, windows, stage):
         current = torch.cuda.current_stream() if self.streams is not None else None
         results = []
         for index, (sample, teacher_output) in enumerate(windows):
@@ -92,7 +91,7 @@ class TrainingStep(torch.nn.Module):
             if stream is not None:
                 stream.wait_stream(current)
             with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                results.append(scene_loss(self.model, sample, stage, self.criterion, teacher_output, spatial_options))
+                results.append(scene_loss(self.model, sample, stage, self.criterion, teacher_output))
         if self.streams is not None:
             for stream in self.streams:
                 current.wait_stream(stream)
@@ -144,7 +143,7 @@ def geometry_metrics(pred, sample):
 def save_state(output, model, optimizer, scheduler, step, args, stage, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 stage_config=stage, architecture='satellite_two_pass_v1', rank_rng=rank_rng, best_score=best_score)
+                 stage_config=stage, architecture='decoupled_joint_alignment_v1', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -179,7 +178,6 @@ def make_args():
     parser.add_argument('--init', help='load model weights only from previous stage checkpoint')
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--cuda-streams', type=int, choices=(1, 2), default=2)
-    parser.add_argument('--spatial-chunk-size', type=int, default=128)
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--teacher-cache', default=None)
     parser.add_argument('--feature-cache', default=None)
@@ -232,14 +230,12 @@ def main():
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
     wrong_satellite = (WrongSatellite(val_set) if rank == 0 and experiment.get('evaluate_wrong_satellite')
                        else None)
-    spatial_options = dict(chunk_size=args.spatial_chunk_size)
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
     if args.init:
         previous = torch.load(args.init, map_location='cpu', weights_only=False)
         model.load_state_dict(previous['model'], strict=True)
-    model.refiner.requires_grad_(args.stage >= 2)
     model = model.to(device).train()
     keep_frozen_eval(model)
     criterion = Terra3RLoss(**stage['loss'])
@@ -321,7 +317,7 @@ def main():
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            results, losses = training_step(windows, stage, spatial_options)
+            results, losses = training_step(windows, stage)
             if measure:
                 events[1].record()
             losses['total'].backward()
@@ -362,30 +358,31 @@ def main():
                 continue
             model.eval()
             records = []
+            refinement_records = []
             with torch.no_grad():
-                for val in tqdm(val_loader, desc='Validation', unit='scene', leave=False):
+                for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
                     cache_path = teacher_cache.key(val) if teacher_cache else None
                     val = move(val, device)
                     val['world_points'], val['point_mask'] = target_points(val)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         t_val, teacher = cached_teacher(teacher_cache, cache_path, teacher, val, device, args.checkpoint)
                         for val_calls in stage.get('validation_calls', [stage['differentiable_calls']]):
-                            out, sat_val = predict(model, val, val_calls)
-                            spatial = (spatial_loss(model.matcher, sat_val['uav_patches'],
-                                                    sat_val['features'], sat_val['xy'], val,
-                                                    patch_size=model.patch_size, **spatial_options)
-                                       if criterion.lambda_spatial else None)
-                            result = criterion(out, t_val, val, spatial)
+                            def record_refinement(call, output):
+                                metrics = criterion(output, t_val, val)
+                                refinement_records.append({'joint_call': call, **geometry_metrics(output, val),
+                                                           **{key: float(value) for key, value in metrics.items()}})
+                            callback = (record_refinement if val_index == 0 and
+                                        val_calls == stage['differentiable_calls'] else None)
+                            out, _ = predict(model, val, val_calls, on_refinement=callback)
+                            result = criterion(out, t_val, val)
                             values = {key: float(value.detach()) for key, value in result.items()}
                             values.update(geometry_metrics(out, val))
                             baseline, _ = predict(model, val, val_calls, use_satellite=False)
-                            for key, value in geometry_metrics(baseline, val).items():
+                            baseline_values = {**geometry_metrics(baseline, val),
+                                               **{key: float(value) for key, value in criterion(baseline, t_val, val).items()}}
+                            for key, value in baseline_values.items():
                                 values['original_' + key] = value
                                 values['correct_minus_original_' + key] = values[key] - value
-                            values.update(matching_recall(model.matcher, sat_val['uav_patches'],
-                                                          sat_val['features'], sat_val['xy'], val,
-                                                          patch_size=model.patch_size,
-                                                          chunk_size=args.spatial_chunk_size))
                             if experiment.get('evaluate_wrong_satellite'):
                                 wrong_image = wrong_satellite.image(val['satellite_dop_path'])
                                 if wrong_image is not None:
@@ -393,7 +390,8 @@ def main():
                                         wrong_image[None].to(device), size=val['satellite'].shape[-2:],
                                         mode='bilinear', align_corners=False)[0]
                                     wrong_out, _ = predict(model, {**val, 'satellite': wrong_image}, val_calls)
-                                    wrong_metrics = geometry_metrics(wrong_out, val)
+                                    wrong_metrics = {**geometry_metrics(wrong_out, val),
+                                                     **{key: float(value) for key, value in criterion(wrong_out, t_val, val).items()}}
                                     for key, value in wrong_metrics.items():
                                         values['wrong_' + key] = value
                                         values['wrong_minus_correct_' + key] = value - values[key]
@@ -418,10 +416,10 @@ def main():
             val_dir.mkdir(exist_ok=True)
             (val_dir / f'step_{step + 1:06d}.json').write_text(
                 json.dumps({'step': step + 1, 'stage': args.stage,
-                            'results': validation_results}, indent=2) + '\n')
+                            'results': validation_results, 'refinements_first_window': refinement_records}, indent=2) + '\n')
             reference = next((row for row in validation_results
                               if row['calls_per_pass'] == stage['differentiable_calls']), None)
-            score = reference.get('geo_total') if reference else None
+            score = reference.get('total') if reference else None
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score

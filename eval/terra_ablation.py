@@ -7,14 +7,15 @@ import numpy as np
 import torch
 from PIL import Image
 
-from terra3r.loss.spatial import matching_recall
+from terra3r.loss import Terra3RLoss
+from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
 from train.train import geometry_metrics, move, predict
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checkpoint', default='experiments/terra3r_two_pass_stage1/best.pt')
+    parser.add_argument('--checkpoint', default='experiments/terra3r_joint_alignment_stage1/best.pt')
     parser.add_argument('--config', default='train/config/default.json')
     parser.add_argument('--sequence', required=True)
     parser.add_argument('--start-frame', type=int, default=0)
@@ -23,7 +24,7 @@ def main():
     parser.add_argument('--wrong-dop', required=True)
     parser.add_argument('--calls', type=int, default=16, help='Solver calls in each pass')
     parser.add_argument('--device', default='cuda:0')
-    parser.add_argument('--out', default='experiments/terra3r_two_pass_ablation.json')
+    parser.add_argument('--out', default='experiments/terra3r_joint_alignment_ablation.json')
     args = parser.parse_args()
 
     from dataloader import TerraDataset
@@ -45,22 +46,29 @@ def main():
     device = torch.device(args.device)
     model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
     model.load_state_dict(checkpoint['model'])
+    criterion = Terra3RLoss(**config['stages']['1']['loss'])
     results = {}
+    refinements = []
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
         for name, image in (('correct', source['satellite']), ('wrong', wrong), ('shuffled', shuffled),
                             ('original', source['satellite'])):
             sample = move({**source, 'satellite': image}, device)
-            output, satellite = predict(model, sample, steps=args.calls, use_satellite=name != 'original')
-            metrics = geometry_metrics(output, sample)
-            if name == 'correct':
-                metrics.update(matching_recall(model.matcher, satellite['uav_patches'], satellite['features'],
-                                               satellite['xy'], sample, patch_size=model.patch_size))
+            sample['world_points'], sample['point_mask'] = target_points(sample)
+            def metrics_for(output):
+                values = criterion(output, None, sample)
+                return {**geometry_metrics(output, sample), **{k: float(v) for k, v in values.items()}}
+            def record(step, output):
+                refinements.append({'joint_call': step, **metrics_for(output)})
+            output, _ = predict(model, sample, steps=args.calls, use_satellite=name != 'original',
+                                on_refinement=record if name == 'correct' else None)
+            metrics = metrics_for(output)
             results[name] = metrics
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps({'checkpoint': args.checkpoint, 'step': checkpoint['step'],
                                   'sequence': args.sequence, 'frame_ids': source['frame_ids'].tolist(),
-                                  'calls_per_pass': args.calls, 'conditions': results}, indent=2) + '\n')
+                                  'calls_per_pass': args.calls, 'conditions': results,
+                                  'refinements': refinements}, indent=2) + '\n')
     print(output)
 
 

@@ -17,12 +17,12 @@ class SatelliteEnc(nn.Module):
         self.backbone.requires_grad_(False)
         self.position_projection = nn.Linear(32, embed_dim)
         self.output_projection = nn.Linear(embed_dim, embed_dim)
-        self.gsd_projection = nn.Linear(2, embed_dim, bias=False)
+        self.view_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         self.register_buffer("frequencies", 2.0 ** torch.arange(8), persistent=False)
         self.register_buffer("_mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("_std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1), persistent=False)
 
-    def forward(self, images, gsd=None, features=None):
+    def forward(self, images, features=None):
         """Encode satellite patches using normalized input-image positions."""
         _, _, height, width = images.shape
         grid_h, grid_w = height // self.patch_size, width // self.patch_size
@@ -40,9 +40,6 @@ class SatelliteEnc(nn.Module):
                 features = self.backbone((images - self._mean) / self._std)
         features = features + position.to(features.dtype)
         static = self.output_projection(features[0])
-        if gsd is not None:
-            scale = torch.as_tensor(gsd, device=static.device, dtype=torch.float32).reshape(2)
-            static = static + self.gsd_projection(scale.log().to(self.gsd_projection.weight.dtype))
         return {"features": static, "xy": crop_xy[0],
                 "grid_size": (grid_h, grid_w), "image_size": (height, width)}
 

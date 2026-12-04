@@ -7,23 +7,23 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock
+from .block import SolverBlock, JointSolverBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .matching import SatelliteMatcher
-from copy import deepcopy
+from .sah import SatelliteAlignmentHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
 
 
 class Terra3RNetwork(nn.Module):
-    """Every view is a token sequence [camera token, 4 register tokens, patch tokens] of width C.
+    """UAV views use camera, register and patch tokens; the satellite uses a view token and patches.
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
-    block        the Solv3R block, applied once per solver call to the states of all views
+    block        the frozen UAV Solv3R block
+    refiner      the three-stage UAV-satellite solver, shared across joint calls
     ray_head     dense rays (direction, origin) per pixel     \
     depth_head   dense depth and its confidence per pixel      } output heads (frozen, from DVLT)
     camera_head  pose encoding from the camera token          /
@@ -44,7 +44,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = deepcopy(self.block)
+        self.refiner = JointSolverBlock(self.block)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -60,24 +60,21 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
-        self.matcher = SatelliteMatcher(embed_dim)
+        self.alignment_head = SatelliteAlignmentHead(embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder((images - self._mean) / self._std)
 
-    def encode_satellite(self, images, gsd=None, features=None):
-        return self.satellite_encoder(images, gsd=gsd, features=features)
+    def encode_satellite(self, images, features=None):
+        return self.satellite_encoder(images, features=features)
 
-    def view_tokens(self, S, reference_first=True):
-        """Camera and register tokens (S, 5, C). With reference_first, view 0 takes the reference camera token."""
+    def view_tokens(self, S):
+        """Camera and register tokens (S, 5, C); view 0 is the reference."""
         reg = self.register_token.expand(1, S, -1, -1).reshape(S, self.num_register_tokens, -1)
-        if reference_first:
-            cam = torch.cat([self.camera_token[:, 0:1].expand(1, 1, -1, -1),
-                             self.camera_token[:, 1:2].expand(1, S - 1, -1, -1)], dim=1).reshape(S, 1, -1)
-        else:
-            cam = self.camera_token[0, 1:2].expand(S, -1, -1)
+        cam = torch.cat([self.camera_token[:, 0:1].expand(1, 1, -1, -1),
+                         self.camera_token[:, 1:2].expand(1, S - 1, -1, -1)], dim=1).reshape(S, 1, -1)
         return torch.cat([cam, reg], dim=1)
 
     def rope_positions(self, S, H, W, device):
@@ -86,21 +83,28 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite=None, calls=16):
-        """One Terra3R layer: UAV solve, satellite fusion, then a second solve."""
-        with torch.no_grad():
-            z = x0.clone()
-            for _ in range(calls):
-                z = self.block(z, x0, pos)
-        uav = z
-        if satellite is None:
-            solver = self.block
-        else:
-            z = self.matcher(z, satellite)
-            solver = self.refiner
+    @torch.no_grad()
+    def solve_uav(self, x0, pos, calls):
+        z = x0.clone()
         for _ in range(calls):
-            z = solver(z, x0, pos)
-        return z, uav
+            z = self.block(z, x0, pos)
+        return z
+
+    def solve(self, x0, pos, satellite, calls=16, on_refinement=None):
+        """One Terra layer: frozen UAV solve followed by three-stage joint calls."""
+        z = self.solve_uav(x0, pos, calls)
+        sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
+        grid_h, grid_w = satellite['grid_size']
+        sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
+        sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
+        sat = sat0
+        if on_refinement is not None:
+            on_refinement(0, z, sat[:, 0])
+        for step in range(calls):
+            z, sat = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos)
+            if on_refinement is not None:
+                on_refinement(step + 1, z, sat[:, 0])
+        return z, sat[:, 0]
 
     # ------------------------------------------------------------------ outputs
     def decode(self, z, H, W, pos):
@@ -130,9 +134,3 @@ class Terra3RNetwork(nn.Module):
             "rays": rays,
             "pose_enc": pose_enc,
         }
-
-    def decode_cameras(self, z, pos):
-        """Pose encodings (S, 9) only: the ray-head transformer and the camera head, without the dense outputs."""
-        tokens = [self.ray_head.tokens(z[s:s + self.decode_chunk_size], pos[s:s + self.decode_chunk_size])[:, 0]
-                  for s in range(0, z.shape[0], self.decode_chunk_size)]
-        return self.camera_head(torch.cat(tokens))
