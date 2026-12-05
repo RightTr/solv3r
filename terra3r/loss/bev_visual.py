@@ -93,9 +93,6 @@ class BEVVisualTripletLoss(nn.Module):
                             f'visual_{name}_queries': zero.detach(), f'visual_{name}_shifts': zero.detach(),
                             f'visual_{name}_pos': zero.detach(), f'visual_{name}_neg': zero.detach(),
                             f'visual_{name}_gap': zero.detach(), f'visual_{name}_gap_std': zero.detach()})
-            for kind in ('xy', 'yaw', 'scale'):
-                metrics[f'visual_{name}_{kind}_gap'] = zero.detach()
-                metrics[f'visual_{name}_{kind}_pairs'] = zero.detach()
         gt_square = satellite_xy_to_uv(gt[:, :2], bounds)
         gt_uv = crop_uv(gt_square, bounds)
         mask = (valid.reshape(-1) > .999) & ((gt_uv >= 0) & (gt_uv <= 1)).all(-1)
@@ -146,8 +143,7 @@ class BEVVisualTripletLoss(nn.Module):
             for index in torch.randperm(len(scales), device=uv.device)[:2].tolist():
                 hypotheses.append(('scale', transform_crop_uv(uv, visible_center, span, scale=scales[index])))
             losses, positives, negatives = [], [], []
-            kind_gaps = {'xy': [], 'yaw': [], 'scale': []}
-            for kind, shifted in hypotheses:
+            for _, shifted in hypotheses:
                 shared = ((shifted >= 0) & (shifted <= 1)).all(-1)
                 if shared.any():
                     negative = F.normalize(sample_map(sat_level, shifted[shared]), dim=-1)
@@ -156,12 +152,6 @@ class BEVVisualTripletLoss(nn.Module):
                     losses.append(F.softplus((c_neg - c_pos + self.margin) / self.temperature))
                     positives.append(c_pos.detach())
                     negatives.append(c_neg.detach())
-                    kind_gaps[kind].append((c_pos - c_neg).detach())
-            for kind, gaps in kind_gaps.items():
-                if gaps:
-                    pairs = torch.cat(gaps)
-                    metrics[f'visual_{name}_{kind}_gap'] = pairs.mean()
-                    metrics[f'visual_{name}_{kind}_pairs'] = zero.detach() + len(pairs)
             if losses:
                 level_loss = torch.cat(losses).mean()
                 positive_scores, negative_scores = torch.cat(positives), torch.cat(negatives)

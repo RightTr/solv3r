@@ -16,6 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
 from .cache import FeatureCache
+from .validation import WrongSatellite
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -239,6 +240,7 @@ def main():
     train_loader = DataLoader(train_set, batch_size=1, sampler=sampler,
                               collate_fn=window_batch, drop_last=True, **loader_options)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
+    wrong_satellite = WrongSatellite(val_set) if rank == 0 else None
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
@@ -363,8 +365,9 @@ def main():
             model.eval()
             records = []
             refinement_records = []
+            ablation_records = {'correct': [], 'wrong': [], 'shuffle': []}
             with torch.no_grad():
-                for val in tqdm(val_loader, desc='Validation', unit='scene', leave=False):
+                for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
                     val = move(val, device)
                     val['world_points'], val['point_mask'] = target_points(val)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
@@ -379,6 +382,28 @@ def main():
                         values.update(geometry_metrics(out, val))
                         values.update(alignment_metrics(out, val))
                         records.append((int(val_calls), values))
+                        # Compare all three runs to the original window's ground truth.
+                        def ablation_metrics(prediction):
+                            losses = criterion(prediction, val, include_visual=False)
+                            return {**{key: float(value) for key, value in losses.items()},
+                                    **geometry_metrics(prediction, val), **alignment_metrics(prediction, val)}
+                        ablation_records['correct'].append(ablation_metrics(out))
+                        shared_val = {**val, 'uav_features': out['visual_uav_features']}
+                        donor = wrong_satellite.image(val['satellite_dop_path'])
+                        if donor is not None:
+                            wrong_image = torch.nn.functional.interpolate(
+                                donor[None].to(device), size=val['satellite'].shape[-2:],
+                                mode='bilinear', align_corners=False)[0]
+                            wrong_out = predict(model, {**shared_val, 'satellite': wrong_image}, val_calls,
+                                                feedback_step=step + 1)
+                            ablation_records['wrong'].append(ablation_metrics(wrong_out))
+                        # Shuffle content among spatial patch slots; positional encodings stay fixed.
+                        raw = out['visual_satellite_features']
+                        generator = torch.Generator(device='cpu').manual_seed(args.seed + val_index)
+                        permutation = torch.randperm(len(raw), generator=generator).to(raw.device)
+                        shuffled_val = {**shared_val, 'satellite_features': raw[permutation].unsqueeze(0)}
+                        shuffled_out = predict(model, shuffled_val, val_calls, feedback_step=step + 1)
+                        ablation_records['shuffle'].append(ablation_metrics(shuffled_out))
             model.train()
             keep_frozen_eval(model)
             validation_results = []
@@ -394,6 +419,15 @@ def main():
                                              'solver_calls':val_calls,**metrics}) + '\n')
                 tqdm.write(f"step={step+1} solver_calls={val_calls} "
                            f"train={log['total']:.4f} val={metrics['total']:.4f}")
+            ablations = {}
+            for name, condition_rows in ablation_records.items():
+                keys = set().union(*(row.keys() for row in condition_rows))
+                ablations[name] = {'windows': len(condition_rows),
+                    **{key: sum(row[key] for row in condition_rows if key in row) /
+                       sum(key in row for row in condition_rows) for key in keys}}
+            with (output / 'train.log').open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps({'split': 'validation_satellite_ablation', 'step': step + 1,
+                                         'conditions': ablations}) + '\n')
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
             refinement_summary = []
@@ -406,7 +440,7 @@ def main():
                            sum(key in row for row in call_rows) for key in keys}})
             (val_dir / f'step_{step + 1:06d}.json').write_text(
                 json.dumps({'step': step + 1, 'results': validation_results,
-                            'refinement_summary': refinement_summary}, indent=2) + '\n')
+                            'refinement_summary': refinement_summary, 'satellite_ablation': ablations}, indent=2) + '\n')
             reference = next((row for row in validation_results
                               if row['solver_calls'] == args.solver_calls), None)
             score = reference.get('total') if reference else None
