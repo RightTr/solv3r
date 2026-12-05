@@ -2,8 +2,7 @@
   "model": {},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
-    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_joint_matching_phase1"
+    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
   },
   "train": {
     "steps": 15000,
@@ -14,7 +13,6 @@
       448
     ],
     "crop_max_side": 1036,
-    "lr": 0.0001,
     "warmup": 500,
     "weight_decay": 0.01,
     "grad_clip": 1.0,
@@ -24,12 +22,20 @@
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 8,
-    "stage": 1,
-    "satellite_lr": 2e-05,
-    "alignment_lr": 0.0001,
-    "global_lr": 2e-06,
-    "uav_frame_lr": 2e-06,
-    "delta_lr": 2e-05,
+    "stage": 1
+  },
+  "stage1": {
+    "output": "experiments/terra3r_joint_matching_phase1",
+    "steps": 15000,
+    "frames": 8,
+    "lr": 0.0001
+  },
+  "stage2": {
+    "output": "experiments/terra3r_joint_matching_phase2",
+    "stage1_checkpoint": "experiments/terra3r_joint_matching_phase1/latest.pt",
+    "steps": 15000,
+    "frames": 8,
+    "fixed_frames": false,
     "frame_schedule": [
       {
         "start": 0,
@@ -64,7 +70,12 @@
           0.2
         ]
       }
-    ]
+    ],
+    "satellite_lr": 2e-05,
+    "alignment_lr": 0.0001,
+    "global_lr": 2e-06,
+    "uav_frame_lr": 2e-06,
+    "delta_lr": 2e-05
   },
   "validation": {
     "validate_every": 1000,

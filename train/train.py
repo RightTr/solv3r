@@ -224,7 +224,15 @@ def make_args():
     seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'default.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
-    defaults = {**config['paths'], **config['train'], **config['validation']}
+    stage_parser = argparse.ArgumentParser(add_help=False)
+    stage_parser.add_argument('--stage', type=int, choices=(1, 2))
+    stage_parser.add_argument('--resume')
+    selected, _ = stage_parser.parse_known_args()
+    stage = selected.stage if selected.stage is not None else config['train'].get('stage', 1)
+    defaults = {**config['paths'], **config['train'], **config['validation'],
+                **config.get(f'stage{stage}', {})}
+    if selected.resume:
+        defaults.pop('stage1_checkpoint', None)
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
     parser.add_argument('--split')
     parser.add_argument('--checkpoint')
