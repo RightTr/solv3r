@@ -74,7 +74,6 @@ class BiCrossSolverBlock(nn.Module):
         self.satellite_scale = nn.Parameter(torch.tensor(0.01))
         self.alignment_scale = nn.Parameter(torch.tensor(1.0))
         self.beta_uav = nn.Parameter(torch.tensor(0.1))
-        self.beta_satellite = nn.Parameter(torch.tensor(0.1))
 
     def initialize_from(self, block):
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
@@ -91,8 +90,7 @@ class BiCrossSolverBlock(nn.Module):
         # Both directions see the same pre-feedback states.
         uav_update = self.uav_from_satellite(uav, sat)
         sat_update = self.satellite_from_uav(sat, uav)
-        evidence = torch.cat((uav + self.beta_uav * uav_update,
-                              sat + self.beta_satellite * sat_update), dim=1)
+        evidence = uav + self.beta_uav * uav_update
         alignment = alignment + self.alignment_scale * self.alignment_from_scene(alignment, evidence)
         feedback = self.uav_scale * uav_update
         if self.bounded_update is not None:
