@@ -30,8 +30,8 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, solver_type="bicross", bounded_update=None,
-                 train_uav_scale=False):
+                 head_heads=6, decode_chunk_size=8, solver_type="bicross", bounded_update=0.02,
+                 train_uav_scale=True):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens

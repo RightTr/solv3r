@@ -59,7 +59,7 @@ class SolverBlock(nn.Module):
 class BiCrossSolverBlock(nn.Module):
     """Parallel UAV/satellite reads and a separate alignment evidence path."""
 
-    def __init__(self, block, dim, num_heads, bounded_update=None, train_uav_scale=False):
+    def __init__(self, block, dim, num_heads, bounded_update=0.02, train_uav_scale=True):
         super().__init__()
         if bounded_update is not None and bounded_update <= 0:
             raise ValueError("bounded_update must be positive or None")
@@ -70,7 +70,7 @@ class BiCrossSolverBlock(nn.Module):
         self.uav_from_satellite = CrossAttentionBlock(dim, num_heads)
         self.satellite_from_uav = CrossAttentionBlock(dim, num_heads)
         self.alignment_from_scene = CrossAttentionBlock(dim, num_heads)
-        self.uav_scale = nn.Parameter(torch.tensor(0.0), requires_grad=train_uav_scale)
+        self.uav_scale = nn.Parameter(torch.tensor(0.001), requires_grad=train_uav_scale)
         self.satellite_scale = nn.Parameter(torch.tensor(0.01))
         self.alignment_scale = nn.Parameter(torch.tensor(1.0))
         self.beta_uav = nn.Parameter(torch.tensor(0.1))
@@ -80,6 +80,14 @@ class BiCrossSolverBlock(nn.Module):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
+
+    def bound_feedback(self, state, feedback):
+        if self.bounded_update is None:
+            return feedback
+        state_rms = state.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
+        update_rms = feedback.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
+        factor = (self.bounded_update * state_rms / update_rms).clamp(max=1)
+        return feedback * factor.to(feedback.dtype)
 
     def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment):
         views, patches, dim = z.shape
@@ -92,12 +100,8 @@ class BiCrossSolverBlock(nn.Module):
         sat_update = self.satellite_from_uav(sat, uav)
         evidence = uav + self.beta_uav * uav_update
         alignment = alignment + self.alignment_scale * self.alignment_from_scene(alignment, evidence)
-        feedback = self.uav_scale * uav_update
-        if self.bounded_update is not None:
-            state_rms = uav.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
-            update_rms = feedback.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
-            factor = (self.bounded_update * state_rms / update_rms).clamp(max=1)
-            feedback = feedback * factor.to(feedback.dtype)
-        uav = block._rescale(uav + feedback)
-        sat = block._rescale(sat + self.satellite_scale * sat_update)
+        uav_feedback = self.bound_feedback(uav, self.uav_scale * uav_update)
+        sat_feedback = self.bound_feedback(sat, self.satellite_scale * sat_update)
+        uav = block._rescale(uav + uav_feedback)
+        sat = block._rescale(sat + sat_feedback)
         return uav.reshape(views, patches, dim), sat, alignment
