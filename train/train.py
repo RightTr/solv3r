@@ -316,6 +316,8 @@ def main():
             results, losses = training_step(windows, args.solver_calls, step)
             if measure:
                 events[1].record()
+                phi = results[0][0]['geo_state']['phi']
+                visual_phi_grad = torch.autograd.grad(losses['visual_triplet'], phi, retain_graph=True)[0]
             losses['total'].backward()
             if measure:
                 events[2].record()
@@ -340,6 +342,7 @@ def main():
                    'solver_calls': args.solver_calls,
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device),
+                   'visual_phi_grad_norm': float(visual_phi_grad.detach().float().norm()),
                    'uav_scale': float(model.refiner.uav_scale.detach()),
                    'satellite_scale': float(model.refiner.satellite_scale.detach()),
                    'feedback_by_call': {key: value.tolist() for key, value in

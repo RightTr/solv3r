@@ -4,14 +4,13 @@ Example: python -m eval.check_dino_bev --config train/config/default.json --wind
 """
 import argparse
 import json
-import math
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
 from dataloader import TerraDataset
-from terra3r.loss.bev_visual import crop_uv, sample_map, soft_splat
+from terra3r.loss.bev_visual import center_visual_features, crop_uv, sample_map, soft_splat, transform_crop_uv
 from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
 from terra3r.network.sah import satellite_xy_to_uv
@@ -30,19 +29,28 @@ def scores(uav_features, sat_features, points, bounds, sat_grid):
     uav = F.normalize(uav_features.float(), dim=-1)
     base, base_cov = soft_splat(uav, uv, h, w)
     center = uv.mean(0)
-    angle = math.radians(5)
-    rotation = uv.new_tensor(((math.cos(angle), -math.sin(angle)),
-                              (math.sin(angle), math.cos(angle))))
-    perturbations = {
-        'xy_2patch': uv + uv.new_tensor((2 / w, 0)),
-        'yaw_5deg': (uv - center) @ rotation.T + center,
-        'scale_10pct': (uv - center) * 1.1 + center,
-    }
+    span = bounds[2:] - bounds[:2]
+    perturbations = {'xy_2patch': uv + uv.new_tensor((2 / w, 0))}
+    for degrees in (-30, -20, -15, -10, 10, 15, 20, 30):
+        perturbations[f'yaw_{degrees:+d}deg'] = transform_crop_uv(uv, center, span, yaw_degrees=degrees)
+    for factor in (.8, .9, 1.1, 1.2, 1.25, 1.3):
+        perturbations[f'scale_{factor:g}'] = transform_crop_uv(uv, center, span, scale=factor)
     result = {}
     target = F.normalize(sample_map(sat, uv), dim=-1)
     reference = F.normalize(sample_map(base, uv), dim=-1)
     base_valid = sample_map(base_cov, uv)[:, 0] >= .01
     for name, shifted in perturbations.items():
+        shared = base_valid & ((shifted >= 0) & (shifted <= 1)).all(-1)
+        if shared.any():
+            negative = F.normalize(sample_map(sat, shifted[shared]), dim=-1)
+            ref_score = (reference[shared] * target[shared]).sum(-1)
+            neg_score = (reference[shared] * negative).sum(-1)
+            result['satellite_' + name] = {
+                'points': int(shared.sum()), 'gt_similarity': float(ref_score.mean()),
+                'shift_similarity': float(neg_score.mean()),
+                'gt_better_fraction': float((ref_score > neg_score).float().mean()),
+                'gap_mean': float((ref_score - neg_score).mean()),
+                'gap_std': float((ref_score - neg_score).std(unbiased=False))}
         bev, coverage = soft_splat(uav, shifted, h, w)
         valid = base_valid & (sample_map(coverage, uv)[:, 0] >= .01)
         if valid.any():
@@ -51,7 +59,9 @@ def scores(uav_features, sat_features, points, bounds, sat_grid):
             pert_score = (perturbed * target[valid]).sum(-1)
             result[name] = {'points': int(valid.sum()), 'gt_similarity': float(ref_score.mean()),
                             'perturbed_similarity': float(pert_score.mean()),
-                            'gt_better_fraction': float((ref_score > pert_score).float().mean())}
+                            'gt_better_fraction': float((ref_score > pert_score).float().mean()),
+                            'gap_mean': float((ref_score - pert_score).mean()),
+                            'gap_std': float((ref_score - pert_score).std(unbiased=False))}
     for magnitude in (2, 4, 8, 16):
         for axis, shift in [('x_plus', (magnitude / w, 0)), ('x_minus', (-magnitude / w, 0)),
                             ('y_plus', (0, magnitude / h)), ('y_minus', (0, -magnitude / h))]:
@@ -64,7 +74,9 @@ def scores(uav_features, sat_features, points, bounds, sat_grid):
                 result[f'shift_{magnitude}_{axis}'] = {
                     'points': int(valid.sum()), 'gt_similarity': float(ref_score.mean()),
                     'shift_similarity': float(neg_score.mean()),
-                    'gt_better_fraction': float((ref_score > neg_score).float().mean())}
+                    'gt_better_fraction': float((ref_score > neg_score).float().mean()),
+                    'gap_mean': float((ref_score - neg_score).mean()),
+                    'gap_std': float((ref_score - neg_score).std(unbiased=False))}
     return result
 
 
@@ -89,6 +101,7 @@ def main():
             uav = model.encode_images(sample['rgb'])
             encoder = model.satellite_encoder
             satellite = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)[0]
+            uav, satellite = center_visual_features(uav, satellite)
             points, valid = target_points(sample)
             uh, uw = sample['rgb'].shape[-2] // model.patch_size, sample['rgb'].shape[-1] // model.patch_size
             points = F.interpolate(torch.nan_to_num(points).permute(0, 3, 1, 2), size=(uh, uw),
@@ -111,6 +124,8 @@ def main():
         summary[scale] = {name: {'windows': len(rows),
             'mean_gt_better_fraction': sum(r['gt_better_fraction'] for r in rows) / len(rows),
             'mean_gt_similarity': sum(r['gt_similarity'] for r in rows) / len(rows),
+            'mean_gap': sum(r['gap_mean'] for r in rows) / len(rows),
+            'mean_within_window_gap_std': sum(r['gap_std'] for r in rows) / len(rows),
             'mean_other_similarity': sum(r.get('perturbed_similarity', r.get('shift_similarity')) for r in rows) / len(rows)}
             for name in names if (rows := [row['metrics'][name] for row in records if name in row['metrics']])} 
     print(json.dumps({'summary': summary, 'windows': results}, indent=2))

@@ -1,10 +1,18 @@
 """Final-call geometry-guided BEV visual triplet loss."""
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from ..network.sah import project_to_satellite, satellite_xy_to_uv
 from .satellite import target_points
+
+
+def center_visual_features(uav, satellite):
+    """Center all UAV views jointly and the current satellite crop independently."""
+    uav, satellite = uav.float(), satellite.float()
+    return uav - uav.mean(dim=(0, 1), keepdim=True), satellite - satellite.mean(dim=0, keepdim=True)
 
 
 def crop_uv(square_uv, bounds):
@@ -16,6 +24,15 @@ def sample_map(image, uv):
     grid = (uv * 2 - 1).view(1, -1, 1, 2)
     return F.grid_sample(image, grid, mode='bilinear', padding_mode='zeros',
                          align_corners=False)[0, :, :, 0].transpose(0, 1)
+
+
+def transform_crop_uv(uv, center, span, yaw_degrees=0., scale=1.):
+    """Apply a shared rotation and scale in metres, not crop-normalized UV."""
+    angle = math.radians(yaw_degrees)
+    rotation = uv.new_tensor(((math.cos(angle), -math.sin(angle)),
+                              (math.sin(angle), math.cos(angle))))
+    relative_m = (uv - center) * span
+    return center + (relative_m @ rotation.T) * scale / span
 
 
 def soft_splat(features, uv, height, width, sigma=1.5, radius=3):
@@ -54,6 +71,7 @@ class BEVVisualTripletLoss(nn.Module):
     def forward(self, outputs, targets, step=0):
         uav_raw = outputs['visual_uav_features'].detach()
         sat_raw = outputs['visual_satellite_features'].detach()
+        uav_raw, sat_raw = center_visual_features(uav_raw, sat_raw)
         uh, uw = outputs['visual_uav_grid']
         sh, sw = outputs['visual_satellite_grid']
         uav = F.normalize(uav_raw.float(), dim=-1).reshape(-1, uav_raw.shape[-1])
@@ -72,7 +90,12 @@ class BEVVisualTripletLoss(nn.Module):
         metrics = {'visual_alignment_error_m': zero.detach()}
         for name in ('coarse', 'medium', 'fine'):
             metrics.update({f'visual_{name}': zero.detach(), f'visual_{name}_coverage': zero.detach(),
-                            f'visual_{name}_queries': zero.detach(), f'visual_{name}_shifts': zero.detach()})
+                            f'visual_{name}_queries': zero.detach(), f'visual_{name}_shifts': zero.detach(),
+                            f'visual_{name}_pos': zero.detach(), f'visual_{name}_neg': zero.detach(),
+                            f'visual_{name}_gap': zero.detach(), f'visual_{name}_gap_std': zero.detach()})
+            for kind in ('xy', 'yaw', 'scale'):
+                metrics[f'visual_{name}_{kind}_gap'] = zero.detach()
+                metrics[f'visual_{name}_{kind}_pairs'] = zero.detach()
         gt_square = satellite_xy_to_uv(gt[:, :2], bounds)
         gt_uv = crop_uv(gt_square, bounds)
         mask = (valid.reshape(-1) > .999) & ((gt_uv >= 0) & (gt_uv <= 1)).all(-1)
@@ -86,6 +109,7 @@ class BEVVisualTripletLoss(nn.Module):
         if not torch.isfinite(error_m):
             return zero, metrics
         splat_uv = crop_uv(predicted_square, bounds)
+        visible_center = gt_uv.mean(dim=0)
         if len(uav) > self.max_points:
             keep = torch.linspace(0, len(uav) - 1, self.max_points, device=uav.device).long()
             uav, splat_uv = uav[keep], splat_uv[keep]
@@ -111,19 +135,41 @@ class BEVVisualTripletLoss(nn.Module):
             # The same cell offset corresponds to larger physical distances at coarser levels.
             span = bounds[2:] - bounds[:2]
             cell_m = torch.maximum(span[0] / w, span[1] / h)
-            losses = []
+            hypotheses = []
             for magnitude in (2, 4, 8, 16):
-                choices = torch.randperm(len(directions), device=uv.device)[:2]
-                for direction in directions[choices]:
-                    shifted = uv + magnitude * cell_m * direction / span
-                    shared = ((shifted >= 0) & (shifted <= 1)).all(-1)
-                    if shared.any():
-                        negative = F.normalize(sample_map(sat_level, shifted[shared]), dim=-1)
-                        c_pos = (b[shared] * positive[shared]).sum(-1)
-                        c_neg = (b[shared] * negative).sum(-1)
-                        losses.append(F.softplus((c_neg - c_pos + self.margin) / self.temperature))
+                direction = directions[torch.randint(len(directions), (), device=uv.device)]
+                hypotheses.append(('xy', uv + magnitude * cell_m * direction / span))
+            angles = (-30., -20., -10., 10., 20., 30.)
+            scales = (.8, .9, 1.1, 1.25)
+            for index in torch.randperm(len(angles), device=uv.device)[:2].tolist():
+                hypotheses.append(('yaw', transform_crop_uv(uv, visible_center, span, yaw_degrees=angles[index])))
+            for index in torch.randperm(len(scales), device=uv.device)[:2].tolist():
+                hypotheses.append(('scale', transform_crop_uv(uv, visible_center, span, scale=scales[index])))
+            losses, positives, negatives = [], [], []
+            kind_gaps = {'xy': [], 'yaw': [], 'scale': []}
+            for kind, shifted in hypotheses:
+                shared = ((shifted >= 0) & (shifted <= 1)).all(-1)
+                if shared.any():
+                    negative = F.normalize(sample_map(sat_level, shifted[shared]), dim=-1)
+                    c_pos = (b[shared] * positive[shared]).sum(-1)
+                    c_neg = (b[shared] * negative).sum(-1)
+                    losses.append(F.softplus((c_neg - c_pos + self.margin) / self.temperature))
+                    positives.append(c_pos.detach())
+                    negatives.append(c_neg.detach())
+                    kind_gaps[kind].append((c_pos - c_neg).detach())
+            for kind, gaps in kind_gaps.items():
+                if gaps:
+                    pairs = torch.cat(gaps)
+                    metrics[f'visual_{name}_{kind}_gap'] = pairs.mean()
+                    metrics[f'visual_{name}_{kind}_pairs'] = zero.detach() + len(pairs)
             if losses:
                 level_loss = torch.cat(losses).mean()
+                positive_scores, negative_scores = torch.cat(positives), torch.cat(negatives)
+                gap = positive_scores - negative_scores
+                metrics[f'visual_{name}_pos'] = positive_scores.mean()
+                metrics[f'visual_{name}_neg'] = negative_scores.mean()
+                metrics[f'visual_{name}_gap'] = gap.mean()
+                metrics[f'visual_{name}_gap_std'] = gap.std(unbiased=False)
                 metrics[f'visual_{name}'] = level_loss.detach()
                 metrics[f'visual_{name}_shifts'] = zero.detach() + len(losses)
                 total = total + weight * level_loss
