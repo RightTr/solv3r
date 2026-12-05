@@ -116,7 +116,7 @@ class Terra3RNetwork(nn.Module):
         for step in range(calls):
             z, sat, alignment, feedback = self.refiner(
                 self.block, z, x0, pos, sat, sat0, sat_pos, alignment,
-                feedback_weight=feedback_weight, return_feedback=True)
+                feedback_weight=feedback_weight, return_feedback=True, phi=phi)
             feedback_steps.append(feedback)
             alignment, phi = self.alignment_update(alignment, phi)
             if on_refinement is not None:

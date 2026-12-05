@@ -68,6 +68,10 @@ class BiCrossSolverBlock(nn.Module):
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.uav_from_satellite = CrossAttentionBlock(dim, num_heads)
+        self.phi_norm = nn.LayerNorm(dim, elementwise_affine=False)
+        self.phi_modulation = nn.Sequential(nn.Linear(8, dim), nn.SiLU(), nn.Linear(dim, 2 * dim))
+        nn.init.zeros_(self.phi_modulation[-1].weight)
+        nn.init.zeros_(self.phi_modulation[-1].bias)
         self.satellite_from_uav = CrossAttentionBlock(dim, num_heads)
         self.alignment_from_scene = CrossAttentionBlock(dim, num_heads)
         self.uav_scale = nn.Parameter(torch.tensor(0.001), requires_grad=train_uav_scale)
@@ -90,14 +94,18 @@ class BiCrossSolverBlock(nn.Module):
         return feedback * factor.to(feedback.dtype)
 
     def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment,
-                feedback_weight=1.0, return_feedback=False):
+                feedback_weight=1.0, return_feedback=False, phi=None):
         views, patches, dim = z.shape
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
         uav = block.global_attn(uav, block.g_global)
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
                                    self.satellite_gates, satellite_pos)
         # Both directions see the same pre-feedback states.
-        uav_update = self.uav_from_satellite(uav, sat)
+        if phi is None:
+            raise ValueError("phi is required for the conditioned UAV query")
+        gamma, beta = self.phi_modulation(phi.to(dtype=self.phi_modulation[0].weight.dtype)).chunk(2, dim=-1)
+        conditioned_uav = uav + gamma * self.phi_norm(uav) + beta
+        uav_update = self.uav_from_satellite(conditioned_uav, sat)
         sat_update = self.satellite_from_uav(sat, uav)
         evidence = uav + self.beta_uav * uav_update
         alignment = alignment + self.alignment_scale * self.alignment_from_scene(alignment, evidence)

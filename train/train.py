@@ -141,24 +141,34 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler):
-    """Restore training, discarding only the removed visual projection heads."""
-    model.load_state_dict(state['model'], strict=True)
+    """Restore optimizer state while initializing new phi conditioning when needed."""
+    loaded = model.load_state_dict(state['model'], strict=False)
+    new_keys = {name for name in model.state_dict() if name.startswith('refiner.phi_modulation.')}
+    missing = set(loaded.missing_keys)
+    if loaded.unexpected_keys or (missing and missing != new_keys):
+        raise RuntimeError(f'Checkpoint model mismatch: missing={loaded.missing_keys}, unexpected={loaded.unexpected_keys}')
     criterion_state = state.get('criterion', {})
     removed = {key for key in criterion_state if key.startswith('visual.projection.')}
     criterion.load_state_dict({key: value for key, value in criterion_state.items() if key not in removed}, strict=True)
-    optimizer_state = state['optimizer']
-    if removed:
-        groups = optimizer_state['param_groups']
-        if len(groups) != 1 or len(optimizer.param_groups) != 1:
-            raise ValueError('Cannot migrate projection optimizer state with multiple parameter groups')
-        saved_ids = groups[0]['params']
-        current_count = len(optimizer.param_groups[0]['params'])
-        if len(saved_ids) != current_count + len(removed):
-            raise ValueError('Checkpoint optimizer does not match the removed projection parameters')
-        for param_id in saved_ids[current_count:]:
-            optimizer_state['state'].pop(param_id, None)
-        groups[0]['params'] = saved_ids[:current_count]
-    optimizer.load_state_dict(optimizer_state)
+    old_optimizer = state['optimizer']
+    if missing or removed:
+        if len(old_optimizer['param_groups']) != 1 or len(optimizer.param_groups) != 1:
+            raise ValueError('Checkpoint migration requires one optimizer parameter group')
+        current_optimizer = optimizer.state_dict()
+        current_ids = current_optimizer['param_groups'][0]['params']
+        current_params = optimizer.param_groups[0]['params']
+        names = {id(param): name for name, param in model.named_parameters()}
+        existing_ids = [pid for pid, param in zip(current_ids, current_params)
+                        if names.get(id(param)) not in missing]
+        saved_ids = old_optimizer['param_groups'][0]['params']
+        if len(saved_ids) != len(existing_ids) + len(removed):
+            raise ValueError('Checkpoint optimizer parameters do not match the model and removed projection heads')
+        old_states = old_optimizer['state']
+        migrated = {new_id: old_states[old_id] for new_id, old_id in zip(existing_ids, saved_ids)
+                    if old_id in old_states}
+        group = dict(old_optimizer['param_groups'][0], params=current_ids)
+        old_optimizer = {'state': migrated, 'param_groups': [group]}
+    optimizer.load_state_dict(old_optimizer)
     scheduler.load_state_dict(state['scheduler'])
 
 
