@@ -78,8 +78,6 @@ class JointSolverBlock(nn.Module):
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
                                    self.satellite_gates, satellite_pos)
-        # Camera/view tokens from the final frame and global attention feed SAH.
-        frame_tokens = torch.cat((uav.reshape(views, patches, dim)[:, 0], sat[0, :1]), dim=0)
         joint = torch.cat((uav, sat), dim=1)
         if return_attention:
             if mask_sat_view:
@@ -105,7 +103,5 @@ class JointSolverBlock(nn.Module):
                                   uav_sat_bias=uav_sat_bias if allow_uav_to_sat else None,
                                   attention_stats=attention_stats)
         uav, sat = joint.split((views * patches, sat.shape[1]), dim=1)
-        global_tokens = torch.cat((uav.reshape(views, patches, dim)[:, 0], sat[0, :1]), dim=0)
-        head_tokens = torch.cat((frame_tokens, global_tokens), dim=-1)
-        result = (block._rescale(uav).reshape(views, patches, dim), block._rescale(sat), head_tokens)
+        result = (block._rescale(uav).reshape(views, patches, dim), block._rescale(sat))
         return (*result, uav_fraction) if return_attention else result

@@ -61,7 +61,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
-        self.alignment_head = SatelliteAlignmentHead(embed_dim, num_heads)
+        self.alignment_head = SatelliteAlignmentHead(embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -92,21 +92,24 @@ class Terra3RNetwork(nn.Module):
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = sat0
-        head_tokens = None
         attention_stats = {}
+        matching_calls = [] if matching is not None else None
         for step in range(calls):
+            call_matching = dict(matching, supervise=step + 1 == calls) if matching is not None else None
             measure = on_refinement is not None and step + 1 in (1, 4, 8, 12, 16)
             result = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos,
                                   allow_uav_to_sat or step >= calls - joint_last_calls,
                                   return_attention=measure, mask_sat_view=self.mask_sat_view,
-                                  matching=matching if step + 1 == calls else None,
+                                  matching=call_matching,
                                   uav_sat_bias=uav_sat_bias, attention_stats=attention_stats if step + 1 == calls else None)
-            z, sat, head_tokens = result[:3]
+            z, sat = result[:2]
+            if matching_calls is not None:
+                matching_calls.append(call_matching)
             if measure:
-                phi, _ = self.alignment_head(head_tokens)
-                on_refinement(step + 1, z, {'phi': phi, 'satellite_view_uav_attention': result[3]})
-        phi, phi_steps = self.alignment_head(head_tokens)
-        return z, {'phi': phi, 'phi_steps': phi_steps, 'matching': matching, **attention_stats}
+                phi = self.alignment_head(sat[0, 0])
+                on_refinement(step + 1, z, {'phi': phi, 'satellite_view_uav_attention': result[2]})
+        phi = self.alignment_head(sat[0, 0])
+        return z, {'phi': phi, 'matching': matching_calls, **attention_stats}
 
     def solve_uav_only(self, x0, pos, calls=16, on_refinement=None, block=None):
         """Run the original frozen solver without a satellite state."""

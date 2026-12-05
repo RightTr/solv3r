@@ -1,4 +1,5 @@
 """Geometry and satellite alignment losses."""
+import torch
 from torch import nn
 
 from .geometry import geometry_loss
@@ -27,7 +28,14 @@ class Terra3RLoss(nn.Module):
         total = self.lambda_geo * geo['geo_total'] + self.lambda_alignment * alignment['sat_total']
         matching = outputs['geo_state'].get('matching')
         if matching is not None:
-            metrics = matching_loss(matching, outputs['geo_state']['phi'])
+            with torch.no_grad():
+                calls = [matching_loss(call, outputs['geo_state']['phi']) for call in matching[:-1]]
+            final = matching_loss(matching[-1], outputs['geo_state']['phi'])
+            calls.append(final)
+            metrics = dict(final)
+            for index, call in enumerate(calls, 1):
+                for name in ('match_loss', 'match_recall1', 'match_recall3', 'match_su_mass', 'match_queries'):
+                    metrics[f'{name}_call_{index}'] = call[name].detach()
             total = total + self.lambda_matching * metrics['match_loss']
             return {'total': total, **geo, **alignment, **metrics}
         return {'total': total, **geo, **alignment}

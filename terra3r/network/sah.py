@@ -13,34 +13,17 @@ def activate_phi(raw):
 
 
 class SatelliteAlignmentHead(nn.Module):
-    """X-VGGT-style iterative scene alignment from UAV and satellite view tokens."""
-    def __init__(self, embed_dim, num_heads, iterations=4):
+    """Read the global alignment directly from the satellite view token."""
+    def __init__(self, embed_dim):
         super().__init__()
-        dim = 2 * embed_dim
-        self.iterations = iterations
-        self.empty_alignment = nn.Parameter(torch.zeros(1, 1, dim))
-        self.phi_embed = nn.Linear(8, dim)
-        layer = nn.TransformerEncoderLayer(dim, num_heads, dim_feedforward=4 * dim,
-                                           dropout=0., activation='gelu', batch_first=True,
-                                           norm_first=True)
-        self.transformer = nn.TransformerEncoder(layer, num_layers=1, enable_nested_tensor=False)
-        self.norm = nn.LayerNorm(dim)
-        self.readout = nn.Linear(dim, 8)
-        nn.init.normal_(self.readout.weight, std=1e-4)
-        with torch.no_grad():
-            self.readout.bias.copy_(torch.tensor((0., 0., 1., 1., 0., 0., .5, .5)) / iterations)
+        self.norm = nn.LayerNorm(embed_dim)
+        self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
+        nn.init.normal_(self.readout[-1].weight, std=1e-4)
+        nn.init.zeros_(self.readout[-1].bias)
+        self.register_buffer('phi0', torch.tensor((0., 0., 1., 1., 0., 0., .5, .5)))
 
-    def forward(self, tokens):
-        tokens = tokens.unsqueeze(0)
-        raw = None
-        estimates = []
-        for _ in range(self.iterations):
-            condition = self.empty_alignment if raw is None else self.phi_embed(raw).view(1, 1, -1)
-            mixed = self.transformer(tokens + condition)
-            delta = self.readout(self.norm(mixed[:, -1]))[0].float()
-            raw = delta if raw is None else raw + delta
-            estimates.append(activate_phi(raw))
-        return estimates[-1], torch.stack(estimates)
+    def forward(self, satellite_view):
+        return activate_phi(self.phi0 + self.readout(self.norm(satellite_view)).float())
 
 
 def satellite_axes(phi):

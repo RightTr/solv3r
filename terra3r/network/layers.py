@@ -34,8 +34,9 @@ class Attention(nn.Module):
             heads = min(matching['heads'], self.num_heads)
             n_uav = matching['uav_count']
             sat_indices = n_uav + 1 + matching['sat_indices']
-            q_sat = q[0, :heads, sat_indices]
-            k_uav = k[0, :heads, matching['uav_indices']]
+            with torch.set_grad_enabled(torch.is_grad_enabled() and matching.get('supervise', True)):
+                q_sat = q[0, :heads, sat_indices]
+                k_uav = k[0, :heads, matching['uav_indices']]
             matching.update(q_sat=q_sat, k_uav=k_uav)
             with torch.no_grad():
                 scores = q_sat.float() @ k[0, :heads].float().transpose(-1, -2) / self.head_dim ** .5
