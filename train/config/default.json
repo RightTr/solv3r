@@ -29,7 +29,42 @@
     "alignment_lr": 0.0001,
     "global_lr": 2e-06,
     "uav_frame_lr": 2e-06,
-    "delta_lr": 2e-05
+    "delta_lr": 2e-05,
+    "frame_schedule": [
+      {
+        "start": 0,
+        "frames": [
+          8
+        ],
+        "probabilities": [
+          1.0
+        ]
+      },
+      {
+        "start": 3000,
+        "frames": [
+          8,
+          12
+        ],
+        "probabilities": [
+          0.7,
+          0.3
+        ]
+      },
+      {
+        "start": 8000,
+        "frames": [
+          8,
+          12,
+          16
+        ],
+        "probabilities": [
+          0.5,
+          0.3,
+          0.2
+        ]
+      }
+    ]
   },
   "validation": {
     "validate_every": 1000,

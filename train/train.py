@@ -91,6 +91,21 @@ def predict_uav_only(model, sample, steps=16, block=None):
     return model.decode(z, h, w, pos)
 
 
+def training_frames(step, args):
+    """Choose the same window length on every rank without consuming training RNG."""
+    if args.stage == 1 or args.fixed_frames:
+        return args.frames
+    phases = args.frame_schedule
+    phase = next((entry for entry in reversed(phases) if step >= entry['start']), phases[0])
+    draw = random.Random(args.seed + step).random()
+    cumulative = 0.
+    for frames, probability in zip(phase['frames'], phase['probabilities']):
+        cumulative += probability
+        if draw < cumulative:
+            return frames
+    return phase['frames'][-1]
+
+
 def prepare_matching(model, sample, criterion):
     grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
     labels = matching_labels(sample, model.patch_size, grid, model.patch_start_idx,
@@ -177,6 +192,10 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires a checkpoint from the current QKV-delta architecture')
     if state.get('stage', 1) != args.stage:
         raise ValueError('Resume must use the same stage; use --stage1-checkpoint to start stage 2')
+    old_args = state.get('args', {})
+    if args.stage == 2 and any(old_args.get(key) != getattr(args, key)
+                               for key in ('frame_schedule', 'fixed_frames', 'frames', 'seed')):
+        raise ValueError('Resume requires the same frame schedule, frame count and seed')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -213,6 +232,8 @@ def make_args():
     parser.add_argument('--steps', type=int)
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
+    parser.add_argument('--fixed-frames', action='store_true',
+                        help='Use --frames for all Stage 2 steps (fixed-length comparison)')
     parser.add_argument('--stride', type=int)
     parser.add_argument('--lr', type=float)
     parser.add_argument('--warmup', type=int)
@@ -261,9 +282,6 @@ def main():
                                                                          'loss': config['loss']}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
-    train_set = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
-                             image_size=args.image_size, crop_max_side=args.crop_max_side,
-                             crop_jitter_patches=args.crop_jitter_patches)
     val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side)
     if args.val_max_windows is not None:
@@ -272,9 +290,6 @@ def main():
         val_set = torch.utils.data.Subset(val_set, indices)
     loader_options = dict(num_workers=args.num_workers, pin_memory=True,
                           persistent_workers=True, prefetch_factor=2, multiprocessing_context='spawn')
-    sampler = DistributedSampler(train_set, shuffle=True, seed=args.seed)
-    train_loader = DataLoader(train_set, batch_size=1, sampler=sampler,
-                              collate_fn=window_batch, drop_last=True, **loader_options)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
     wrong_satellite = WrongSatellite(val_set) if rank == 0 else None
     model_config = config.get('model', {})
@@ -332,11 +347,35 @@ def main():
     training_step = DistributedDataParallel(TrainingStep(model, criterion, args.stage), device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
     feature_cache.bind(model)
-    epoch, offset = divmod(start, len(train_loader))
-    sampler.set_epoch(epoch)
-    iterator = iter(train_loader)
-    for _ in range(offset):
-        next(iterator)
+    lengths = {training_frames(step, args) for step in range(args.steps)}
+    counts = {frames: 0 for frames in lengths}
+    for step in range(start):
+        counts[training_frames(step, args)] += 1
+    streams = {}
+    def next_window(frames):
+        if frames not in streams:
+            dataset = TerraDataset(split['train'], frames=frames, stride=args.stride,
+                                   image_size=args.image_size, crop_max_side=args.crop_max_side,
+                                   crop_jitter_patches=args.crop_jitter_patches)
+            sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
+            loader = DataLoader(dataset, batch_size=1, sampler=sampler,
+                                collate_fn=window_batch, drop_last=True, **loader_options)
+            epoch, offset = divmod(counts[frames], len(loader))
+            sampler.set_epoch(epoch)
+            iterator = iter(loader)
+            for _ in range(offset):
+                next(iterator)
+            streams[frames] = [loader, sampler, iterator, epoch]
+        stream = streams[frames]
+        try:
+            sample = next(stream[2])
+        except StopIteration:
+            stream[3] += 1
+            stream[1].set_epoch(stream[3])
+            stream[2] = iter(stream[0])
+            sample = next(stream[2])
+        counts[frames] += 1
+        return sample
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps,
                     desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
@@ -346,13 +385,8 @@ def main():
         measure = rank == 0 and ((step + 1) % args.log_every == 0 or
                                  (step + 1) % args.validate_every == 0 or step + 1 == args.steps)
         data_start = time.monotonic()
-        try:
-            samples = next(iterator)
-        except StopIteration:
-            epoch += 1
-            sampler.set_epoch(epoch)
-            iterator = iter(train_loader)
-            samples = next(iterator)
+        frames = training_frames(step, args)
+        samples = next_window(frames)
         data_time_ms = (time.monotonic() - data_start) * 1000
         windows = []
         replay = args.stage == 2 and step % 4 == 3
@@ -404,7 +438,7 @@ def main():
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
-                   'solver_calls': args.solver_calls, 'stage': args.stage, 'replay': replay,
+                   'solver_calls': args.solver_calls, 'stage': args.stage, 'frames': frames, 'replay': replay,
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
