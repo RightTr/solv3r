@@ -3,24 +3,31 @@ from torch import nn
 
 from .geometry import geometry_loss
 from .satellite import satellite_loss
-from .bev_visual import BEVVisualTripletLoss
+from .matching import matching_loss
 
 
 class Terra3RLoss(nn.Module):
-    def __init__(self, lambda_geo=1., lambda_alignment=.05, lambda_visual=.05, alignment_weights=None):
+    def __init__(self, lambda_geo=0., lambda_alignment=.2, lambda_matching=.05,
+                 matching_queries=128, matching_heads=4, alignment_weights=None):
         super().__init__()
         self.lambda_geo = lambda_geo
         self.lambda_alignment = lambda_alignment
+        self.lambda_matching = lambda_matching
+        self.matching_queries = matching_queries
+        self.matching_heads = matching_heads
         self.alignment_weights = alignment_weights
-        self.lambda_visual = lambda_visual
-        self.visual = BEVVisualTripletLoss()
 
-    def forward(self, outputs, targets, include_visual=True, step=0):
+    def forward(self, outputs, targets, replay=False):
         geo = geometry_loss(outputs, targets)
-        alignment = satellite_loss(outputs, targets, self.alignment_weights)
+        if replay:
+            return {'total': geo['geo_total'], **geo}
+        aligned = {**outputs, 'world_points': outputs['world_points'].detach(),
+                   'pose_enc': outputs['pose_enc'].detach()}
+        alignment = satellite_loss(aligned, targets, self.alignment_weights)
         total = self.lambda_geo * geo['geo_total'] + self.lambda_alignment * alignment['sat_total']
-        if include_visual:
-            visual, visual_metrics = self.visual(outputs, targets, step=step)
-            total = total + self.lambda_visual * visual
-            return {'total': total, **geo, **alignment, 'visual_triplet': visual, **visual_metrics}
+        matching = outputs['geo_state'].get('matching')
+        if matching is not None:
+            metrics = matching_loss(matching, outputs['geo_state']['phi'])
+            total = total + self.lambda_matching * metrics['match_loss']
+            return {'total': total, **geo, **alignment, **metrics}
         return {'total': total, **geo, **alignment}

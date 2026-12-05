@@ -7,12 +7,12 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock, BiCrossSolverBlock
+from .block import SolverBlock, JointSolverBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import AlignmentUpdate, activate_phi
+from .sah import SatelliteAlignmentHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -30,17 +30,13 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, solver_type="bicross", bounded_update=0.02,
-                 train_uav_scale=True, feedback_warmup_steps=0):
+                 head_heads=6, decode_chunk_size=8, mask_sat_view=True):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
         self.decode_chunk_size = decode_chunk_size
-        if feedback_warmup_steps < 0:
-            raise ValueError("feedback_warmup_steps must be nonnegative")
-        self.feedback_warmup_steps = feedback_warmup_steps
-
+        self.mask_sat_view = mask_sat_view
         self.encoder = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.embed_dim = embed_dim
         self.rope = RotaryPositionEmbedding2D(frequency=100)
@@ -48,11 +44,8 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        if solver_type != "bicross":
-            raise ValueError("Only the bicross solver is supported")
-        self.refiner = BiCrossSolverBlock(self.block, embed_dim, num_heads,
-                                         bounded_update=bounded_update, train_uav_scale=train_uav_scale)
-        self.solver_type = solver_type
+        self.refiner = JointSolverBlock(self.block)
+        self.solver_type = "joint"
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -68,7 +61,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
-        self.alignment_update = AlignmentUpdate(embed_dim)
+        self.alignment_head = SatelliteAlignmentHead(embed_dim, num_heads)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -91,40 +84,42 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, on_refinement=None, feedback_step=None):
-        """Run the solver; feedback_step is the zero-based optimizer step for warmup.
-
-        Feedback diagnostics are detached RMS values before the solver rescale.
-        """
-        if self.feedback_warmup_steps:
-            if feedback_step is None or feedback_step < 0:
-                raise ValueError("A nonnegative feedback_step is required when feedback warmup is enabled")
-            feedback_weight = min(feedback_step / self.feedback_warmup_steps, 1.0)
-        else:
-            feedback_weight = 1.0
+    def solve(self, x0, pos, satellite, calls=16, on_refinement=None, allow_uav_to_sat=False, matching=None, joint_last_calls=0, uav_sat_bias=-2.):
+        """Run one shared global block per call, preserving the UAV-only mask by default."""
         z = x0.clone()
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = sat0
-        alignment = self.alignment_update.token
-        phi = activate_phi(self.alignment_update.initial_phi)
-        feedback_steps = []
-        if on_refinement is not None:
-            on_refinement(0, z, {'phi': phi})
+        head_tokens = None
+        attention_stats = {}
         for step in range(calls):
-            z, sat, alignment, feedback = self.refiner(
-                self.block, z, x0, pos, sat, sat0, sat_pos, alignment,
-                feedback_weight=feedback_weight, return_feedback=True, phi=phi)
-            feedback_steps.append(feedback)
-            alignment, phi = self.alignment_update(alignment, phi)
+            measure = on_refinement is not None and step + 1 in (1, 4, 8, 12, 16)
+            result = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos,
+                                  allow_uav_to_sat or step >= calls - joint_last_calls,
+                                  return_attention=measure, mask_sat_view=self.mask_sat_view,
+                                  matching=matching if step + 1 == calls else None,
+                                  uav_sat_bias=uav_sat_bias, attention_stats=attention_stats if step + 1 == calls else None)
+            z, sat, head_tokens = result[:3]
+            if measure:
+                phi, _ = self.alignment_head(head_tokens)
+                on_refinement(step + 1, z, {'phi': phi, 'satellite_view_uav_attention': result[3]})
+        phi, phi_steps = self.alignment_head(head_tokens)
+        return z, {'phi': phi, 'phi_steps': phi_steps, 'matching': matching, **attention_stats}
+
+    def solve_uav_only(self, x0, pos, calls=16, on_refinement=None, block=None):
+        """Run the original frozen solver without a satellite state."""
+        block = self.block if block is None else block
+        z = x0.clone()
+        views, patches, dim = z.shape
+        for step in range(calls):
+            uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
+            uav = block.global_attn(uav, block.g_global)
+            z = block._rescale(uav).reshape(views, patches, dim)
             if on_refinement is not None:
-                on_refinement(step + 1, z, {'phi': phi, 'feedback': feedback, 'feedback_weight': feedback_weight})
-        return z, {'phi': phi,
-                   'feedback_steps': {key: torch.stack([entry[key] for entry in feedback_steps])
-                                      for key in feedback_steps[0]},
-                   'feedback_weight': feedback_weight}
+                on_refinement(step + 1, z)
+        return z
 
     # ------------------------------------------------------------------ outputs
     def decode(self, z, H, W, pos):

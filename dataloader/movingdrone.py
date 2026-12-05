@@ -1,5 +1,7 @@
 """MovingDrone dataset for explicit sequence paths, RGB, pose, and geometry."""
 
+import math
+
 import csv
 import json
 from pathlib import Path
@@ -235,11 +237,13 @@ class MovingDroneDataset(BaseSequenceDataset):
             origins.append(max(0, min(origin, full - size)))
         if self.satellite_crop_jitter_patches:
             offsets = torch.randint(-self.satellite_crop_jitter_patches,
-                                    self.satellite_crop_jitter_patches + 1,
-                                    (2,)).tolist()
-            origins = [max(0, min(origin + offset * 14, full - size))
-                       for origin, offset, full, size in
-                       zip(origins, offsets, (width, height), sizes)]
+                                    self.satellite_crop_jitter_patches + 1, (2,)).tolist()
+            for i, (offset, size, full) in enumerate(zip(offsets, sizes, (width, height))):
+                # Keep the 2–98% projected footprint within the crop when feasible.
+                minimum = max(0, math.ceil(float(high[i]) - size + 1))
+                maximum = min(full - size, math.floor(float(low[i])))
+                if minimum <= maximum:
+                    origins[i] = max(minimum, min(origins[i] + offset * 14, maximum))
         left, top = origins
         crop_box = torch.tensor((left, top, left + sizes[0], top + sizes[1]),
                                 dtype=torch.long)

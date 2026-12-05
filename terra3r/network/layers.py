@@ -22,7 +22,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, uav_tokens=None, mask_sat_view=False, matching=None, uav_sat_bias=None, attention_stats=None) -> Tensor:
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
@@ -30,7 +30,42 @@ class Attention(nn.Module):
         if self.rope is not None and pos is not None:
             q = self.rope(q, pos)
             k = self.rope(k, pos)
-        x = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        if matching is not None and matching.get('sat_indices') is not None:
+            heads = min(matching['heads'], self.num_heads)
+            n_uav = matching['uav_count']
+            sat_indices = n_uav + 1 + matching['sat_indices']
+            q_sat = q[0, :heads, sat_indices]
+            k_uav = k[0, :heads, matching['uav_indices']]
+            matching.update(q_sat=q_sat, k_uav=k_uav)
+            with torch.no_grad():
+                scores = q_sat.float() @ k[0, :heads].float().transpose(-1, -2) / self.head_dim ** .5
+                matching['su_mass'] = (torch.logsumexp(scores[..., :n_uav], -1) -
+                                       torch.logsumexp(scores, -1)).exp().mean()
+        if uav_tokens is None:
+            x = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        else:
+            if uav_sat_bias is None:
+                uav = F.scaled_dot_product_attention(q[:, :, :uav_tokens], k[:, :, :uav_tokens],
+                                                     v[:, :, :uav_tokens], dropout_p=0.0)
+            else:
+                bias = q.new_zeros(1, 1, 1, N)
+                bias[..., uav_tokens:] = uav_sat_bias
+                uav = F.scaled_dot_product_attention(q[:, :, :uav_tokens], k, v,
+                                                     attn_mask=bias, dropout_p=0.0)
+                if attention_stats is not None:
+                    with torch.no_grad():
+                        indices = torch.linspace(0, uav_tokens - 1, min(uav_tokens, 128), device=x.device).long()
+                        scores = q[:, :, indices].float() @ k.float().transpose(-1, -2) / self.head_dim ** .5
+                        scores[..., uav_tokens:] += uav_sat_bias
+                        attention_stats['uav_sat_mass'] = scores.softmax(-1)[..., uav_tokens:].sum(-1).mean()
+            if mask_sat_view:
+                view = F.scaled_dot_product_attention(q[:, :, uav_tokens:uav_tokens + 1],
+                                                       k[:, :, uav_tokens:], v[:, :, uav_tokens:], dropout_p=0.0)
+                spatial = F.scaled_dot_product_attention(q[:, :, uav_tokens + 1:], k, v, dropout_p=0.0)
+                x = torch.cat((uav, view, spatial), dim=2)
+            else:
+                satellite = F.scaled_dot_product_attention(q[:, :, uav_tokens:], k, v, dropout_p=0.0)
+                x = torch.cat((uav, satellite), dim=2)
         return self.proj(x.transpose(1, 2).reshape(B, N, C))
 
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 from copy import deepcopy
 
 from .layers import Attention, LayerScale, Mlp
-from .cross_attention import CrossAttentionBlock
 
 
 class GatedAttentionBlock(nn.Module):
@@ -23,8 +23,10 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates, pos=None):
-        h = self.ls1(self.attn(self.norm1(x), pos=pos))
+    def forward(self, x, gates, pos=None, uav_tokens=None, mask_sat_view=False, matching=None, uav_sat_bias=None, attention_stats=None):
+        h = self.ls1(self.attn(self.norm1(x), pos=pos, uav_tokens=uav_tokens,
+                              mask_sat_view=mask_sat_view, matching=matching,
+                              uav_sat_bias=uav_sat_bias, attention_stats=attention_stats))
         x = x + gates[0] * h
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
@@ -56,28 +58,13 @@ class SolverBlock(nn.Module):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
 
-class BiCrossSolverBlock(nn.Module):
-    """Parallel UAV/satellite reads and a separate alignment evidence path."""
-
-    def __init__(self, block, dim, num_heads, bounded_update=0.02, train_uav_scale=True):
+class JointSolverBlock(nn.Module):
+    """Satellite frame followed by the original shared global attention."""
+    def __init__(self, block):
         super().__init__()
-        if bounded_update is not None and bounded_update <= 0:
-            raise ValueError("bounded_update must be positive or None")
-        self.bounded_update = bounded_update
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
-        self.uav_from_satellite = CrossAttentionBlock(dim, num_heads)
-        self.phi_norm = nn.LayerNorm(dim, elementwise_affine=False)
-        self.phi_modulation = nn.Sequential(nn.Linear(8, dim), nn.SiLU(), nn.Linear(dim, 2 * dim))
-        nn.init.zeros_(self.phi_modulation[-1].weight)
-        nn.init.zeros_(self.phi_modulation[-1].bias)
-        self.satellite_from_uav = CrossAttentionBlock(dim, num_heads)
-        self.alignment_from_scene = CrossAttentionBlock(dim, num_heads)
-        self.uav_scale = nn.Parameter(torch.tensor(0.001), requires_grad=train_uav_scale)
-        self.satellite_scale = nn.Parameter(torch.tensor(0.01))
-        self.alignment_scale = nn.Parameter(torch.tensor(1.0))
-        self.beta_uav = nn.Parameter(torch.tensor(0.1))
 
     def initialize_from(self, block):
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
@@ -85,42 +72,40 @@ class BiCrossSolverBlock(nn.Module):
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
-    def bound_feedback(self, state, feedback):
-        if self.bounded_update is None:
-            return feedback
-        state_rms = state.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
-        update_rms = feedback.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
-        factor = (self.bounded_update * state_rms / update_rms).clamp(max=1)
-        return feedback * factor.to(feedback.dtype)
-
-    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment,
-                feedback_weight=1.0, return_feedback=False, phi=None):
+    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos,
+                allow_uav_to_sat=False, return_attention=False, mask_sat_view=True, matching=None, uav_sat_bias=-2., attention_stats=None):
         views, patches, dim = z.shape
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
-        uav = block.global_attn(uav, block.g_global)
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
                                    self.satellite_gates, satellite_pos)
-        # Both directions see the same pre-feedback states.
-        if phi is None:
-            raise ValueError("phi is required for the conditioned UAV query")
-        gamma, beta = self.phi_modulation(phi.to(dtype=self.phi_modulation[0].weight.dtype)).chunk(2, dim=-1)
-        conditioned_uav = uav + gamma * self.phi_norm(uav) + beta
-        uav_update = self.uav_from_satellite(conditioned_uav, sat)
-        sat_update = self.satellite_from_uav(sat, uav)
-        evidence = uav + self.beta_uav * uav_update
-        alignment = alignment + self.alignment_scale * self.alignment_from_scene(alignment, evidence)
-        uav_feedback = self.bound_feedback(uav, feedback_weight * self.uav_scale * uav_update)
-        sat_feedback = self.bound_feedback(sat, feedback_weight * self.satellite_scale * sat_update)
-        if return_feedback:
-            def strengths(state, feedback):
-                state_rms = state.detach().float().square().mean().sqrt()
-                feedback_rms = feedback.detach().float().square().mean().sqrt()
-                return feedback_rms, feedback_rms / state_rms.clamp_min(1e-12)
-            uav_rms, uav_ratio = strengths(uav, uav_feedback)
-            sat_rms, sat_ratio = strengths(sat, sat_feedback)
-            diagnostics = {'uav_rms': uav_rms, 'uav_ratio': uav_ratio,
-                           'satellite_rms': sat_rms, 'satellite_ratio': sat_ratio}
-        uav = block._rescale(uav + uav_feedback)
-        sat = block._rescale(sat + sat_feedback)
-        result = (uav.reshape(views, patches, dim), sat, alignment)
-        return (*result, diagnostics) if return_feedback else result
+        # Camera/view tokens from the final frame and global attention feed SAH.
+        frame_tokens = torch.cat((uav.reshape(views, patches, dim)[:, 0], sat[0, :1]), dim=0)
+        joint = torch.cat((uav, sat), dim=1)
+        if return_attention:
+            if mask_sat_view:
+                uav_fraction = joint.new_zeros(())
+            else:
+                # Read only the satellite view query; avoid an NxN attention map.
+                with torch.no_grad():
+                    attn = block.global_attn.attn
+                    normalized = block.global_attn.norm1(joint)
+                    n = views * patches
+                    query = F.linear(normalized[:, n:n + 1], attn.qkv.weight[:dim],
+                                     attn.qkv.bias[:dim] if attn.qkv.bias is not None else None)
+                    keys = F.linear(normalized, attn.qkv.weight[dim:2 * dim],
+                                    attn.qkv.bias[dim:2 * dim] if attn.qkv.bias is not None else None)
+                    query = attn.q_norm(query.reshape(1, 1, attn.num_heads, attn.head_dim).transpose(1, 2))
+                    keys = attn.k_norm(keys.reshape(1, -1, attn.num_heads, attn.head_dim).transpose(1, 2))
+                    weights = (query.float() @ keys.float().transpose(-2, -1) / attn.head_dim ** .5).softmax(-1)
+                    uav_fraction = weights[..., :n].sum(-1).mean()
+        if matching is not None:
+            matching['uav_count'] = views * patches
+        joint = block.global_attn(joint, block.g_global,
+                                  uav_tokens=views * patches, mask_sat_view=mask_sat_view, matching=matching,
+                                  uav_sat_bias=uav_sat_bias if allow_uav_to_sat else None,
+                                  attention_stats=attention_stats)
+        uav, sat = joint.split((views * patches, sat.shape[1]), dim=1)
+        global_tokens = torch.cat((uav.reshape(views, patches, dim)[:, 0], sat[0, :1]), dim=0)
+        head_tokens = torch.cat((frame_tokens, global_tokens), dim=-1)
+        result = (block._rescale(uav).reshape(views, patches, dim), block._rescale(sat), head_tokens)
+        return (*result, uav_fraction) if return_attention else result

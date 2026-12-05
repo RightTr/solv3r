@@ -12,24 +12,35 @@ def activate_phi(raw):
     return torch.cat((F.normalize(gravity, dim=-1), F.normalize(yaw, dim=-1), raw[..., 5:].float()), dim=-1)
 
 
-class AlignmentUpdate(nn.Module):
-    """Update the scene transform and feed it back into the alignment token."""
-    def __init__(self, embed_dim, hidden_dim=512):
+class SatelliteAlignmentHead(nn.Module):
+    """X-VGGT-style iterative scene alignment from UAV and satellite view tokens."""
+    def __init__(self, embed_dim, num_heads, iterations=4):
         super().__init__()
-        self.token = nn.Parameter(torch.randn(1, 1, embed_dim) * .02)
-        self.initial_phi = nn.Parameter(torch.tensor((0., 0., 1., 1., 0., 0., .5, .5)))
-        self.delta = nn.Sequential(nn.LayerNorm(embed_dim), nn.Linear(embed_dim, hidden_dim),
-                                   nn.GELU(), nn.Linear(hidden_dim, 8))
-        self.phi_projection = nn.Sequential(nn.Linear(8, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, embed_dim))
-        self.feedback_scale = nn.Parameter(torch.tensor(.01))
-        nn.init.normal_(self.delta[-1].weight, std=1e-4)
-        nn.init.zeros_(self.delta[-1].bias)
+        dim = 2 * embed_dim
+        self.iterations = iterations
+        self.empty_alignment = nn.Parameter(torch.zeros(1, 1, dim))
+        self.phi_embed = nn.Linear(8, dim)
+        layer = nn.TransformerEncoderLayer(dim, num_heads, dim_feedforward=4 * dim,
+                                           dropout=0., activation='gelu', batch_first=True,
+                                           norm_first=True)
+        self.transformer = nn.TransformerEncoder(layer, num_layers=1, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(dim)
+        self.readout = nn.Linear(dim, 8)
+        nn.init.normal_(self.readout.weight, std=1e-4)
+        with torch.no_grad():
+            self.readout.bias.copy_(torch.tensor((0., 0., 1., 1., 0., 0., .5, .5)) / iterations)
 
-    def forward(self, alignment, phi):
-        phi = activate_phi(phi + self.delta(alignment[0, 0]).float())
-        feedback = self.phi_projection(phi.to(self.phi_projection[0].weight.dtype))
-        alignment = alignment + self.feedback_scale * feedback.view(1, 1, -1)
-        return alignment, phi
+    def forward(self, tokens):
+        tokens = tokens.unsqueeze(0)
+        raw = None
+        estimates = []
+        for _ in range(self.iterations):
+            condition = self.empty_alignment if raw is None else self.phi_embed(raw).view(1, 1, -1)
+            mixed = self.transformer(tokens + condition)
+            delta = self.readout(self.norm(mixed[:, -1]))[0].float()
+            raw = delta if raw is None else raw + delta
+            estimates.append(activate_phi(raw))
+        return estimates[-1], torch.stack(estimates)
 
 
 def satellite_axes(phi):
