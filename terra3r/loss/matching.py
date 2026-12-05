@@ -45,7 +45,7 @@ def matching_labels(targets, patch_size, satellite_grid, patch_start, max_querie
             'sat_grid': (sh, sw), 'uav_sat_id': sat_id}
 
 
-def matching_loss(matching, phi, temperature=1.0):
+def matching_loss(matching, phi):
     """Multi-positive InfoNCE, independently for each selected attention head."""
     zero = phi.sum() * 0
     metrics = {'match_loss': zero, 'match_recall1': zero.detach(), 'match_recall3': zero.detach(),
@@ -53,7 +53,7 @@ def matching_loss(matching, phi, temperature=1.0):
     if matching is None or 'q_sat' not in matching:
         return metrics
     q, k = matching['q_sat'].float(), matching['k_uav'].float()
-    logits = q @ k.transpose(-1, -2) / (math.sqrt(q.shape[-1]) * temperature)
+    logits = q @ k.transpose(-1, -2) / math.sqrt(q.shape[-1])
     positive = matching['positive']
     log_pos = torch.logsumexp(logits.masked_fill(~positive[None], -torch.inf), dim=-1)
     loss = (torch.logsumexp(logits, dim=-1) - log_pos).mean()

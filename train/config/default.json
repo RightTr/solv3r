@@ -25,12 +25,11 @@
     "solver_calls": 16,
     "crop_jitter_patches": 8,
     "stage": 1,
-    "stage2_interval": 2500,
-    "global_unfreeze_step": 7500,
-    "uav_sat_bias": -2.0,
     "satellite_lr": 2e-05,
     "alignment_lr": 0.0001,
-    "global_lr": 2e-06
+    "global_lr": 2e-06,
+    "uav_frame_lr": 2e-06,
+    "cross_lr": 2e-05
   },
   "validation": {
     "validate_every": 1000,

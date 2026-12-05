@@ -30,13 +30,12 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, mask_sat_view=True):
+                 head_heads=6, decode_chunk_size=8):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
         self.decode_chunk_size = decode_chunk_size
-        self.mask_sat_view = mask_sat_view
         self.encoder = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.embed_dim = embed_dim
         self.rope = RotaryPositionEmbedding2D(frequency=100)
@@ -45,7 +44,6 @@ class Terra3RNetwork(nn.Module):
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
         self.refiner = JointSolverBlock(self.block)
-        self.solver_type = "joint"
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -84,34 +82,25 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, on_refinement=None, allow_uav_to_sat=False, matching=None, joint_last_calls=0, uav_sat_bias=-2.):
-        """Run one shared global block per call, preserving the UAV-only mask by default."""
+    def solve(self, x0, pos, satellite, calls=16, on_refinement=None, matching=None, stage=1):
+        """Run the masked Stage 1 or fully joint Stage 2 solver."""
         z = x0.clone()
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = sat0
-        attention_stats = {}
         matching_calls = [] if matching is not None else None
         for step in range(calls):
             call_matching = dict(matching, supervise=step + 1 == calls) if matching is not None else None
-            measure = on_refinement is not None and step + 1 in (1, 4, 8, 12, 16)
-            result = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos,
-                                  allow_uav_to_sat or step >= calls - joint_last_calls,
-                                  return_attention=measure, mask_sat_view=self.mask_sat_view,
-                                  matching=call_matching,
-                                  uav_sat_bias=uav_sat_bias, attention_stats=attention_stats if step + 1 == calls else None)
-            z, sat = result[:2]
+            z, sat = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos, stage=stage, matching=call_matching)
             if matching_calls is not None:
                 matching_calls.append(call_matching)
-            if measure:
-                phi = self.alignment_head(sat[0, 0])
-                on_refinement(step + 1, z, {'phi': phi, 'satellite_view_uav_attention': result[2]})
-        phi = self.alignment_head(sat[0, 0])
-        return z, {'phi': phi, 'matching': matching_calls, **attention_stats}
+            if on_refinement is not None and step + 1 in (1, 4, 8, 12, 16):
+                on_refinement(step + 1, z, {'phi': self.alignment_head(sat[0, 0])})
+        return z, {'phi': self.alignment_head(sat[0, 0]), 'matching': matching_calls}
 
-    def solve_uav_only(self, x0, pos, calls=16, on_refinement=None, block=None):
+    def solve_uav_only(self, x0, pos, calls=16, block=None):
         """Run the original frozen solver without a satellite state."""
         block = self.block if block is None else block
         z = x0.clone()
@@ -120,8 +109,6 @@ class Terra3RNetwork(nn.Module):
             uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
             uav = block.global_attn(uav, block.g_global)
             z = block._rescale(uav).reshape(views, patches, dim)
-            if on_refinement is not None:
-                on_refinement(step + 1, z)
         return z
 
     # ------------------------------------------------------------------ outputs

@@ -54,8 +54,7 @@ def load_base(model, path):
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
-def predict(model, sample, steps=16, on_refinement=None, matching=None, joint_last_calls=0, uav_sat_bias=-2.):
-    """Run the joint Terra solver and decode the UAV geometry and alignment."""
+def uav_inputs(model, sample):
     images = sample['rgb']
     _, _, h, w = images.shape
     with torch.no_grad():
@@ -64,42 +63,32 @@ def predict(model, sample, steps=16, on_refinement=None, matching=None, joint_la
             features = model.encode_images(images)
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
+    return features, x0, pos, h, w
+
+
+def predict(model, sample, steps=16, on_refinement=None, matching=None, stage=1):
+    """Run the joint solver and decode UAV geometry and alignment."""
+    features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
     if sat_features is None:
         with torch.no_grad():
             encoder = model.satellite_encoder
             sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
+
     def decode(state, geo_state):
-        output = model.decode(state, h, w, pos)
-        output['geo_state'] = geo_state
-        return output
-    callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))
-                if step in (1, 4, 8, 12, 16) else None) if on_refinement else None
+        return {**model.decode(state, h, w, pos), 'geo_state': geo_state}
+
+    callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))) if on_refinement else None
     z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback, matching=matching,
-                         joint_last_calls=joint_last_calls, uav_sat_bias=uav_sat_bias)
-    output = decode(z, geo)
-    output.update(uav_features=features, satellite_features=sat_features[0])
-    return output
+                         stage=stage)
+    return {**decode(z, geo), 'uav_features': features, 'satellite_features': sat_features[0]}
 
 
 def predict_uav_only(model, sample, steps=16, block=None):
-    images = sample['rgb']
-    _, _, h, w = images.shape
-    with torch.no_grad():
-        features = sample.get('uav_features')
-        if features is None:
-            features = model.encode_images(images)
-        x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
-        pos = model.rope_positions(len(images), h, w, images.device)
+    _, x0, pos, h, w = uav_inputs(model, sample)
     z = model.solve_uav_only(x0, pos, calls=steps, block=block)
     return model.decode(z, h, w, pos)
-
-
-def open_calls(step, args):
-    if args.stage == 1:
-        return 0
-    return min(args.solver_calls, (1, 4, 8, 16)[min(step // args.stage2_interval, 3)])
 
 
 def prepare_matching(model, sample, criterion):
@@ -112,28 +101,21 @@ def prepare_matching(model, sample, criterion):
     return labels
 
 
-def scene_loss(model, sample, calls, criterion, joint_last_calls=0, uav_sat_bias=-2.):
-    labels = prepare_matching(model, sample, criterion)
-    pred = predict(model, sample, calls, matching=labels, joint_last_calls=joint_last_calls,
-                   uav_sat_bias=uav_sat_bias)
-    losses = criterion(pred, sample)
-    return pred, losses
-
-
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion):
+    def __init__(self, model, criterion, stage):
         super().__init__()
         self.model = model
         self.criterion = criterion
+        self.stage = stage
 
-    def forward(self, windows, calls, joint_last_calls, uav_sat_bias, replay):
+    def forward(self, windows, calls, replay):
+        sample = windows[0]
         if replay:
-            pred = predict_uav_only(self.model, windows[0], calls)
-            losses = self.criterion(pred, windows[0], replay=True)
+            pred = predict_uav_only(self.model, sample, calls)
         else:
-            pred, losses = scene_loss(self.model, windows[0], calls, self.criterion,
-                                      joint_last_calls, uav_sat_bias)
-        return [(pred, losses)], losses
+            labels = prepare_matching(self.model, sample, self.criterion)
+            pred = predict(self.model, sample, calls, matching=labels, stage=self.stage)
+        return pred, self.criterion(pred, sample, replay=replay)
 
 
 def window_batch(samples):
@@ -170,11 +152,16 @@ def alignment_metrics(pred, sample):
     return {'camera_xy_error_m': float(error.mean())}
 
 
+def average_metrics(rows):
+    keys = set().union(*(row.keys() for row in rows))
+    return {key: sum(row[key] for row in rows if key in row) / sum(key in row for row in rows)
+            for key in keys}
+
+
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture=f'terra_{model.solver_type}_v1', stage=args.stage,
-                 joint_last_calls=open_calls(step, args), rank_rng=rank_rng, best_score=best_score)
+                 architecture='terra_joint_v2', stage=args.stage, rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -186,18 +173,32 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_joint_v1':
-        raise ValueError('Resume requires a Joint Phase 1 checkpoint; initialize BiCross checkpoints from the base instead')
+    if state.get('architecture') != 'terra_joint_v2':
+        raise ValueError('Resume requires a checkpoint from the current cross-modal architecture')
     if state.get('stage', 1) != args.stage:
         raise ValueError('Resume must use the same stage; use --stage1-checkpoint to start stage 2')
-    old = state.get('args', {})
-    if args.stage == 2 and any(old.get(k, getattr(args, k)) != getattr(args, k)
-                               for k in ('stage2_interval', 'uav_sat_bias', 'global_unfreeze_step')):
-        raise ValueError('Stage 2 schedule differs from the checkpoint')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
+
+
+def configure_stage(model, stage):
+    """Freeze the backbone and select the trainable modules for each stage."""
+    model.requires_grad_(False)
+    model.refiner.cross_attn.requires_grad_(True)
+    model.refiner.cross_scale.requires_grad_(True)
+    model.alignment_head.requires_grad_(True)
+    if stage == 2:
+        model.refiner.separate_satellite_frame(model.block)
+        model.block.frame_attn.requires_grad_(True)
+        model.block.global_attn.requires_grad_(True)
+        model.block.g_global.requires_grad_(True)
+        model.refiner.satellite_inj.requires_grad_(True)
+        model.refiner.satellite_gates.requires_grad_(True)
+        model.satellite_encoder.output_projection.requires_grad_(True)
+        model.satellite_encoder.position_projection.requires_grad_(True)
+        model.satellite_encoder.view_token.requires_grad_(True)
 
 
 def make_args():
@@ -220,12 +221,11 @@ def make_args():
     parser.add_argument('--resume')
     parser.add_argument('--stage', type=int, choices=(1, 2))
     parser.add_argument('--stage1-checkpoint')
-    parser.add_argument('--stage2-interval', type=int)
-    parser.add_argument('--global-unfreeze-step', type=int)
-    parser.add_argument('--uav-sat-bias', type=float)
     parser.add_argument('--satellite-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--global-lr', type=float)
+    parser.add_argument('--cross-lr', type=float)
+    parser.add_argument('--uav-frame-lr', type=float)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--feature-cache', default=None)
@@ -287,14 +287,12 @@ def main():
         if args.stage != 2 or args.resume:
             raise ValueError('--stage1-checkpoint is only for starting stage 2 without --resume')
         state = torch.load(args.stage1_checkpoint, map_location='cpu', weights_only=False)
-        if state.get('architecture') != 'terra_joint_v1' or state.get('stage', 1) != 1:
+        if state.get('architecture') != 'terra_joint_v2' or state.get('stage', 1) != 1:
             raise ValueError('Expected a stage 1 Joint checkpoint')
         model.load_state_dict(state['model'], strict=True)
     if args.stage == 2 and not (args.stage1_checkpoint or args.resume):
         raise ValueError('Stage 2 requires --stage1-checkpoint or --resume')
-    if args.stage == 2:
-        model.block.global_attn.attn.qkv.requires_grad_(True)
-        model.block.global_attn.attn.proj.requires_grad_(True)
+    configure_stage(model, args.stage)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'lambda_geo': float(args.stage == 2)}
@@ -305,23 +303,23 @@ def main():
         groups = [{'params': params, 'lr': args.lr, 'name': 'stage1'}]
     else:
         groups = [
-            {'params': list(model.refiner.parameters()) + [p for p in model.satellite_encoder.parameters() if p.requires_grad],
+            {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
+            {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
+                       [p for p in model.satellite_encoder.parameters() if p.requires_grad],
              'lr': args.satellite_lr, 'name': 'satellite'},
+            {'params': list(model.refiner.cross_attn.parameters()) + [model.refiner.cross_scale],
+             'lr': args.cross_lr, 'name': 'cross'},
             {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
-            {'params': list(model.block.global_attn.attn.qkv.parameters()) + list(model.block.global_attn.attn.proj.parameters()),
+            {'params': list(model.block.global_attn.parameters()) + [model.block.g_global],
              'lr': args.global_lr, 'name': 'global'},
+            {'params': list(model.block.frame_attn.parameters()), 'lr': args.uav_frame_lr, 'name': 'uav_frame'},
         ]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
         decay = .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
         return warmup * decay
-    def global_schedule(step):
-        if step < args.global_unfreeze_step:
-            return 0.
-        return min((step - args.global_unfreeze_step + 1) / max(args.warmup, 1), 1.) * schedule(step)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, [global_schedule if g['name'] == 'global' else schedule for g in groups])
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     start = 0
     best_score = float('inf')
     if args.resume:
@@ -333,7 +331,7 @@ def main():
         torch.set_rng_state(rng['torch'].cpu())
         random.setstate(rng['python'])
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
-    training_step = DistributedDataParallel(TrainingStep(model, criterion), device_ids=[local_rank],
+    training_step = DistributedDataParallel(TrainingStep(model, criterion, args.stage), device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
     feature_cache.bind(model)
     epoch, offset = divmod(start, len(train_loader))
@@ -359,12 +357,15 @@ def main():
             samples = next(iterator)
         data_time_ms = (time.monotonic() - data_start) * 1000
         windows = []
+        replay = args.stage == 2 and step % 4 == 3
         with torch.autocast('cuda', dtype=torch.bfloat16):
             for sample in samples:
-                feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
-                                 'satellite_features': feature_cache.key(sample, 'satellite')}
+                feature_paths = {'uav_features': feature_cache.key(sample, 'uav')}
+                if not replay:
+                    feature_paths['satellite_features'] = feature_cache.key(sample, 'satellite')
                 sample = move(sample, device)
-                sample['world_points'], sample['point_mask'] = target_points(sample)
+                if not replay:
+                    sample['world_points'], sample['point_mask'] = target_points(sample)
                 for key, path in feature_paths.items():
                     cached = feature_cache.get(path, device)
                     cache_lookups += 1
@@ -382,15 +383,12 @@ def main():
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            replay = args.stage == 2 and step % 4 == 3
-            joint_last_calls = open_calls(step, args)
-            results, losses = training_step(windows, args.solver_calls, joint_last_calls, args.uav_sat_bias, replay)
+            pred, losses = training_step(windows, args.solver_calls, replay)
             if measure:
                 events[1].record()
             losses['total'].backward()
             if measure:
                 events[2].record()
-        pred, _ = results[0]
         sample = windows[0]
         loss_sums = {key: value.detach() for key, value in losses.items()}
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
@@ -409,8 +407,6 @@ def main():
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
                    'solver_calls': args.solver_calls, 'stage': args.stage, 'replay': replay,
-                   'joint_last_calls': joint_last_calls,
-                   'uav_sat_attention_mass': float(pred.get('geo_state', {}).get('uav_sat_mass', 0.)),
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
@@ -440,7 +436,6 @@ def main():
                     val['world_points'], val['point_mask'] = target_points(val)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         val_calls = args.solver_calls
-                        last_calls = open_calls(step, args)
                         original = predict_uav_only(model, val, val_calls, block=original_block)
                         uav_only = predict_uav_only(model, val, val_calls)
                         geometry_comparison['original'].append(geometry_metrics(original, val))
@@ -450,13 +445,12 @@ def main():
                         def record_refinement(call, output):
                             metrics = criterion(output, val)
                             refinement_records.append({'solver_call': call,
-                                                       'satellite_view_uav_attention': float(output['geo_state']['satellite_view_uav_attention']),
                                                        **geometry_metrics(output, val),
                                                        **alignment_metrics(output, val),
                                                        **{key: float(value) for key, value in metrics.items()}})
                         labels = prepare_matching(model, val, criterion)
                         out = predict(model, val, val_calls, on_refinement=record_refinement, matching=labels,
-                                      joint_last_calls=last_calls, uav_sat_bias=args.uav_sat_bias)
+                                      stage=args.stage)
                         geometry_comparison['correct'].append(geometry_metrics(out, val))
                         result = criterion(out, val)
                         values = {key: float(value.detach()) for key, value in result.items()}
@@ -465,11 +459,10 @@ def main():
                         records.append((int(val_calls), values))
                         # Compare all three runs to the original window's ground truth.
                         def ablation_metrics(prediction):
-                            geo = {**prediction['geo_state'], 'matching': None}
-                            losses = criterion({**prediction, 'geo_state': geo}, val)
+                            losses = criterion(prediction, val)
                             return {**{key: float(value) for key, value in losses.items()},
                                     **geometry_metrics(prediction, val), **alignment_metrics(prediction, val)}
-                        ablation_records['correct'].append(ablation_metrics(out))
+                        ablation_records['correct'].append(values)
                         shared_val = {**val, 'uav_features': out['uav_features']}
                         donor = wrong_satellite.image(val['satellite_dop_path'])
                         if donor is not None:
@@ -477,15 +470,14 @@ def main():
                                 donor[None].to(device), size=val['satellite'].shape[-2:],
                                 mode='bilinear', align_corners=False)[0]
                             wrong_out = predict(model, {**shared_val, 'satellite': wrong_image}, val_calls,
-                                                joint_last_calls=last_calls, uav_sat_bias=args.uav_sat_bias)
+                                                matching=labels, stage=args.stage)
                             ablation_records['wrong'].append(ablation_metrics(wrong_out))
                         # Shuffle content among spatial patch slots; positional encodings stay fixed.
                         raw = out['satellite_features']
                         generator = torch.Generator(device='cpu').manual_seed(args.seed + val_index)
                         permutation = torch.randperm(len(raw), generator=generator).to(raw.device)
                         shuffled_val = {**shared_val, 'satellite_features': raw[permutation].unsqueeze(0)}
-                        shuffled_out = predict(model, shuffled_val, val_calls, joint_last_calls=last_calls,
-                                               uav_sat_bias=args.uav_sat_bias)
+                        shuffled_out = predict(model, shuffled_val, val_calls, matching=labels, stage=args.stage)
                         ablation_records['shuffle'].append(ablation_metrics(shuffled_out))
             original_block.cpu()
             model.train()
@@ -494,9 +486,7 @@ def main():
             val_calls = args.solver_calls
             rows = [r for c, r in records if c == val_calls]
             if rows:
-                keys = set().union(*(row.keys() for row in rows))
-                metrics = {key: sum(row[key] for row in rows if key in row) /
-                           sum(key in row for row in rows) for key in keys}
+                metrics = average_metrics(rows)
                 validation_results.append({'solver_calls': val_calls, **metrics})
                 with (output / 'train.log').open('a', encoding='utf-8') as handle:
                     handle.write(json.dumps({'split':'validation','step':step+1,
@@ -505,10 +495,7 @@ def main():
                            f"train={log['total']:.4f} val={metrics['total']:.4f}")
             ablations = {}
             for name, condition_rows in ablation_records.items():
-                keys = set().union(*(row.keys() for row in condition_rows))
-                ablations[name] = {'windows': len(condition_rows),
-                    **{key: sum(row[key] for row in condition_rows if key in row) /
-                       sum(key in row for row in condition_rows) for key in keys}}
+                ablations[name] = {'windows': len(condition_rows), **average_metrics(condition_rows)}
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'validation_satellite_ablation', 'step': step + 1,
                                          'conditions': ablations}) + '\n')
@@ -518,18 +505,15 @@ def main():
             for call in (1, 4, 8, 12, 16):
                 call_rows = [row for row in refinement_records if row['solver_call'] == call]
                 if call_rows:
-                    keys = set().union(*(row.keys() for row in call_rows)) - {'solver_call'}
-                    refinement_summary.append({'solver_call': call, 'windows': len(call_rows),
-                        **{key: sum(row[key] for row in call_rows if key in row) /
-                           sum(key in row for row in call_rows) for key in keys}})
+                    refinement_summary.append({**average_metrics(call_rows), 'solver_call': call,
+                                               'windows': len(call_rows)})
             (val_dir / f'step_{step + 1:06d}.json').write_text(
                 json.dumps({'step': step + 1, 'results': validation_results,
                             'refinement_summary': refinement_summary, 'satellite_ablation': ablations,
                             'uav_geometry_delta_max': {key: max(row[key] for row in preserve_deltas)
                                                        for key in preserve_deltas[0]} if preserve_deltas else {},
-                            'geometry_comparison': {name: {key: sum(row[key] for row in rows if key in row) /
-                                sum(key in row for row in rows) for key in set().union(*(r.keys() for r in rows))}
-                                for name, rows in geometry_comparison.items()}}, indent=2) + '\n')
+                            'geometry_comparison': {name: average_metrics(rows)
+                                                    for name, rows in geometry_comparison.items()}}, indent=2) + '\n')
             reference = next((row for row in validation_results
                               if row['solver_calls'] == args.solver_calls), None)
             score = reference.get('total') if reference else None
