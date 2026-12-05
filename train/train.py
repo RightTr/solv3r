@@ -140,6 +140,28 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
         temporary.replace(output / 'best.pt')
 
 
+def load_training_state(state, model, criterion, optimizer, scheduler):
+    """Restore training, discarding only the removed visual projection heads."""
+    model.load_state_dict(state['model'], strict=True)
+    criterion_state = state.get('criterion', {})
+    removed = {key for key in criterion_state if key.startswith('visual.projection.')}
+    criterion.load_state_dict({key: value for key, value in criterion_state.items() if key not in removed}, strict=True)
+    optimizer_state = state['optimizer']
+    if removed:
+        groups = optimizer_state['param_groups']
+        if len(groups) != 1 or len(optimizer.param_groups) != 1:
+            raise ValueError('Cannot migrate projection optimizer state with multiple parameter groups')
+        saved_ids = groups[0]['params']
+        current_count = len(optimizer.param_groups[0]['params'])
+        if len(saved_ids) != current_count + len(removed):
+            raise ValueError('Checkpoint optimizer does not match the removed projection parameters')
+        for param_id in saved_ids[current_count:]:
+            optimizer_state['state'].pop(param_id, None)
+        groups[0]['params'] = saved_ids[:current_count]
+    optimizer.load_state_dict(optimizer_state)
+    scheduler.load_state_dict(state['scheduler'])
+
+
 def make_args():
     seed_parser = argparse.ArgumentParser(add_help=False)
     seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'default.json'))
@@ -225,10 +247,7 @@ def main():
     best_score = float('inf')
     if args.resume:
         state = torch.load(args.resume, map_location='cpu', weights_only=False)
-        model.load_state_dict(state['model'], strict=True)
-        criterion.load_state_dict(state['criterion'], strict=True)
-        optimizer.load_state_dict(state['optimizer'])
-        scheduler.load_state_dict(state['scheduler'])
+        load_training_state(state, model, criterion, optimizer, scheduler)
         start = int(state['step'])
         best_score = state.get('best_score', float('inf'))
         rng = state['rank_rng'][rank]

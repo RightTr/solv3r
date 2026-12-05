@@ -5,7 +5,7 @@
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
-    "output": "experiments/terra3r_bicross_bev_visual"
+    "output": "experiments/terra3r_bicross_frozen_dino"
   },
   "train": {
     "steps": 15000,
@@ -35,12 +35,6 @@
     "lambda_geo": 1.0,
     "lambda_alignment": 0.2,
     "lambda_visual": 0.05,
-    "visual_options": {
-      "warmup_steps": 500,
-      "gate_start_m": 10.0,
-      "gate_end_m": 30.0,
-      "gate_expand_steps": 5000
-    },
     "alignment_weights": {
       "camera_xy": 1.0,
       "point_xy": 1.0,
