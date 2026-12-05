@@ -26,6 +26,8 @@ from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
+from terra3r.network.cameras import pose_enc_to_extri_intri
+from terra3r.network.sah import project_to_satellite, satellite_xy_to_uv
 
 
 def keep_frozen_eval(model):
@@ -45,7 +47,7 @@ def load_base(model, path):
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
-def predict(model, sample, steps=16, on_refinement=None):
+def predict(model, sample, steps=16, on_refinement=None, feedback_step=None):
     """Run the joint Terra solver and decode the UAV geometry and alignment."""
     images = sample['rgb']
     _, _, h, w = images.shape
@@ -60,13 +62,14 @@ def predict(model, sample, steps=16, on_refinement=None):
         output = model.decode(state, h, w, pos)
         output['geo_state'] = geo_state
         return output
-    callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))) if on_refinement else None
-    z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback)
+    callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))
+                if step in (1, 4, 8, 16) else None) if on_refinement else None
+    z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback, feedback_step=feedback_step)
     return decode(z, geo)
 
 
-def scene_loss(model, sample, calls, criterion):
-    pred = predict(model, sample, calls)
+def scene_loss(model, sample, calls, criterion, feedback_step=None):
+    pred = predict(model, sample, calls, feedback_step=feedback_step)
     losses = criterion(pred, sample)
     return pred, losses
 
@@ -79,7 +82,7 @@ class TrainingStep(torch.nn.Module):
         self.streams = ([torch.cuda.Stream(device=device) for _ in range(2)]
                         if cuda_streams == 2 else None)
 
-    def forward(self, windows, calls):
+    def forward(self, windows, calls, feedback_step=None):
         current = torch.cuda.current_stream() if self.streams is not None else None
         results = []
         for index, sample in enumerate(windows):
@@ -87,7 +90,7 @@ class TrainingStep(torch.nn.Module):
             if stream is not None:
                 stream.wait_stream(current)
             with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                results.append(scene_loss(self.model, sample, calls, self.criterion))
+                results.append(scene_loss(self.model, sample, calls, self.criterion, feedback_step))
         if self.streams is not None:
             for stream in self.streams:
                 current.wait_stream(stream)
@@ -111,6 +114,23 @@ def geometry_metrics(pred, sample):
     mask = torch.isfinite(depth) & torch.isfinite(target) & (target > 0)
     error = (depth - target).abs()
     return {'depth_abs_rel': float((error[mask] / target[mask]).mean())} if mask.any() else {}
+
+
+def alignment_metrics(pred, sample):
+    """Camera XY error in metres in the satellite crop coordinate frame."""
+    phi = pred['geo_state']['phi'].detach().float()
+    camera = pose_enc_to_extri_intri(pred['pose_enc'].detach().float())[0][:, :3, 3]
+    target = sample['absolute_poses'].float()[:, :2, 3]
+    bounds = sample['satellite_bounds'].to(device=phi.device, dtype=phi.dtype)
+    predicted = project_to_satellite(camera, phi)
+    truth = satellite_xy_to_uv(target, bounds)
+    mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
+    if 'camera_mask' in sample:
+        mask = mask & sample['camera_mask'].bool()
+    if not mask.any():
+        return {}
+    error = (predicted[mask] - truth[mask]).norm(dim=-1) * (bounds[2:] - bounds[:2]).max()
+    return {'camera_xy_error_m': float(error.mean())}
 
 
 def save_state(output, model, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
@@ -194,7 +214,7 @@ def main():
     loader_options = dict(num_workers=args.num_workers, pin_memory=True,
                           persistent_workers=True, prefetch_factor=2, multiprocessing_context='spawn')
     sampler = DistributedSampler(train_set, shuffle=True, seed=args.seed)
-    train_loader = DataLoader(train_set, batch_size=2, sampler=sampler,
+    train_loader = DataLoader(train_set, batch_size=1, sampler=sampler,
                               collate_fn=window_batch, drop_last=True, **loader_options)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
     wrong_satellite = (WrongSatellite(val_set) if rank == 0 and experiment.get('evaluate_wrong_satellite')
@@ -275,7 +295,7 @@ def main():
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            results, losses = training_step(windows, args.solver_calls)
+            results, losses = training_step(windows, args.solver_calls, step)
             if measure:
                 events[1].record()
             losses['total'].backward()
@@ -301,7 +321,12 @@ def main():
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
                    'solver_calls': args.solver_calls,
                    'lr': float(optimizer.param_groups[0]['lr']),
-                   'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
+                   'gpu_peak_bytes': torch.cuda.max_memory_allocated(device),
+                   'uav_scale': float(model.refiner.uav_scale.detach()),
+                   'satellite_scale': float(model.refiner.satellite_scale.detach()),
+                   'feedback_by_call': {key: value.tolist() for key, value in
+                                        pred['geo_state']['feedback_steps'].items()},
+                   'feedback_weight': pred['geo_state']['feedback_weight']}
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")
@@ -325,25 +350,26 @@ def main():
                         val_calls = args.solver_calls
                         def record_refinement(call, output):
                             metrics = criterion(output, val)
-                            refinement_records.append({'joint_call': call, **geometry_metrics(output, val),
+                            refinement_records.append({'solver_call': call, **geometry_metrics(output, val),
                                                        **{key: float(value) for key, value in metrics.items()}})
-                        callback = record_refinement if val_index == 0 else None
-                        out = predict(model, val, val_calls, on_refinement=callback)
+                        out = predict(model, val, val_calls, on_refinement=record_refinement, feedback_step=step + 1)
                         result = criterion(out, val)
                         values = {key: float(value.detach()) for key, value in result.items()}
                         values.update(geometry_metrics(out, val))
+                        values.update(alignment_metrics(out, val))
                         if experiment.get('evaluate_wrong_satellite'):
                             wrong_image = wrong_satellite.image(val['satellite_dop_path'])
                             if wrong_image is not None:
                                 wrong_image = torch.nn.functional.interpolate(
                                     wrong_image[None].to(device), size=val['satellite'].shape[-2:],
                                     mode='bilinear', align_corners=False)[0]
-                                wrong_out = predict(model, {**val, 'satellite': wrong_image}, val_calls)
-                                wrong_metrics = {**geometry_metrics(wrong_out, val),
+                                wrong_out = predict(model, {**val, 'satellite': wrong_image}, val_calls, feedback_step=step + 1)
+                                wrong_metrics = {**geometry_metrics(wrong_out, val), **alignment_metrics(wrong_out, val),
                                                  **{key: float(value) for key, value in criterion(wrong_out, val).items()}}
                                 for key, value in wrong_metrics.items():
                                     values['wrong_' + key] = value
-                                    values['wrong_minus_correct_' + key] = value - values[key]
+                                    if key in values:
+                                        values['wrong_minus_correct_' + key] = value - values[key]
                         records.append((int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
@@ -362,9 +388,17 @@ def main():
                            f"train={log['total']:.4f} val={metrics['total']:.4f}")
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
+            refinement_summary = []
+            for call in (1, 4, 8, 16):
+                call_rows = [row for row in refinement_records if row['solver_call'] == call]
+                if call_rows:
+                    keys = set().union(*(row.keys() for row in call_rows)) - {'solver_call'}
+                    refinement_summary.append({'solver_call': call, 'windows': len(call_rows),
+                        **{key: sum(row[key] for row in call_rows if key in row) /
+                           sum(key in row for row in call_rows) for key in keys}})
             (val_dir / f'step_{step + 1:06d}.json').write_text(
-                json.dumps({'step': step + 1,
-                            'results': validation_results, 'refinements_first_window': refinement_records}, indent=2) + '\n')
+                json.dumps({'step': step + 1, 'results': validation_results,
+                            'refinement_summary': refinement_summary}, indent=2) + '\n')
             reference = next((row for row in validation_results
                               if row['solver_calls'] == args.solver_calls), None)
             score = reference.get('total') if reference else None

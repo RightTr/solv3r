@@ -31,12 +31,15 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, solver_type="bicross", bounded_update=0.02,
-                 train_uav_scale=True):
+                 train_uav_scale=True, feedback_warmup_steps=0):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
         self.decode_chunk_size = decode_chunk_size
+        if feedback_warmup_steps < 0:
+            raise ValueError("feedback_warmup_steps must be nonnegative")
+        self.feedback_warmup_steps = feedback_warmup_steps
 
         self.encoder = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.embed_dim = embed_dim
@@ -88,8 +91,17 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, on_refinement=None):
-        """Run the shared three-stage Terra block from the encoded views."""
+    def solve(self, x0, pos, satellite, calls=16, on_refinement=None, feedback_step=None):
+        """Run the solver; feedback_step is the zero-based optimizer step for warmup.
+
+        Feedback diagnostics are detached RMS values before the solver rescale.
+        """
+        if self.feedback_warmup_steps:
+            if feedback_step is None or feedback_step < 0:
+                raise ValueError("A nonnegative feedback_step is required when feedback warmup is enabled")
+            feedback_weight = min(feedback_step / self.feedback_warmup_steps, 1.0)
+        else:
+            feedback_weight = 1.0
         z = x0.clone()
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
@@ -98,16 +110,23 @@ class Terra3RNetwork(nn.Module):
         sat = sat0
         alignment = self.alignment_update.token
         phi = activate_phi(self.alignment_update.initial_phi)
-        phi_steps = []
+        phi_steps, feedback_steps = [], []
         if on_refinement is not None:
             on_refinement(0, z, {'phi': phi, 'phi_steps': phi.unsqueeze(0)})
         for step in range(calls):
-            z, sat, alignment = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos, alignment)
+            z, sat, alignment, feedback = self.refiner(
+                self.block, z, x0, pos, sat, sat0, sat_pos, alignment,
+                feedback_weight=feedback_weight, return_feedback=True)
+            feedback_steps.append(feedback)
             alignment, phi = self.alignment_update(alignment, phi)
             phi_steps.append(phi)
             if on_refinement is not None:
-                on_refinement(step + 1, z, {'phi': phi, 'phi_steps': torch.stack(phi_steps)})
-        return z, {'phi': phi, 'phi_steps': torch.stack(phi_steps)}
+                on_refinement(step + 1, z, {'phi': phi, 'phi_steps': torch.stack(phi_steps),
+                                              'feedback': feedback, 'feedback_weight': feedback_weight})
+        return z, {'phi': phi, 'phi_steps': torch.stack(phi_steps),
+                   'feedback_steps': {key: torch.stack([entry[key] for entry in feedback_steps])
+                                      for key in feedback_steps[0]},
+                   'feedback_weight': feedback_weight}
 
     # ------------------------------------------------------------------ outputs
     def decode(self, z, H, W, pos):

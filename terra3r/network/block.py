@@ -89,7 +89,8 @@ class BiCrossSolverBlock(nn.Module):
         factor = (self.bounded_update * state_rms / update_rms).clamp(max=1)
         return feedback * factor.to(feedback.dtype)
 
-    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment):
+    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment,
+                feedback_weight=1.0, return_feedback=False):
         views, patches, dim = z.shape
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
         uav = block.global_attn(uav, block.g_global)
@@ -100,8 +101,18 @@ class BiCrossSolverBlock(nn.Module):
         sat_update = self.satellite_from_uav(sat, uav)
         evidence = uav + self.beta_uav * uav_update
         alignment = alignment + self.alignment_scale * self.alignment_from_scene(alignment, evidence)
-        uav_feedback = self.bound_feedback(uav, self.uav_scale * uav_update)
-        sat_feedback = self.bound_feedback(sat, self.satellite_scale * sat_update)
+        uav_feedback = self.bound_feedback(uav, feedback_weight * self.uav_scale * uav_update)
+        sat_feedback = self.bound_feedback(sat, feedback_weight * self.satellite_scale * sat_update)
+        if return_feedback:
+            def strengths(state, feedback):
+                state_rms = state.detach().float().square().mean().sqrt()
+                feedback_rms = feedback.detach().float().square().mean().sqrt()
+                return feedback_rms, feedback_rms / state_rms.clamp_min(1e-12)
+            uav_rms, uav_ratio = strengths(uav, uav_feedback)
+            sat_rms, sat_ratio = strengths(sat, sat_feedback)
+            diagnostics = {'uav_rms': uav_rms, 'uav_ratio': uav_ratio,
+                           'satellite_rms': sat_rms, 'satellite_ratio': sat_ratio}
         uav = block._rescale(uav + uav_feedback)
         sat = block._rescale(sat + sat_feedback)
-        return uav.reshape(views, patches, dim), sat, alignment
+        result = (uav.reshape(views, patches, dim), sat, alignment)
+        return (*result, diagnostics) if return_feedback else result
