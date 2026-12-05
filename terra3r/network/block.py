@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from copy import deepcopy
 
-from .layers import Attention, LayerScale, Mlp
+from .layers import Attention, LayerScale, Mlp, QKVDelta
 
 
 class GatedAttentionBlock(nn.Module):
@@ -22,8 +22,9 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates, pos=None, uav_tokens=None):
-        h = self.ls1(self.attn(self.norm1(x), pos=pos, uav_tokens=uav_tokens))
+    def forward(self, x, gates, pos=None, uav_tokens=None, delta=None, masked=False, matching=None):
+        h = self.ls1(self.attn(self.norm1(x), pos=pos, uav_tokens=uav_tokens,
+                               delta=delta, masked=masked, matching=matching))
         x = x + gates[0] * h
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
@@ -62,15 +63,13 @@ class JointSolverBlock(nn.Module):
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = None
-        self.cross_attn = deepcopy(block.global_attn.attn).requires_grad_(True)
-        self.cross_scale = nn.Parameter(torch.tensor(0.01))
+        self.qkv_delta = QKVDelta(block.g_global.shape[-1])
 
     def separate_satellite_frame(self, block):
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
-        self.cross_attn.load_state_dict(block.global_attn.attn.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
@@ -83,8 +82,7 @@ class JointSolverBlock(nn.Module):
                               self.satellite_gates, satellite_pos)
         joint = torch.cat((uav, sat), dim=1)
         n = views * patches
-        cross = self.cross_attn.cross_modal(block.global_attn.norm1(joint), n, matching)
-        joint = block.global_attn(joint, block.g_global, uav_tokens=n if stage == 1 else None)
+        joint = block.global_attn(joint, block.g_global, uav_tokens=n, delta=self.qkv_delta,
+                                  masked=stage == 1, matching=matching)
         uav, sat = joint.split((n, sat.shape[1]), dim=1)
-        sat = torch.cat((sat[:, :1], sat[:, 1:] + self.cross_scale * cross), dim=1)
         return block._rescale(uav).reshape(views, patches, dim), block._rescale(sat)

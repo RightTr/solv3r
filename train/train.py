@@ -161,7 +161,7 @@ def average_metrics(rows):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_joint_v2', stage=args.stage, rank_rng=rank_rng, best_score=best_score)
+                 architecture='terra_joint_v3', stage=args.stage, rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -173,8 +173,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_joint_v2':
-        raise ValueError('Resume requires a checkpoint from the current cross-modal architecture')
+    if state.get('architecture') != 'terra_joint_v3':
+        raise ValueError('Resume requires a checkpoint from the current QKV-delta architecture')
     if state.get('stage', 1) != args.stage:
         raise ValueError('Resume must use the same stage; use --stage1-checkpoint to start stage 2')
     model.load_state_dict(state['model'], strict=True)
@@ -186,8 +186,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 def configure_stage(model, stage):
     """Freeze the backbone and select the trainable modules for each stage."""
     model.requires_grad_(False)
-    model.refiner.cross_attn.requires_grad_(True)
-    model.refiner.cross_scale.requires_grad_(True)
+    model.refiner.qkv_delta.requires_grad_(True)
     model.alignment_head.requires_grad_(True)
     if stage == 2:
         model.refiner.separate_satellite_frame(model.block)
@@ -224,7 +223,7 @@ def make_args():
     parser.add_argument('--satellite-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--global-lr', type=float)
-    parser.add_argument('--cross-lr', type=float)
+    parser.add_argument('--delta-lr', type=float)
     parser.add_argument('--uav-frame-lr', type=float)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
@@ -287,7 +286,7 @@ def main():
         if args.stage != 2 or args.resume:
             raise ValueError('--stage1-checkpoint is only for starting stage 2 without --resume')
         state = torch.load(args.stage1_checkpoint, map_location='cpu', weights_only=False)
-        if state.get('architecture') != 'terra_joint_v2' or state.get('stage', 1) != 1:
+        if state.get('architecture') != 'terra_joint_v3' or state.get('stage', 1) != 1:
             raise ValueError('Expected a stage 1 Joint checkpoint')
         model.load_state_dict(state['model'], strict=True)
     if args.stage == 2 and not (args.stage1_checkpoint or args.resume):
@@ -307,8 +306,7 @@ def main():
             {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                        [p for p in model.satellite_encoder.parameters() if p.requires_grad],
              'lr': args.satellite_lr, 'name': 'satellite'},
-            {'params': list(model.refiner.cross_attn.parameters()) + [model.refiner.cross_scale],
-             'lr': args.cross_lr, 'name': 'cross'},
+            {'params': list(model.refiner.qkv_delta.parameters()), 'lr': args.delta_lr, 'name': 'qkv_delta'},
             {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
             {'params': list(model.block.global_attn.parameters()) + [model.block.g_global],
              'lr': args.global_lr, 'name': 'global'},

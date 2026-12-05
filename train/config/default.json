@@ -29,7 +29,7 @@
     "alignment_lr": 0.0001,
     "global_lr": 2e-06,
     "uav_frame_lr": 2e-06,
-    "cross_lr": 2e-05
+    "delta_lr": 2e-05
   },
   "validation": {
     "validate_every": 1000,

@@ -22,38 +22,47 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, uav_tokens=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, uav_tokens=None, delta=None, masked=False, matching=None) -> Tensor:
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
+        if delta is not None:
+            n = uav_tokens
+            dq = delta.query(x[:, n + 1:]).reshape(B, N - n - 1, self.num_heads, self.head_dim).transpose(1, 2)
+            dkv = delta.key_value(x[:, :n]).reshape(B, n, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+            base_k, base_v = self.k_norm(k[:, :, :n]), v[:, :, :n]
+            q = torch.cat((q[:, :, :n + 1], q[:, :, n + 1:] + dq), dim=2)
+            k = torch.cat((k[:, :, :n] + dkv[0], k[:, :, n:]), dim=2)
+            v = torch.cat((v[:, :, :n] + dkv[1], v[:, :, n:]), dim=2)
         q, k = self.q_norm(q), self.k_norm(k)
         if self.rope is not None and pos is not None:
             q, k = self.rope(q, pos), self.rope(k, pos)
-        if uav_tokens is None:
-            out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
-        else:
-            uav = F.scaled_dot_product_attention(q[:, :, :uav_tokens], k[:, :, :uav_tokens], v[:, :, :uav_tokens], dropout_p=0.0)
-            view = F.scaled_dot_product_attention(q[:, :, uav_tokens:uav_tokens + 1], k[:, :, uav_tokens:], v[:, :, uav_tokens:], dropout_p=0.0)
-            spatial = F.scaled_dot_product_attention(q[:, :, uav_tokens + 1:], k, v, dropout_p=0.0)
-            out = torch.cat((uav, view, spatial), dim=2)
-        return self.proj(out.transpose(1, 2).reshape(B, N, C))
-
-    def cross_modal(self, x, uav_tokens, matching=None):
-        """Satellite spatial queries read UAV keys; no UAV or satellite-view update."""
-        B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
-        q, k = self.q_norm(q), self.k_norm(k)
         if matching is not None and matching.get('sat_indices') is not None:
             heads = min(matching['heads'], self.num_heads)
             with torch.set_grad_enabled(torch.is_grad_enabled() and matching.get('supervise', True)):
-                matching['q_sat'] = q[0, :heads, uav_tokens + 1 + matching['sat_indices']]
-                matching['k_uav'] = k[0, :heads, matching['uav_indices']]
-            # All keys in this cross-modal branch belong to the UAV.
-            matching['su_mass'] = q.new_ones((), dtype=torch.float32)
-        out = F.scaled_dot_product_attention(q[:, :, uav_tokens + 1:], k[:, :, :uav_tokens],
-                                             v[:, :, :uav_tokens], dropout_p=0.0)
-        return self.proj(out.transpose(1, 2).reshape(B, N - uav_tokens - 1, C))
+                q_sat = q[0, :heads, n + 1 + matching['sat_indices']]
+                matching.update(q_sat=q_sat, k_uav=k[0, :heads, matching['uav_indices']])
+            with torch.no_grad():
+                scores = q_sat.float() @ k[0, :heads].float().transpose(-1, -2) / self.head_dim ** .5
+                matching['su_mass'] = scores.softmax(-1)[..., :n].sum(-1).mean()
+        if masked:
+            uav = F.scaled_dot_product_attention(q[:, :, :n], base_k, base_v, dropout_p=0.0)
+            view = F.scaled_dot_product_attention(q[:, :, n:n + 1], k[:, :, n:], v[:, :, n:], dropout_p=0.0)
+            spatial = F.scaled_dot_product_attention(q[:, :, n + 1:], k, v, dropout_p=0.0)
+            out = torch.cat((uav, view, spatial), dim=2)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        return self.proj(out.transpose(1, 2).reshape(B, N, C))
+
+
+class QKVDelta(nn.Module):
+    """Zero-initialized updates for satellite queries and UAV keys/values."""
+    def __init__(self, dim):
+        super().__init__()
+        self.query = nn.Linear(dim, dim, bias=False)
+        self.key_value = nn.Linear(dim, 2 * dim, bias=False)
+        nn.init.zeros_(self.query.weight)
+        nn.init.zeros_(self.key_value.weight)
 
 
 class LayerScale(nn.Module):
