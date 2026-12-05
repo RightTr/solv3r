@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock, JointSolverBlock
+from .block import SolverBlock, BiCrossSolverBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
@@ -23,14 +23,15 @@ class Terra3RNetwork(nn.Module):
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
     block        the frozen UAV Solv3R block
-    refiner      the three-stage UAV-satellite solver, shared across joint calls
+    refiner      the three-stage UAV-satellite solver, shared across solver calls
     ray_head     dense rays (direction, origin) per pixel     \
     depth_head   dense depth and its confidence per pixel      } output heads (frozen, from DVLT)
     camera_head  pose encoding from the camera token          /
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8):
+                 head_heads=6, decode_chunk_size=8, solver_type="bicross", bounded_update=None,
+                 train_uav_scale=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -44,7 +45,11 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = JointSolverBlock(self.block)
+        if solver_type != "bicross":
+            raise ValueError("Only the bicross solver is supported")
+        self.refiner = BiCrossSolverBlock(self.block, embed_dim, num_heads,
+                                         bounded_update=bounded_update, train_uav_scale=train_uav_scale)
+        self.solver_type = solver_type
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)

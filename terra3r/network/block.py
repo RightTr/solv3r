@@ -8,6 +8,7 @@ from torch import nn
 from copy import deepcopy
 
 from .layers import Attention, LayerScale, Mlp
+from .cross_attention import CrossAttentionBlock
 
 
 class GatedAttentionBlock(nn.Module):
@@ -54,38 +55,51 @@ class SolverBlock(nn.Module):
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
-class JointSolverBlock(nn.Module):
-    """Independent frame attention, UAV global attention, then joint global attention."""
 
-    def __init__(self, block):
+class BiCrossSolverBlock(nn.Module):
+    """Parallel UAV/satellite reads and a separate alignment evidence path."""
+
+    def __init__(self, block, dim, num_heads, bounded_update=None, train_uav_scale=False):
         super().__init__()
+        if bounded_update is not None and bounded_update <= 0:
+            raise ValueError("bounded_update must be positive or None")
+        self.bounded_update = bounded_update
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
-        self.joint_global = deepcopy(block.global_attn).requires_grad_(True)
-        self.joint_gates = nn.Parameter(block.g_global.detach().clone())
-        self.joint_scale = nn.Parameter(torch.tensor(0.01))
+        self.uav_from_satellite = CrossAttentionBlock(dim, num_heads)
+        self.satellite_from_uav = CrossAttentionBlock(dim, num_heads)
+        self.alignment_from_scene = CrossAttentionBlock(dim, num_heads)
+        self.uav_scale = nn.Parameter(torch.tensor(0.0), requires_grad=train_uav_scale)
+        self.satellite_scale = nn.Parameter(torch.tensor(0.01))
         self.alignment_scale = nn.Parameter(torch.tensor(1.0))
+        self.beta_uav = nn.Parameter(torch.tensor(0.1))
+        self.beta_satellite = nn.Parameter(torch.tensor(0.1))
 
     def initialize_from(self, block):
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
         self.satellite_inj.load_state_dict(block.inj.state_dict())
-        self.joint_global.load_state_dict(block.global_attn.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
-            self.joint_gates.copy_(block.g_global)
 
     def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos, alignment):
         views, patches, dim = z.shape
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
+        uav = block.global_attn(uav, block.g_global)
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
                                    self.satellite_gates, satellite_pos)
-        uav = block.global_attn(uav, block.g_global)
-        base = torch.cat((uav, sat, alignment), dim=1)
-        joint = self.joint_global(base, self.joint_gates)
-        update = joint - base
-        uav_update, sat_update, align_update = update.split((views * patches, sat.shape[1], 1), dim=1)
-        uav = block._rescale(uav + self.joint_scale * uav_update).reshape(views, patches, dim)
-        sat = block._rescale(sat + self.joint_scale * sat_update)
-        alignment = alignment + self.alignment_scale * align_update
-        return uav, sat, alignment
+        # Both directions see the same pre-feedback states.
+        uav_update = self.uav_from_satellite(uav, sat)
+        sat_update = self.satellite_from_uav(sat, uav)
+        evidence = torch.cat((uav + self.beta_uav * uav_update,
+                              sat + self.beta_satellite * sat_update), dim=1)
+        alignment = alignment + self.alignment_scale * self.alignment_from_scene(alignment, evidence)
+        feedback = self.uav_scale * uav_update
+        if self.bounded_update is not None:
+            state_rms = uav.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
+            update_rms = feedback.float().square().mean((1, 2), keepdim=True).clamp_min(1e-24).sqrt()
+            factor = (self.bounded_update * state_rms / update_rms).clamp(max=1)
+            feedback = feedback * factor.to(feedback.dtype)
+        uav = block._rescale(uav + feedback)
+        sat = block._rescale(sat + self.satellite_scale * sat_update)
+        return uav.reshape(views, patches, dim), sat, alignment

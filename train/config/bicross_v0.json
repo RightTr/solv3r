@@ -1,0 +1,47 @@
+{
+  "model": {
+    "solver_type": "bicross"
+  },
+  "paths": {
+    "split": "train/config/movingdrone_tiles_split.json",
+    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors",
+    "output": "experiments/terra3r_bicross_v0"
+  },
+  "train": {
+    "steps": 15000,
+    "frames": 8,
+    "stride": 8,
+    "image_size": [
+      252,
+      448
+    ],
+    "crop_max_side": 1036,
+    "lr": 0.0001,
+    "warmup": 500,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "seed": 42,
+    "num_workers": 4,
+    "log_every": 25,
+    "feature_cache": "experiments/feature_cache",
+    "cuda_streams": 2,
+    "solver_calls": 16
+  },
+  "validation": {
+    "validate_every": 1000,
+    "val_stride": 24,
+    "val_max_windows": 36
+  },
+  "experiment": {
+    "evaluate_wrong_satellite": true
+  },
+  "loss": {
+    "lambda_geo": 1.0,
+    "lambda_alignment": 0.05,
+    "alignment_weights": {
+      "camera_xy": 1.0,
+      "point_xy": 1.0,
+      "point_3d": 0.2
+    }
+  }
+}

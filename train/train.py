@@ -116,7 +116,7 @@ def geometry_metrics(pred, sample):
 def save_state(output, model, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_recurrent_alignment_v1', rank_rng=rank_rng, best_score=best_score)
+                 architecture=f'terra_{model.solver_type}_v1', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -177,7 +177,9 @@ def main():
         output = Path(__file__).resolve().parent.parent / output
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
-        (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'loss': config['loss']}, indent=2))
+        (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
+                                                                         'experiment': config.get('experiment', {}),
+                                                                         'loss': config['loss']}, indent=2))
     dist.barrier()
     experiment = config.get('experiment', {})
     split = json.loads(Path(args.split).read_text())
