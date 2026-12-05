@@ -9,7 +9,6 @@ import random
 import shutil
 import time
 from pathlib import Path
-from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
@@ -17,7 +16,6 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
 from .cache import FeatureCache
-from .validation import WrongSatellite
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -57,7 +55,12 @@ def predict(model, sample, steps=16, on_refinement=None, feedback_step=None):
             features = model.encode_images(images)
         x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
         pos = model.rope_positions(len(images), h, w, images.device)
-    sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'))
+    sat_features = sample.get('satellite_features')
+    if sat_features is None:
+        with torch.no_grad():
+            encoder = model.satellite_encoder
+            sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+    sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
     def decode(state, geo_state):
         output = model.decode(state, h, w, pos)
         output['geo_state'] = geo_state
@@ -65,38 +68,28 @@ def predict(model, sample, steps=16, on_refinement=None, feedback_step=None):
     callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))
                 if step in (1, 4, 8, 16) else None) if on_refinement else None
     z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback, feedback_step=feedback_step)
-    return decode(z, geo)
+    output = decode(z, geo)
+    output.update(visual_uav_features=features, visual_satellite_features=sat_features[0],
+                  visual_uav_grid=(h // model.patch_size, w // model.patch_size),
+                  visual_satellite_grid=sat['grid_size'])
+    return output
 
 
 def scene_loss(model, sample, calls, criterion, feedback_step=None):
     pred = predict(model, sample, calls, feedback_step=feedback_step)
-    losses = criterion(pred, sample)
+    losses = criterion(pred, sample, step=feedback_step or 0)
     return pred, losses
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, device, cuda_streams=2):
+    def __init__(self, model, criterion):
         super().__init__()
         self.model = model
         self.criterion = criterion
-        self.streams = ([torch.cuda.Stream(device=device) for _ in range(2)]
-                        if cuda_streams == 2 else None)
 
     def forward(self, windows, calls, feedback_step=None):
-        current = torch.cuda.current_stream() if self.streams is not None else None
-        results = []
-        for index, sample in enumerate(windows):
-            stream = self.streams[index] if self.streams is not None else None
-            if stream is not None:
-                stream.wait_stream(current)
-            with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                results.append(scene_loss(self.model, sample, calls, self.criterion, feedback_step))
-        if self.streams is not None:
-            for stream in self.streams:
-                current.wait_stream(stream)
-        losses = {key: torch.stack([result[1][key] for result in results]).mean()
-                  for key in results[0][1]}
-        return results, losses
+        pred, losses = scene_loss(self.model, windows[0], calls, self.criterion, feedback_step)
+        return [(pred, losses)], losses
 
 
 def window_batch(samples):
@@ -133,8 +126,8 @@ def alignment_metrics(pred, sample):
     return {'camera_xy_error_m': float(error.mean())}
 
 
-def save_state(output, model, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
-    state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
+    state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
                  architecture=f'terra_{model.solver_type}_v1', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
@@ -166,7 +159,6 @@ def make_args():
     parser.add_argument('--validate-every', type=int)
     parser.add_argument('--resume')
     parser.add_argument('--num-workers', type=int, default=0)
-    parser.add_argument('--cuda-streams', type=int, choices=(1, 2), default=2)
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--feature-cache', default=None)
     parser.add_argument('--weight-decay', type=float)
@@ -198,10 +190,8 @@ def main():
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
-                                                                         'experiment': config.get('experiment', {}),
                                                                          'loss': config['loss']}, indent=2))
     dist.barrier()
-    experiment = config.get('experiment', {})
     split = json.loads(Path(args.split).read_text())
     train_set = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                              image_size=args.image_size, crop_max_side=args.crop_max_side)
@@ -217,16 +207,14 @@ def main():
     train_loader = DataLoader(train_set, batch_size=1, sampler=sampler,
                               collate_fn=window_batch, drop_last=True, **loader_options)
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
-    wrong_satellite = (WrongSatellite(val_set) if rank == 0 and experiment.get('evaluate_wrong_satellite')
-                       else None)
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
     model = model.to(device).train()
     keep_frozen_eval(model)
-    criterion = Terra3RLoss(**config['loss'])
+    criterion = Terra3RLoss(**config['loss']).to(device)
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
-    params = [p for p in model.parameters() if p.requires_grad]
+    params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
@@ -238,6 +226,7 @@ def main():
     if args.resume:
         state = torch.load(args.resume, map_location='cpu', weights_only=False)
         model.load_state_dict(state['model'], strict=True)
+        criterion.load_state_dict(state['criterion'], strict=True)
         optimizer.load_state_dict(state['optimizer'])
         scheduler.load_state_dict(state['scheduler'])
         start = int(state['step'])
@@ -246,7 +235,7 @@ def main():
         torch.set_rng_state(rng['torch'].cpu())
         random.setstate(rng['python'])
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
-    training_step = DistributedDataParallel(TrainingStep(model, criterion, device, args.cuda_streams), device_ids=[local_rank],
+    training_step = DistributedDataParallel(TrainingStep(model, criterion), device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
     feature_cache.bind(model)
     epoch, offset = divmod(start, len(train_loader))
@@ -343,33 +332,20 @@ def main():
             records = []
             refinement_records = []
             with torch.no_grad():
-                for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
+                for val in tqdm(val_loader, desc='Validation', unit='scene', leave=False):
                     val = move(val, device)
                     val['world_points'], val['point_mask'] = target_points(val)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         val_calls = args.solver_calls
                         def record_refinement(call, output):
-                            metrics = criterion(output, val)
+                            metrics = criterion(output, val, include_visual=False)
                             refinement_records.append({'solver_call': call, **geometry_metrics(output, val),
                                                        **{key: float(value) for key, value in metrics.items()}})
                         out = predict(model, val, val_calls, on_refinement=record_refinement, feedback_step=step + 1)
-                        result = criterion(out, val)
+                        result = criterion(out, val, step=step + 1)
                         values = {key: float(value.detach()) for key, value in result.items()}
                         values.update(geometry_metrics(out, val))
                         values.update(alignment_metrics(out, val))
-                        if experiment.get('evaluate_wrong_satellite'):
-                            wrong_image = wrong_satellite.image(val['satellite_dop_path'])
-                            if wrong_image is not None:
-                                wrong_image = torch.nn.functional.interpolate(
-                                    wrong_image[None].to(device), size=val['satellite'].shape[-2:],
-                                    mode='bilinear', align_corners=False)[0]
-                                wrong_out = predict(model, {**val, 'satellite': wrong_image}, val_calls, feedback_step=step + 1)
-                                wrong_metrics = {**geometry_metrics(wrong_out, val), **alignment_metrics(wrong_out, val),
-                                                 **{key: float(value) for key, value in criterion(wrong_out, val).items()}}
-                                for key, value in wrong_metrics.items():
-                                    values['wrong_' + key] = value
-                                    if key in values:
-                                        values['wrong_minus_correct_' + key] = value - values[key]
                         records.append((int(val_calls), values))
             model.train()
             keep_frozen_eval(model)
@@ -405,7 +381,7 @@ def main():
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score
-            save_state(output, model, optimizer, scheduler, step + 1, args,
+            save_state(output, model, criterion, optimizer, scheduler, step + 1, args,
                        rank_rng=rank_rng, best_score=best_score, best=improved)
             dist.barrier()
 

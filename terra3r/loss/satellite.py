@@ -36,7 +36,8 @@ def target_points(targets):
     return points, valid & torch.isfinite(points).all(-1)
 
 
-def _satellite_loss(outputs, targets, weights=None, delta=0.01):
+def satellite_loss(outputs, targets, weights=None, delta=0.01):
+    """Supervise the current final alignment state once."""
     weights = {'camera_xy': 1., 'point_xy': 1., 'point_3d': .2, **(weights or {})}
     point_3d = zero(outputs)
     phi = activate_phi(outputs['geo_state']['phi'])
@@ -71,11 +72,3 @@ def _satellite_loss(outputs, targets, weights=None, delta=0.01):
              weights['point_xy'] * point_xy + weights['point_3d'] * point_3d)
     return {'sat_total': total, 'sat_camera_xy': camera_loss,
             'sat_point_xy': point_xy, 'sat_point_3d': point_3d}
-
-
-def satellite_loss(outputs, targets, weights=None):
-    steps = outputs['geo_state']['phi_steps'][-4:]
-    losses = [_satellite_loss({**outputs, 'geo_state': {'phi': phi}}, targets, weights) for phi in steps]
-    step_weights = [0.6 ** (len(losses) - 1 - i) for i in range(len(losses))]
-    total = sum(w * loss['sat_total'] for w, loss in zip(step_weights, losses)) / sum(step_weights)
-    return {**losses[-1], 'sat_total': total}

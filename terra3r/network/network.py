@@ -110,20 +110,18 @@ class Terra3RNetwork(nn.Module):
         sat = sat0
         alignment = self.alignment_update.token
         phi = activate_phi(self.alignment_update.initial_phi)
-        phi_steps, feedback_steps = [], []
+        feedback_steps = []
         if on_refinement is not None:
-            on_refinement(0, z, {'phi': phi, 'phi_steps': phi.unsqueeze(0)})
+            on_refinement(0, z, {'phi': phi})
         for step in range(calls):
             z, sat, alignment, feedback = self.refiner(
                 self.block, z, x0, pos, sat, sat0, sat_pos, alignment,
                 feedback_weight=feedback_weight, return_feedback=True)
             feedback_steps.append(feedback)
             alignment, phi = self.alignment_update(alignment, phi)
-            phi_steps.append(phi)
             if on_refinement is not None:
-                on_refinement(step + 1, z, {'phi': phi, 'phi_steps': torch.stack(phi_steps),
-                                              'feedback': feedback, 'feedback_weight': feedback_weight})
-        return z, {'phi': phi, 'phi_steps': torch.stack(phi_steps),
+                on_refinement(step + 1, z, {'phi': phi, 'feedback': feedback, 'feedback_weight': feedback_weight})
+        return z, {'phi': phi,
                    'feedback_steps': {key: torch.stack([entry[key] for entry in feedback_steps])
                                       for key in feedback_steps[0]},
                    'feedback_weight': feedback_weight}
