@@ -43,13 +43,13 @@ def soft_splat(features, uv, height, width, sigma=1.5, radius=3):
 
 class BEVVisualTripletLoss(nn.Module):
     """GT feature warmup followed by error-gated predicted-alignment training."""
-    def __init__(self, input_dim=768, descriptor_dim=256, grid_max_side=32,
+    def __init__(self, input_dim=768, descriptor_dim=256,
                  sigma=1.5, radius=3, max_queries=128, margin=0.1,
                  temperature=0.1, min_coverage=0.01, warmup_steps=500,
                  gate_start_m=10., gate_end_m=30., gate_expand_steps=5000):
         super().__init__()
         self.projection = VisualProjection(input_dim, descriptor_dim)
-        self.grid_max_side, self.sigma, self.radius = grid_max_side, sigma, radius
+        self.sigma, self.radius = sigma, radius
         self.max_queries = max_queries
         self.margin, self.temperature, self.min_coverage = margin, temperature, min_coverage
         self.warmup_steps = warmup_steps
@@ -61,8 +61,6 @@ class BEVVisualTripletLoss(nn.Module):
         sat_raw = outputs['visual_satellite_features'].detach()
         uh, uw = outputs['visual_uav_grid']
         sh, sw = outputs['visual_satellite_grid']
-        scale = min(1., self.grid_max_side / max(sh, sw))
-        bh, bw = max(1, round(sh * scale)), max(1, round(sw * scale))
         uav, satellite = self.projection(uav_raw, sat_raw)
         uav = F.normalize(uav.float(), dim=-1).reshape(-1, uav.shape[-1])
         satellite = satellite.reshape(1, sh, sw, -1).permute(0, 3, 1, 2).float()
@@ -103,7 +101,7 @@ class BEVVisualTripletLoss(nn.Module):
                 return zero, metrics
             metrics['visual_gate_pass'] = zero.detach() + 1
             splat_uv = crop_uv(predicted_square, bounds)
-        bev, coverage = soft_splat(uav, splat_uv, bh, bw, self.sigma, self.radius)
+        bev, coverage = soft_splat(uav, splat_uv, sh, sw, self.sigma, self.radius)
         if len(gt_uv) > self.max_queries:
             keep = torch.linspace(0, len(gt_uv) - 1, self.max_queries, device=gt_uv.device).long()
             gt_uv = gt_uv[keep]
