@@ -62,12 +62,10 @@ class JointSolverBlock(nn.Module):
     """Satellite frame followed by the original shared global attention."""
     def __init__(self, block):
         super().__init__()
-        self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
 
     def initialize_from(self, block):
-        self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
@@ -76,8 +74,8 @@ class JointSolverBlock(nn.Module):
                 allow_uav_to_sat=False, return_attention=False, mask_sat_view=True, matching=None, uav_sat_bias=-2., attention_stats=None):
         views, patches, dim = z.shape
         uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
-        sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
-                                   self.satellite_gates, satellite_pos)
+        sat = block.frame_attn(satellite + self.satellite_inj(block.inj_norm(satellite0)),
+                               self.satellite_gates, satellite_pos)
         joint = torch.cat((uav, sat), dim=1)
         if return_attention:
             if mask_sat_view:
