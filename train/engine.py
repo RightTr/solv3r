@@ -313,18 +313,14 @@ def make_args():
     if args.alignment_mode == 'canonical':
         if args.stage != 2:
             parser.error('canonical alignment requires --stage 2')
-        if args.canonical_phase != 'warmup' or args.canonical_checkpoint or args.mixed_frames:
-            parser.error('only canonical Phase A is currently implemented')
-        if args.frames != 8 or args.solver_calls != 16:
-            parser.error('canonical Phase A requires 8 frames and 16 solver calls')
-        args.fixed_frames = True
+        args.fixed_frames = args.canonical_phase == 'warmup' or not args.mixed_frames
     elif args.canonical_phase != 'joint' or args.canonical_checkpoint or args.mixed_frames:
         parser.error('canonical options require --alignment-mode canonical')
     if args.stage == 1 and (args.stage1_checkpoint or args.canonical_checkpoint):
         parser.error('Stage 1 does not accept Stage 2 initialization checkpoints')
     if args.stage == 2 and not args.resume:
         expected = 'canonical_checkpoint' if args.alignment_mode == 'canonical' and args.canonical_phase == 'joint' else 'stage1_checkpoint'
-        if not getattr(args, expected) or (expected == 'stage1_checkpoint' and args.canonical_checkpoint) or (expected == 'canonical_checkpoint' and args.stage1_checkpoint):
+        if not getattr(args, expected):
             parser.error(f'Stage 2 initialization requires --{expected.replace("_", "-")}')
     return args, config
 
@@ -371,7 +367,7 @@ def main(expected_mode=None):
     if args.alignment_mode == 'canonical':
         from .train_canonical import prepare_model
         prepare_model(model, args, configure_stage)
-        canonical_warmup = True
+        canonical_warmup = args.canonical_phase == 'warmup'
     else:
         if args.stage1_checkpoint:
             state = torch.load(args.stage1_checkpoint, map_location='cpu', weights_only=False)
