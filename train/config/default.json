@@ -92,7 +92,9 @@
     },
     "lambda_matching": 0.05,
     "matching_queries": 128,
-    "matching_heads": 4
+    "matching_heads": 4,
+    "lambda_relative": 0.1,
+    "relative_translation_weight": 1.0
   },
   "canonical": {
     "reference_frame": 0,

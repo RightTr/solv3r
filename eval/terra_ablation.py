@@ -9,6 +9,7 @@ from PIL import Image
 
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
+from terra3r.loss.relative_pose import trajectory_metrics
 from terra3r.network import Terra3RNetwork
 from train.engine import configure_stage, geometry_metrics, move, predict
 
@@ -49,6 +50,7 @@ def main():
     configure_stage(model, stage)
     model.load_state_dict(checkpoint['model'])
     loss_config = {**config['loss'], 'lambda_geo': float(stage == 2),
+                   'lambda_relative': checkpoint.get('args', {}).get('lambda_relative', config['loss']['lambda_relative']) if stage == 2 else 0.,
                    'canonical_options': config.get('canonical')}
     criterion = Terra3RLoss(**loss_config)
     results = {}
@@ -57,11 +59,13 @@ def main():
         for name, image in (('correct', source['satellite']), ('wrong', wrong), ('shuffled', shuffled)):
             sample = move({**source, 'satellite': image}, device)
             sample['world_points'], sample['point_mask'] = target_points(sample)
-            def metrics_for(output):
-                values = criterion(output, sample)
-                return {**geometry_metrics(output, sample), **{k: float(v) for k, v in values.items()}}
+            def metrics_for(output, compute_relative=True):
+                values = criterion(output, sample, compute_relative=compute_relative)
+                return {**geometry_metrics(output, sample),
+                        **trajectory_metrics(output, sample, config.get('canonical')),
+                        **{k: float(v) for k, v in values.items()}}
             def record(step, output):
-                refinements.append({'joint_call': step, **metrics_for(output)})
+                refinements.append({'joint_call': step, **metrics_for(output, compute_relative=False)})
             output = predict(model, sample, steps=args.calls, on_refinement=record if name == 'correct' else None,
                              stage=stage)
             metrics = metrics_for(output)

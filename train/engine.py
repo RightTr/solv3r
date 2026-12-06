@@ -25,6 +25,8 @@ from tqdm.auto import tqdm
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
+from terra3r.loss.relative_pose import trajectory_metrics
+from terra3r.loss.geometry import geometry_loss
 from terra3r.loss.matching import matching_labels
 from terra3r.network import Terra3RNetwork
 from terra3r.network.canonical import canonicalize_geometry
@@ -241,7 +243,17 @@ def configure_stage(model, stage):
 
 def prepare_model(model, args, configure_stage):
     """Start from pretrained Solv3R or initialize Stage 2 from Canonical Stage 1."""
-    if args.stage1_checkpoint:
+    if args.init_checkpoint:
+        state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
+        old_args = state.get('args', {})
+        if (state.get('architecture') != 'terra_joint_v3' or state.get('stage') != 2 or
+                old_args.get('alignment_mode') != 'canonical' or
+                old_args.get('canonical_options') != args.canonical_options or
+                old_args.get('canonical_recipe') != args.canonical_recipe):
+            raise ValueError('Expected a compatible Canonical Stage 2 checkpoint')
+        configure_stage(model, args.stage)
+        model.load_state_dict(state['model'], strict=True)
+    elif args.stage1_checkpoint:
         state = torch.load(args.stage1_checkpoint, map_location='cpu', weights_only=False)
         old_args = state.get('args', {})
         if (state.get('architecture') != 'terra_joint_v3' or state.get('stage') != 1 or
@@ -268,11 +280,12 @@ def make_args():
     stage_parser = argparse.ArgumentParser(add_help=False)
     stage_parser.add_argument('--stage', type=int, choices=(1, 2))
     stage_parser.add_argument('--resume')
+    stage_parser.add_argument('--init-checkpoint')
     selected, _ = stage_parser.parse_known_args()
     stage = selected.stage if selected.stage is not None else config['train'].get('stage', 1)
     defaults = {**config['paths'], **config['train'], **config['validation'],
                 **config.get(f'stage{stage}', {})}
-    if selected.resume:
+    if selected.resume or selected.init_checkpoint:
         defaults.pop('stage1_checkpoint', None)
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
     parser.add_argument('--split')
@@ -291,6 +304,7 @@ def make_args():
     checkpoint_group = parser.add_mutually_exclusive_group()
     checkpoint_group.add_argument('--resume')
     checkpoint_group.add_argument('--stage1-checkpoint')
+    checkpoint_group.add_argument('--init-checkpoint', help='Initialize a new experiment from Stage 2 weights')
     parser.add_argument('--mixed-frames', action='store_true', help='Enable the configured Stage 2 frame schedule')
     parser.add_argument('--satellite-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
@@ -310,14 +324,18 @@ def make_args():
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
+    args.lambda_relative = config['loss']['lambda_relative'] if args.stage == 2 else 0.
+    args.relative_translation_weight = config['loss']['relative_translation_weight']
+    if args.stage == 2 and args.lambda_relative <= 0:
+        parser.error('loss.lambda_relative must be positive')
     args.canonical_options = config.get('canonical', {})
     args.alignment_mode = 'canonical'
     args.canonical_recipe = 'canonical_two_stage_v1'
     args.fixed_frames = not args.mixed_frames
-    if args.stage == 1 and args.stage1_checkpoint:
+    if args.stage == 1 and (args.stage1_checkpoint or args.init_checkpoint):
         parser.error('Stage 1 starts from pretrained Solv3R, not a Stage 1 checkpoint')
-    if args.stage == 2 and not (args.resume or args.stage1_checkpoint):
-        parser.error('Stage 2 requires --stage1-checkpoint or --resume')
+    if args.stage == 2 and not (args.resume or args.stage1_checkpoint or args.init_checkpoint):
+        parser.error('Stage 2 requires a checkpoint or --resume')
     return args, config
 
 
@@ -362,7 +380,9 @@ def main():
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'lambda_geo': float(args.stage == 2),
-                   'canonical_options': config.get('canonical'), 'monitor_geometry': args.stage == 1}
+                   'canonical_options': config.get('canonical'), 'monitor_geometry': args.stage == 1,
+                   'lambda_relative': args.lambda_relative,
+                   'relative_translation_weight': args.relative_translation_weight}
     criterion = Terra3RLoss(**loss_config).to(device)
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
@@ -525,12 +545,17 @@ def main():
                         val_calls = args.solver_calls
                         original = predict_uav_only(model, val, val_calls, block=original_block)
                         uav_only = predict_uav_only(model, val, val_calls)
-                        geometry_comparison['original'].append(geometry_metrics(original, val))
-                        geometry_comparison['uav_only'].append(geometry_metrics(uav_only, val))
+                        def geometry_evaluation(output):
+                            geo = geometry_loss(output, val)
+                            return {**geometry_metrics(output, val),
+                                    **trajectory_metrics(output, val, args.canonical_options),
+                                    **{key: float(value) for key, value in geo.items()}}
+                        geometry_comparison['original'].append(geometry_evaluation(original))
+                        geometry_comparison['uav_only'].append(geometry_evaluation(uav_only))
                         preserve_deltas.append({key: float((uav_only[key].float() - original[key].float()).abs().max())
                                                 for key in ('depth', 'world_points', 'pose_enc')})
                         def record_refinement(call, output):
-                            metrics = criterion(output, val)
+                            metrics = criterion(output, val, compute_relative=False)
                             refinement_records.append({'solver_call': call,
                                                        **geometry_metrics(output, val),
                                                        **alignment_metrics(output, val, config.get('canonical')),
@@ -538,17 +563,19 @@ def main():
                         labels = prepare_matching(model, val, criterion) if criterion.lambda_matching else None
                         out = predict(model, val, val_calls, on_refinement=record_refinement, matching=labels,
                                       stage=args.stage)
-                        geometry_comparison['correct'].append(geometry_metrics(out, val))
                         result = criterion(out, val)
                         values = {key: float(value.detach()) for key, value in result.items()}
                         values.update(geometry_metrics(out, val))
+                        values.update(trajectory_metrics(out, val, args.canonical_options))
+                        geometry_comparison['correct'].append(values)
                         values.update(alignment_metrics(out, val, config.get('canonical')))
                         records.append((int(val_calls), values))
                         # Compare all three runs to the original window's ground truth.
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
                             return {**{key: float(value) for key, value in losses.items()},
-                                    **geometry_metrics(prediction, val), **alignment_metrics(prediction, val, config.get('canonical'))}
+                                    **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
+                                    **alignment_metrics(prediction, val, config.get('canonical'))}
                         ablation_records['correct'].append(values)
                         shared_val = {**val, 'uav_features': out['uav_features']}
                         donor = wrong_satellite.image(val['satellite_dop_path'])
