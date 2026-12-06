@@ -37,7 +37,7 @@ def target_points(targets):
     return points, valid & torch.isfinite(points).all(-1)
 
 
-def satellite_loss(outputs, targets, weights=None, delta=0.01, alignment_mode='raw'):
+def satellite_loss(outputs, targets, weights=None, delta=0.01, alignment_mode='raw', canonical_options=None):
     """Supervise the current final alignment state once."""
     weights = {'camera_xy': 1., 'point_xy': 1., 'point_3d': .2, **(weights or {})}
     point_3d = zero(outputs)
@@ -50,7 +50,7 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, alignment_mode='r
     gt_camera = gt_pose[:, :3, 3]
     valid_camera = targets.get('camera_mask', torch.ones(camera.shape[0], device=camera.device, dtype=torch.bool)).bool()
     valid_camera = valid_camera & torch.isfinite(camera).all(-1) & torch.isfinite(gt_camera).all(-1)
-    canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc']) if alignment_mode == 'canonical' else None
+    canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {})) if alignment_mode == 'canonical' else None
     camera_xy = project_to_satellite(canonical['cameras'] if canonical is not None else camera, phi)
     gt_camera_xy = satellite_xy_to_uv(torch.nan_to_num(gt_camera[:, :2]), bounds)
     camera_loss = masked_mean(F.smooth_l1_loss(camera_xy, gt_camera_xy, reduction='none', beta=delta).mean(-1), valid_camera)

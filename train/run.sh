@@ -8,14 +8,12 @@ config="$script_dir/config/default.json"
 if [[ "${1:-}" == --canonical ]]; then
   mode="${2:-}"
   if [[ $# -lt 2 ]]; then
-    echo 'Usage: train/run.sh --canonical {warmup|joint|auto} [options]' >&2
+    echo 'Usage: train/run.sh --canonical warmup [options]' >&2
     exit 2
   fi
   shift 2
   case "$mode" in
-    warmup) module=train.train_canonical; config="$script_dir/config/canonical_teacher.json" ;;
-    joint) module=train.train_canonical; config="$script_dir/config/canonical_joint.json" ;;
-    auto) exec "${PYTHON:-python}" -m train.canonical_pipeline "$@" ;;
+    warmup) module=train.train_canonical; config="$script_dir/config/canonical_phase_a.json" ;;
     *) echo "Unknown canonical mode: $mode" >&2; exit 2 ;;
   esac
 elif [[ "${1:-}" == 1 ]]; then

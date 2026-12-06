@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import math
@@ -67,7 +68,7 @@ def uav_inputs(model, sample):
     return features, x0, pos, h, w
 
 
-def predict(model, sample, steps=16, on_refinement=None, matching=None, stage=1):
+def predict(model, sample, steps=16, on_refinement=None, matching=None, stage=1, frozen_solver=False):
     """Run the joint solver and decode UAV geometry and alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
@@ -75,15 +76,18 @@ def predict(model, sample, steps=16, on_refinement=None, matching=None, stage=1)
         with torch.no_grad():
             encoder = model.satellite_encoder
             sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-    sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
-
     def decode(state, geo_state):
         return {**model.decode(state, h, w, pos), 'geo_state': geo_state}
 
     callback = (lambda step, state, geo: on_refinement(step, decode(state, geo))) if on_refinement else None
-    z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback, matching=matching,
-                         stage=stage)
-    return {**decode(z, geo), 'uav_features': features, 'satellite_features': sat_features[0]}
+    with torch.no_grad() if frozen_solver else nullcontext():
+        sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
+        z, geo = model.solve(x0, pos, sat, calls=steps, on_refinement=callback, matching=matching,
+                             stage=stage)
+        decoded = decode(z, geo)
+    if frozen_solver:
+        geo['phi'] = model.alignment_head(geo['satellite_view'].detach())
+    return {**decoded, 'uav_features': features, 'satellite_features': sat_features[0]}
 
 
 def predict_uav_only(model, sample, steps=16, block=None):
@@ -118,11 +122,12 @@ def prepare_matching(model, sample, criterion):
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, stage):
+    def __init__(self, model, criterion, stage, frozen_solver=False):
         super().__init__()
         self.model = model
         self.criterion = criterion
         self.stage = stage
+        self.frozen_solver = frozen_solver
 
     def forward(self, windows, calls, replay):
         sample = windows[0]
@@ -130,7 +135,8 @@ class TrainingStep(torch.nn.Module):
             pred = predict_uav_only(self.model, sample, calls)
         else:
             labels = prepare_matching(self.model, sample, self.criterion) if self.criterion.lambda_matching else None
-            pred = predict(self.model, sample, calls, matching=labels, stage=self.stage)
+            pred = predict(self.model, sample, calls, matching=labels, stage=self.stage,
+                           frozen_solver=self.frozen_solver)
         return pred, self.criterion(pred, sample, replay=replay)
 
 
@@ -151,13 +157,13 @@ def geometry_metrics(pred, sample):
     return {'depth_abs_rel': float((error[mask] / target[mask]).mean())} if mask.any() else {}
 
 
-def alignment_metrics(pred, sample, alignment_mode='raw'):
+def alignment_metrics(pred, sample, alignment_mode='raw', canonical_options=None):
     """Camera XY error in metres in the satellite crop coordinate frame."""
     phi = pred['geo_state']['phi'].detach().float()
     camera = pose_enc_to_extri_intri(pred['pose_enc'].detach().float())[0][:, :3, 3]
     target = sample['absolute_poses'].float()[:, :2, 3]
     bounds = sample['satellite_bounds'].to(device=phi.device, dtype=phi.dtype)
-    canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach()) if alignment_mode == 'canonical' else None
+    canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {})) if alignment_mode == 'canonical' else None
     predicted = project_to_satellite(canonical['cameras'] if canonical is not None else camera, phi)
     truth = satellite_xy_to_uv(target, bounds)
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
@@ -170,8 +176,8 @@ def alignment_metrics(pred, sample, alignment_mode='raw'):
     if canonical is not None:
         result.update(raw_uav_scale=float(canonical['scale']),
                       canonical_scale=float(canonicalize_geometry(canonical['points'],
-                          torch.cat((canonical['cameras'], pred['pose_enc'].detach().float()[:, 3:]), -1))['scale']),
-                      sah_log_scale=float(phi[5]), effective_raw_scale=float(phi[5].exp() / canonical['scale']))
+                          torch.cat((canonical['cameras'], pred['pose_enc'].detach().float()[:, 3:]), -1), **(canonical_options or {}))['scale']),
+                      sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()), effective_raw_scale=float(phi[5].exp() / canonical['scale']))
         gt, mask_points = target_points(sample)
         predicted_points = project_to_satellite(canonical['points'], phi)
         truth_points = satellite_xy_to_uv(gt[..., :2], bounds)
@@ -213,6 +219,9 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     old_args = state.get('args', {})
     if old_args.get('alignment_mode', 'raw') != args.alignment_mode or old_args.get('canonical_phase', 'joint') != args.canonical_phase:
         raise ValueError('Resume requires the same alignment mode and canonical phase')
+    if args.alignment_mode == 'canonical' and (old_args.get('canonical_recipe') != args.canonical_recipe or
+                                                old_args.get('canonical_options') != args.canonical_options):
+        raise ValueError('Resume requires the same supervised canonical recipe and scale settings')
     if args.stage == 2 and any(old_args.get(key) != getattr(args, key)
                                for key in ('frame_schedule', 'fixed_frames', 'frames', 'seed')):
         raise ValueError('Resume requires the same frame schedule, frame count and seed')
@@ -299,12 +308,16 @@ def make_args():
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
+    args.canonical_options = config.get('canonical', {})
+    args.canonical_recipe = 'supervised_phase_a_v1' if args.alignment_mode == 'canonical' else None
     if args.alignment_mode == 'canonical':
         if args.stage != 2:
             parser.error('canonical alignment requires --stage 2')
-        args.fixed_frames = not args.mixed_frames
-        if args.canonical_phase == 'warmup' and args.mixed_frames:
-            parser.error('canonical warm-up requires fixed frames')
+        if args.canonical_phase != 'warmup' or args.canonical_checkpoint or args.mixed_frames:
+            parser.error('only canonical Phase A is currently implemented')
+        if args.frames != 8 or args.solver_calls != 16:
+            parser.error('canonical Phase A requires 8 frames and 16 solver calls')
+        args.fixed_frames = True
     elif args.canonical_phase != 'joint' or args.canonical_checkpoint or args.mixed_frames:
         parser.error('canonical options require --alignment-mode canonical')
     if args.stage == 1 and (args.stage1_checkpoint or args.canonical_checkpoint):
@@ -320,6 +333,11 @@ def main(expected_mode=None):
     args, config = make_args()
     if expected_mode is not None and args.alignment_mode != expected_mode:
         raise ValueError(f'This entry point requires --alignment-mode {expected_mode}')
+    output = Path(args.output)
+    if not output.is_absolute():
+        output = Path(__file__).resolve().parent.parent / output
+    if args.alignment_mode == 'canonical' and not args.resume and output.exists() and any(output.iterdir()):
+        raise ValueError(f'Canonical output directory is not empty: {output}; choose a new --output or use --resume')
     from dataloader import TerraDataset
     world_size = int(os.environ['WORLD_SIZE'])
     rank = int(os.environ['RANK'])
@@ -329,9 +347,6 @@ def main(expected_mode=None):
     device = torch.device('cuda', local_rank)
     random.seed(args.seed + rank)
     torch.manual_seed(args.seed + rank)
-    output = Path(args.output)
-    if not output.is_absolute():
-        output = Path(__file__).resolve().parent.parent / output
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
@@ -355,14 +370,15 @@ def main(expected_mode=None):
     original_block = deepcopy(model.block).eval()
     if args.alignment_mode == 'canonical':
         from .train_canonical import prepare_model
-        canonical_warmup, teacher = prepare_model(model, args, configure_stage)
+        prepare_model(model, args, configure_stage)
+        canonical_warmup = True
     else:
         if args.stage1_checkpoint:
             state = torch.load(args.stage1_checkpoint, map_location='cpu', weights_only=False)
             if state.get('architecture') != 'terra_joint_v3' or state.get('stage', 1) != 1:
                 raise ValueError('Expected a stage 1 Joint checkpoint')
             model.load_state_dict(state['model'], strict=True)
-        canonical_warmup, teacher = False, None
+        canonical_warmup = False
         configure_stage(model, args.stage)
     model = model.to(device).train()
     keep_frozen_eval(model)
@@ -370,11 +386,11 @@ def main(expected_mode=None):
         model.eval()
         model.alignment_head.train()
     loss_config = {**config['loss'], 'lambda_geo': float(args.stage == 2 and not canonical_warmup),
-                   'alignment_mode': args.alignment_mode}
+                   'alignment_mode': args.alignment_mode, 'canonical_options': config.get('canonical'),
+                   'monitor_geometry': canonical_warmup}
     if canonical_warmup:
         loss_config['lambda_matching'] = 0.
     criterion = Terra3RLoss(**loss_config).to(device)
-    criterion.teacher = teacher.to(device) if teacher is not None else None
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
     if args.stage == 1 or canonical_warmup:
@@ -408,7 +424,7 @@ def main(expected_mode=None):
         torch.set_rng_state(rng['torch'].cpu())
         random.setstate(rng['python'])
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
-    training_step = DistributedDataParallel(TrainingStep(model, criterion, 1 if canonical_warmup else args.stage), device_ids=[local_rank],
+    training_step = DistributedDataParallel(TrainingStep(model, criterion, args.stage, frozen_solver=canonical_warmup), device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
     feature_cache.bind(model)
     lengths = {training_frames(step, args) for step in range(args.steps)}
@@ -507,7 +523,7 @@ def main(expected_mode=None):
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             if not replay:
-                log.update(alignment_metrics(pred, sample, args.alignment_mode))
+                log.update(alignment_metrics(pred, sample, args.alignment_mode, config.get('canonical')))
 
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
@@ -544,22 +560,22 @@ def main(expected_mode=None):
                             metrics = criterion(output, val)
                             refinement_records.append({'solver_call': call,
                                                        **geometry_metrics(output, val),
-                                                       **alignment_metrics(output, val, args.alignment_mode),
+                                                       **alignment_metrics(output, val, args.alignment_mode, config.get('canonical')),
                                                        **{key: float(value) for key, value in metrics.items()}})
                         labels = prepare_matching(model, val, criterion) if criterion.lambda_matching else None
                         out = predict(model, val, val_calls, on_refinement=record_refinement, matching=labels,
-                                      stage=1 if canonical_warmup else args.stage)
+                                      stage=args.stage)
                         geometry_comparison['correct'].append(geometry_metrics(out, val))
                         result = criterion(out, val)
                         values = {key: float(value.detach()) for key, value in result.items()}
                         values.update(geometry_metrics(out, val))
-                        values.update(alignment_metrics(out, val, args.alignment_mode))
+                        values.update(alignment_metrics(out, val, args.alignment_mode, config.get('canonical')))
                         records.append((int(val_calls), values))
                         # Compare all three runs to the original window's ground truth.
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
                             return {**{key: float(value) for key, value in losses.items()},
-                                    **geometry_metrics(prediction, val), **alignment_metrics(prediction, val, args.alignment_mode)}
+                                    **geometry_metrics(prediction, val), **alignment_metrics(prediction, val, args.alignment_mode, config.get('canonical'))}
                         ablation_records['correct'].append(values)
                         shared_val = {**val, 'uav_features': out['uav_features']}
                         donor = wrong_satellite.image(val['satellite_dop_path'])
@@ -568,14 +584,14 @@ def main(expected_mode=None):
                                 donor[None].to(device), size=val['satellite'].shape[-2:],
                                 mode='bilinear', align_corners=False)[0]
                             wrong_out = predict(model, {**shared_val, 'satellite': wrong_image}, val_calls,
-                                                matching=labels, stage=1 if canonical_warmup else args.stage)
+                                                matching=labels, stage=args.stage)
                             ablation_records['wrong'].append(ablation_metrics(wrong_out))
                         # Shuffle content among spatial patch slots; positional encodings stay fixed.
                         raw = out['satellite_features']
                         generator = torch.Generator(device='cpu').manual_seed(args.seed + val_index)
                         permutation = torch.randperm(len(raw), generator=generator).to(raw.device)
                         shuffled_val = {**shared_val, 'satellite_features': raw[permutation].unsqueeze(0)}
-                        shuffled_out = predict(model, shuffled_val, val_calls, matching=labels, stage=1 if canonical_warmup else args.stage)
+                        shuffled_out = predict(model, shuffled_val, val_calls, matching=labels, stage=args.stage)
                         ablation_records['shuffle'].append(ablation_metrics(shuffled_out))
             original_block.cpu()
             model.train()
