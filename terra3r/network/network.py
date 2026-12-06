@@ -97,8 +97,8 @@ class Terra3RNetwork(nn.Module):
             if matching_calls is not None:
                 matching_calls.append(call_matching)
             if on_refinement is not None and step + 1 in (1, 4, 8, 12, 16):
-                on_refinement(step + 1, z, {'phi': self.alignment_head(sat[0, 0])})
-        return z, {'phi': self.alignment_head(sat[0, 0]), 'matching': matching_calls}
+                on_refinement(step + 1, z, {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0]})
+        return z, {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0], 'matching': matching_calls}
 
     def solve_uav_only(self, x0, pos, calls=16, block=None):
         """Run the original frozen solver without a satellite state."""

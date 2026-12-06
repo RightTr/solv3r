@@ -1,15 +1,18 @@
 """Geometry and satellite alignment losses."""
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from .geometry import geometry_loss
 from .satellite import satellite_loss
 from .matching import matching_loss
+from ..network.canonical import canonicalize_geometry
+from ..network.sah import canonical_teacher_phi
 
 
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_geo=0., lambda_alignment=.2, lambda_matching=.05,
-                 matching_queries=128, matching_heads=4, alignment_weights=None):
+                 matching_queries=128, matching_heads=4, alignment_weights=None, alignment_mode='raw'):
         super().__init__()
         self.lambda_geo = lambda_geo
         self.lambda_alignment = lambda_alignment
@@ -17,6 +20,8 @@ class Terra3RLoss(nn.Module):
         self.matching_queries = matching_queries
         self.matching_heads = matching_heads
         self.alignment_weights = alignment_weights
+        self.alignment_mode = alignment_mode
+        self.teacher = None
 
     def forward(self, outputs, targets, replay=False):
         geo = geometry_loss(outputs, targets)
@@ -24,8 +29,16 @@ class Terra3RLoss(nn.Module):
             return {'total': geo['geo_total'], **geo}
         aligned = {**outputs, 'world_points': outputs['world_points'].detach(),
                    'pose_enc': outputs['pose_enc'].detach()}
-        alignment = satellite_loss(aligned, targets, self.alignment_weights)
+        alignment = satellite_loss(aligned, targets, self.alignment_weights, alignment_mode=self.alignment_mode)
         total = self.lambda_geo * geo['geo_total'] + self.lambda_alignment * alignment['sat_total']
+        if self.teacher is not None:
+            with torch.no_grad():
+                canonical = canonicalize_geometry(aligned['world_points'], aligned['pose_enc'])
+                teacher_phi = self.teacher(outputs['geo_state']['satellite_view'].detach())
+                target = canonical_teacher_phi(teacher_phi, canonical['origin'], canonical['scale'])
+            distill = F.smooth_l1_loss(outputs['geo_state']['phi'].float(), target)
+            total = total + distill
+            alignment['sah_distill'] = distill
         matching = outputs['geo_state'].get('matching')
         if matching is not None:
             with torch.no_grad():

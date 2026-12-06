@@ -43,6 +43,18 @@ def project_to_satellite(points, phi):
     return phi[5].exp() * xy + phi[6:8]
 
 
+def project_canonical_to_satellite(canonical_points, phi):
+    """Project canonical geometry using a directly predicted canonical scale."""
+    return project_to_satellite(canonical_points, phi)
+
+
+def canonical_teacher_phi(phi, origin, scale):
+    """Convert a raw-alignment teacher into equivalent canonical targets."""
+    phi = activate_phi(phi)
+    return torch.cat((phi[:5], (phi[5] + scale.log()).unsqueeze(0),
+                      project_to_satellite(origin, phi)))
+
+
 def satellite_xy_to_uv(xy, bounds):
     bounds = torch.as_tensor(bounds, device=xy.device, dtype=xy.dtype)
     low, high = bounds[:2], bounds[2:]
