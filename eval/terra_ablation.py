@@ -11,7 +11,7 @@ from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
 from terra3r.loss.relative_pose import trajectory_metrics
 from terra3r.network import Terra3RNetwork
-from train.engine import configure_stage, geometry_metrics, move, predict
+from train.train import configure_stage, geometry_metrics, move, predict
 
 
 def main():
