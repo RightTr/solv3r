@@ -25,17 +25,17 @@
     "stage": 1
   },
   "stage1": {
-    "output": "experiments/terra3r_joint_matching_phase1",
+    "output": "experiments/terra3r_canonical_stage1",
     "steps": 15000,
     "frames": 8,
     "lr": 0.0001
   },
   "stage2": {
-    "output": "experiments/terra3r_joint_matching_phase2",
-    "stage1_checkpoint": "experiments/terra3r_joint_matching_phase1/latest.pt",
-    "steps": 15000,
+    "output": "experiments/terra3r_canonical_stage2",
+    "stage1_checkpoint": "experiments/terra3r_canonical_stage1/best.pt",
+    "steps": 3000,
     "frames": 8,
-    "fixed_frames": false,
+    "fixed_frames": true,
     "frame_schedule": [
       {
         "start": 0,
@@ -72,7 +72,7 @@
       }
     ],
     "satellite_lr": 2e-05,
-    "alignment_lr": 0.0001,
+    "alignment_lr": 5e-05,
     "global_lr": 2e-06,
     "uav_frame_lr": 2e-06,
     "delta_lr": 2e-05
@@ -93,5 +93,10 @@
     "lambda_matching": 0.05,
     "matching_queries": 128,
     "matching_heads": 4
+  },
+  "canonical": {
+    "reference_frame": 0,
+    "scale_method": "median_camera_point_distance",
+    "min_scale": 0.0001
   }
 }

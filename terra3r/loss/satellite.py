@@ -37,7 +37,7 @@ def target_points(targets):
     return points, valid & torch.isfinite(points).all(-1)
 
 
-def satellite_loss(outputs, targets, weights=None, delta=0.01, alignment_mode='raw', canonical_options=None):
+def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None):
     """Supervise the current final alignment state once."""
     weights = {'camera_xy': 1., 'point_xy': 1., 'point_3d': .2, **(weights or {})}
     point_3d = zero(outputs)
@@ -50,21 +50,20 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, alignment_mode='r
     gt_camera = gt_pose[:, :3, 3]
     valid_camera = targets.get('camera_mask', torch.ones(camera.shape[0], device=camera.device, dtype=torch.bool)).bool()
     valid_camera = valid_camera & torch.isfinite(camera).all(-1) & torch.isfinite(gt_camera).all(-1)
-    canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {})) if alignment_mode == 'canonical' else None
-    camera_xy = project_to_satellite(canonical['cameras'] if canonical is not None else camera, phi)
+    canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
+    camera_xy = project_to_satellite(canonical['cameras'], phi)
     gt_camera_xy = satellite_xy_to_uv(torch.nan_to_num(gt_camera[:, :2]), bounds)
     camera_loss = masked_mean(F.smooth_l1_loss(camera_xy, gt_camera_xy, reduction='none', beta=delta).mean(-1), valid_camera)
     pred = outputs['world_points'].float()
     valid_points = valid_points & torch.isfinite(pred).all(-1)
-    pred_safe = torch.nan_to_num(canonical['points'] if canonical is not None else pred)
+    pred_safe = torch.nan_to_num(canonical['points'])
     gt_safe = torch.nan_to_num(points_gt)
     pred_xy = project_to_satellite(pred_safe, phi)
     gt_xy = satellite_xy_to_uv(gt_safe[..., :2], bounds)
     point_xy = masked_mean(F.smooth_l1_loss(pred_xy, gt_xy, reduction='none', beta=delta).mean(-1), valid_points)
     if weights['point_3d']:
         span = (bounds[2:] - bounds[:2]).max()
-        height_points = pred_safe if canonical is not None else pred_safe - camera[0]
-        pred_height = (height_points * phi[:3]).sum(-1) * phi[5].exp()
+        pred_height = (pred_safe * phi[:3]).sum(-1) * phi[5].exp()
         gt_height = (gt_safe[..., 2] - gt_pose[0, 2, 3]) / span
         pred_3d = torch.cat((pred_xy, pred_height[..., None]), -1)
         gt_3d = torch.cat((gt_xy, gt_height[..., None]), -1)

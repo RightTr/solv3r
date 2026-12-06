@@ -10,12 +10,12 @@ from PIL import Image
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
 from terra3r.network import Terra3RNetwork
-from train.train import geometry_metrics, move, predict
+from train.engine import configure_stage, geometry_metrics, move, predict
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checkpoint', default='experiments/terra3r_recurrent_alignment/best.pt')
+    parser.add_argument('--checkpoint', default='experiments/terra3r_canonical_stage2/best.pt')
     parser.add_argument('--config', default='train/config/default.json')
     parser.add_argument('--sequence', required=True)
     parser.add_argument('--start-frame', type=int, default=0)
@@ -43,10 +43,14 @@ def main():
     permutation = torch.randperm(len(patches), generator=torch.Generator().manual_seed(42))
     shuffled = patches[permutation].reshape(rows, cols, 3, 14, 14).permute(2, 0, 3, 1, 4).reshape(3, height, width)
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    stage = checkpoint['stage']
     device = torch.device(args.device)
     model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
+    configure_stage(model, stage)
     model.load_state_dict(checkpoint['model'])
-    criterion = Terra3RLoss(**config['loss'])
+    loss_config = {**config['loss'], 'lambda_geo': float(stage == 2),
+                   'canonical_options': config.get('canonical')}
+    criterion = Terra3RLoss(**loss_config)
     results = {}
     refinements = []
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
@@ -58,7 +62,8 @@ def main():
                 return {**geometry_metrics(output, sample), **{k: float(v) for k, v in values.items()}}
             def record(step, output):
                 refinements.append({'joint_call': step, **metrics_for(output)})
-            output = predict(model, sample, steps=args.calls, on_refinement=record if name == 'correct' else None)
+            output = predict(model, sample, steps=args.calls, on_refinement=record if name == 'correct' else None,
+                             stage=stage)
             metrics = metrics_for(output)
             results[name] = metrics
     output = Path(args.out)

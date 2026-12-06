@@ -9,7 +9,7 @@ from .matching import matching_loss
 
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_geo=0., lambda_alignment=.2, lambda_matching=.05,
-                 matching_queries=128, matching_heads=4, alignment_weights=None, alignment_mode='raw',
+                 matching_queries=128, matching_heads=4, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False):
         super().__init__()
         self.lambda_geo = lambda_geo
@@ -18,7 +18,6 @@ class Terra3RLoss(nn.Module):
         self.matching_queries = matching_queries
         self.matching_heads = matching_heads
         self.alignment_weights = alignment_weights
-        self.alignment_mode = alignment_mode
         self.canonical_options = canonical_options
         self.monitor_geometry = monitor_geometry
 
@@ -32,7 +31,7 @@ class Terra3RLoss(nn.Module):
             return {'total': geo['geo_total'], **geo}
         aligned = {**outputs, 'world_points': outputs['world_points'].detach(),
                    'pose_enc': outputs['pose_enc'].detach()}
-        alignment = satellite_loss(aligned, targets, self.alignment_weights, alignment_mode=self.alignment_mode,
+        alignment = satellite_loss(aligned, targets, self.alignment_weights,
                                    canonical_options=self.canonical_options)
         total = self.lambda_geo * geo['geo_total'] + self.lambda_alignment * alignment['sat_total']
         matching = outputs['geo_state'].get('matching')
