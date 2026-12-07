@@ -110,11 +110,11 @@ def training_frames(step, args):
 def prepare_matching(model, sample, criterion):
     grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
     labels = matching_labels(sample, model.patch_size, grid, model.patch_start_idx,
-                             max_queries=criterion.matching_queries)
-    if labels is None:
-        labels = {'sat_indices': None}
-    labels['heads'] = criterion.matching_heads
-    return labels
+                             max_queries=criterion.matching_queries,
+                             overlap_threshold=criterion.matching_overlap_threshold,
+                             min_valid_fraction=criterion.matching_min_valid_fraction,
+                             negative_margin_patches=criterion.matching_negative_margin_patches)
+    return {'labels': labels}
 
 
 class TrainingStep(torch.nn.Module):
@@ -316,7 +316,7 @@ def make_args():
     checkpoint_group = parser.add_mutually_exclusive_group()
     checkpoint_group.add_argument('--resume')
     checkpoint_group.add_argument('--stage1-checkpoint')
-    checkpoint_group.add_argument('--legacy-stage1-checkpoint', help='Initialize Stage 2 from legacy Raw Stage 1 without its alignment head')
+    checkpoint_group.add_argument('--legacy-stage1-checkpoint', help='Initialize from Raw Stage 1 without its alignment head')
     checkpoint_group.add_argument('--init-checkpoint', help='Initialize a new experiment from Stage 2 weights')
     parser.add_argument('--mixed-frames', action='store_true', help='Enable the configured Stage 2 frame schedule')
     parser.add_argument('--satellite-lr', type=float)
@@ -345,8 +345,8 @@ def make_args():
     args.alignment_mode = 'canonical'
     args.canonical_recipe = 'canonical_two_stage_v1'
     args.fixed_frames = not args.mixed_frames
-    if args.stage == 1 and (args.stage1_checkpoint or args.legacy_stage1_checkpoint or args.init_checkpoint):
-        parser.error('Stage 1 starts from pretrained Solv3R, not a Stage 1 checkpoint')
+    if args.stage == 1 and (args.stage1_checkpoint or args.init_checkpoint):
+        parser.error('Stage 1 starts from pretrained Solv3R or a legacy Raw Stage 1 checkpoint')
     if args.stage == 2 and not (args.resume or args.stage1_checkpoint or args.legacy_stage1_checkpoint or args.init_checkpoint):
         parser.error('Stage 2 requires a checkpoint or --resume')
     return args, config
@@ -510,6 +510,9 @@ def main():
                 events[2].record()
         sample = windows[0]
         loss_sums = {key: value.detach() for key, value in losses.items()}
+        if measure:
+            delta_grads = [p.grad.detach().float().norm() for p in model.refiner.qkv_delta.parameters() if p.grad is not None]
+            delta_grad_norm = torch.stack(delta_grads).norm() if delta_grads else torch.zeros((), device=device)
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -528,6 +531,7 @@ def main():
                    'solver_calls': args.solver_calls, 'stage': args.stage, 'frames': frames, 'replay': replay,
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']),
+                   'qkv_delta_grad_norm': float(delta_grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             if not replay:
                 log.update(alignment_metrics(pred, sample, config.get('canonical')))

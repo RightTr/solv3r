@@ -90,15 +90,15 @@ class Terra3RNetwork(nn.Module):
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = sat0
-        matching_calls = [] if matching is not None else None
         for step in range(calls):
-            call_matching = dict(matching, supervise=step + 1 == calls) if matching is not None else None
-            z, sat = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos, stage=stage, matching=call_matching)
-            if matching_calls is not None:
-                matching_calls.append(call_matching)
+            z, sat = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos, stage=stage)
             if on_refinement is not None and step + 1 in (1, 4, 8, 12, 16):
                 on_refinement(step + 1, z, {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0]})
-        return z, {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0], 'matching': matching_calls}
+        geo = {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0]}
+        if matching is not None:
+            geo['matching'] = {'labels': matching['labels'], 'uav_tokens': z[:, self.patch_start_idx:],
+                               'satellite_tokens': sat[:, 1:]}
+        return z, geo
 
     def solve_uav_only(self, x0, pos, calls=16, block=None):
         """Run the original frozen solver without a satellite state."""

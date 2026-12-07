@@ -10,14 +10,17 @@ from .relative_pose import relative_pose_loss
 
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_geo=0., lambda_alignment=.2, lambda_matching=.05,
-                 matching_queries=128, matching_heads=4, alignment_weights=None,
+                 matching_queries=128, matching_overlap_threshold=.1, matching_min_valid_fraction=.5,
+                 matching_negative_margin_patches=3, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False, lambda_relative=.1, relative_translation_weight=1.):
         super().__init__()
         self.lambda_geo = lambda_geo
         self.lambda_alignment = lambda_alignment
         self.lambda_matching = lambda_matching
         self.matching_queries = matching_queries
-        self.matching_heads = matching_heads
+        self.matching_overlap_threshold = matching_overlap_threshold
+        self.matching_min_valid_fraction = matching_min_valid_fraction
+        self.matching_negative_margin_patches = matching_negative_margin_patches
         self.alignment_weights = alignment_weights
         self.canonical_options = canonical_options
         self.monitor_geometry = monitor_geometry
@@ -43,14 +46,7 @@ class Terra3RLoss(nn.Module):
         total = self.lambda_geo * geo['geo_total'] + self.lambda_alignment * alignment['sat_total'] + relative_total
         matching = outputs['geo_state'].get('matching')
         if matching is not None:
-            with torch.no_grad():
-                calls = [matching_loss(call, outputs['geo_state']['phi']) for call in matching[:-1]]
-            final = matching_loss(matching[-1], outputs['geo_state']['phi'])
-            calls.append(final)
-            metrics = dict(final)
-            for index, call in enumerate(calls, 1):
-                for name in ('match_loss', 'match_recall1', 'match_recall3', 'match_su_mass', 'match_queries'):
-                    metrics[f'{name}_call_{index}'] = call[name].detach()
+            metrics = matching_loss(matching, outputs['geo_state']['phi'])
             total = total + self.lambda_matching * metrics['match_loss']
             return {'total': total, **geo, **alignment, **relative, **metrics}
         return {'total': total, **geo, **alignment, **relative}
