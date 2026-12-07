@@ -23,8 +23,8 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates, pos=None):
-        h = self.ls1(self.attn(self.norm1(x), pos=pos))
+    def forward(self, x, gates, pos=None, mask=None):
+        h = self.ls1(self.attn(self.norm1(x), pos=pos, mask=mask))
         x = x + gates[0] * h
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
@@ -70,23 +70,30 @@ class SatelliteMatchingBlock(nn.Module):
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
-    def forward(self, block, z, satellite, satellite_pos):
+    def forward(self, block, z, satellite, satellite_pos, satellite_mask=None):
         dim = z.shape[-1]
-        uav = z.reshape(1, -1, dim)
+        batch = satellite.shape[0]
+        uav = z.reshape(batch, -1, dim)
+        attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite)),
-                                   self.satellite_gates, satellite_pos)
+                                   self.satellite_gates, satellite_pos, attention_mask)
         global_block = block.global_attn
         attn = global_block.attn
         heads, head_dim = attn.num_heads, attn.head_dim
         sat_norm = global_block.norm1(sat)
         uav_norm = global_block.norm1(uav)
-        sat_q = attn.qkv(sat_norm).reshape(1, -1, 3, heads, head_dim)[:, :, 0]
-        uav_kv = attn.qkv(uav_norm).reshape(1, -1, 3, heads, head_dim)[:, :, 1:]
+        sat_q = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 0]
+        uav_kv = attn.qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
         v = uav_kv[:, :, 1].transpose(1, 2)
         h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
-        h = attn.proj(h.transpose(1, 2).reshape(1, -1, dim))
+        h = attn.proj(h.transpose(1, 2).reshape(batch, -1, dim))
         sat = sat + block.g_global[0] * global_block.ls1(h)
         sat = sat + block.g_global[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
-        return block._rescale(block.g_global[2] * sat)
+        sat = block.g_global[2] * sat
+        if satellite_mask is None:
+            return block._rescale(sat)
+        rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)
+        rms = (rms / (satellite_mask.sum(1)[:, None, None] * dim)).clamp_min(1e-12).sqrt()
+        return sat * (block.target_rms[3] / rms).to(sat.dtype)

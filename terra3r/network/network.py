@@ -91,7 +91,7 @@ class Terra3RNetwork(nn.Module):
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = self.refiner(self.block, z, sat0, sat_pos)
-        geo = {'phi': self.alignment_head(sat, sat_pos)}
+        geo = {'phi': self.alignment_head(sat, sat_pos)[0]}
         if matching is not None:
             geo['matching'] = {'labels': matching['labels'], 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
@@ -101,12 +101,16 @@ class Terra3RNetwork(nn.Module):
         """Run the original solver without a satellite state."""
         block = self.block
         z = x0.clone()
-        views, patches, dim = z.shape
+        single = z.ndim == 3
+        if single:
+            z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
+        batch, views, patches, dim = z.shape
         for step in range(calls):
-            uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
+            uav = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
+            uav = uav.reshape(batch, views * patches, dim)
             uav = block.global_attn(uav, block.g_global)
-            z = block._rescale(uav).reshape(views, patches, dim)
-        return z
+            z = block._rescale(uav).reshape(batch, views, patches, dim)
+        return z[0] if single else z
 
     # ------------------------------------------------------------------ outputs
     def decode(self, z, H, W, pos):

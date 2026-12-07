@@ -95,10 +95,37 @@ class TrainingStep(torch.nn.Module):
         self.criterion = criterion
 
     def forward(self, samples, calls):
+        model = self.model
+        inputs = [uav_inputs(model, sample) for sample in samples]
+        features, x0, pos, h, w = zip(*inputs)
+        z = model.solve_uav_only(torch.stack(x0), torch.stack(pos), calls=calls)
+        batch, views, patches, dim = z.shape
+        decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
+        decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
+
+        satellites = [model.encode_satellite(sample['satellite'][None], features=sample['satellite_features'])
+                      for sample in samples]
+        tokens, positions = [], []
+        for satellite in satellites:
+            tokens.append(torch.cat((model.satellite_encoder.view_token[0], satellite['features']), dim=0))
+            grid_h, grid_w = satellite['grid_size']
+            spatial = model.position_getter(1, grid_h, grid_w, z.device)[0] + 1
+            positions.append(torch.cat((spatial.new_zeros(1, 2), spatial), dim=0))
+        lengths = torch.tensor([len(token) for token in tokens], device=z.device)
+        tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
+        positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
+        mask = torch.arange(tokens.shape[1], device=z.device)[None, :] < lengths[:, None]
+        satellite = model.refiner(model.block, z, tokens, positions, mask)
+        phi = model.alignment_head(satellite, positions, mask)
         losses = []
-        for sample in samples:
-            labels = prepare_matching(self.model, sample, self.criterion) if self.criterion.lambda_matching else None
-            pred = predict(self.model, sample, calls, matching=labels)
+        for i, sample in enumerate(samples):
+            labels = prepare_matching(model, sample, self.criterion) if self.criterion.lambda_matching else None
+            geo = {'phi': phi[i]}
+            if labels is not None:
+                geo['matching'] = {'labels': labels['labels'], 'uav_tokens': z[i, :, model.patch_start_idx:],
+                                   'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
+            pred = {key: value[i] for key, value in decoded.items()}
+            pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
             losses.append(self.criterion(pred, sample))
         mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
         return pred, mean
