@@ -6,6 +6,7 @@
   },
   "train": {
     "steps": 15000,
+    "batch_size": 2,
     "frames": 6,
     "stride": 8,
     "image_size": [

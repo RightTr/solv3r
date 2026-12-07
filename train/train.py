@@ -94,10 +94,14 @@ class TrainingStep(torch.nn.Module):
         self.model = model
         self.criterion = criterion
 
-    def forward(self, sample, calls):
-        labels = prepare_matching(self.model, sample, self.criterion) if self.criterion.lambda_matching else None
-        pred = predict(self.model, sample, calls, matching=labels)
-        return pred, self.criterion(pred, sample)
+    def forward(self, samples, calls):
+        losses = []
+        for sample in samples:
+            labels = prepare_matching(self.model, sample, self.criterion) if self.criterion.lambda_matching else None
+            pred = predict(self.model, sample, calls, matching=labels)
+            losses.append(self.criterion(pred, sample))
+        mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
+        return pred, mean
 
 
 def window_batch(samples):
@@ -175,6 +179,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
+    if old_args.get('batch_size', 1) != args.batch_size:
+        raise ValueError('Resume requires the same per-GPU batch size')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -206,6 +212,7 @@ def make_args():
     parser.add_argument('--checkpoint')
     parser.add_argument('--output')
     parser.add_argument('--steps', type=int)
+    parser.add_argument('--batch-size', type=int)
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--stride', type=int)
@@ -309,7 +316,7 @@ def main():
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches)
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
-    loader = DataLoader(dataset, batch_size=1, sampler=sampler,
+    loader = DataLoader(dataset, batch_size=args.batch_size, sampler=sampler,
                         collate_fn=window_batch, drop_last=True, **loader_options)
     epoch, offset = divmod(start, len(loader))
     sampler.set_epoch(epoch)
@@ -336,30 +343,33 @@ def main():
                                  (step + 1) % args.validate_every == 0 or step + 1 == args.steps)
         data_start = time.monotonic()
         frames = args.frames
-        sample = next_window()[0]
+        samples = next_window()
         data_time_ms = (time.monotonic() - data_start) * 1000
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
-                             'satellite_features': feature_cache.key(sample, 'satellite')}
-            sample = move(sample, device)
-            sample['world_points'], sample['point_mask'] = target_points(sample)
-            for key, path in feature_paths.items():
-                cached = feature_cache.get(path, device)
-                cache_lookups += 1
-                cache_hits += int(cached is not None)
-                if cached is None:
-                    with torch.no_grad():
-                        if key == 'uav_features':
-                            cached = model.encode_images(sample['rgb'])
-                        else:
-                            encoder = model.satellite_encoder
-                            cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-                    feature_cache.put(path, cached)
-                sample[key] = cached
+            prepared = []
+            for sample in samples:
+                feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
+                                 'satellite_features': feature_cache.key(sample, 'satellite')}
+                sample = move(sample, device)
+                sample['world_points'], sample['point_mask'] = target_points(sample)
+                for key, path in feature_paths.items():
+                    cached = feature_cache.get(path, device)
+                    cache_lookups += 1
+                    cache_hits += int(cached is not None)
+                    if cached is None:
+                        with torch.no_grad():
+                            if key == 'uav_features':
+                                cached = model.encode_images(sample['rgb'])
+                            else:
+                                encoder = model.satellite_encoder
+                                cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+                        feature_cache.put(path, cached)
+                    sample[key] = cached
+                prepared.append(sample)
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            pred, losses = training_step(sample, args.solver_calls)
+            pred, losses = training_step(prepared, args.solver_calls)
             if measure:
                 events[1].record()
             losses['total'].backward()
@@ -373,7 +383,7 @@ def main():
             events[3].record()
             events[3].synchronize()
             now = time.monotonic()
-            throughput = (step + 1 - last_log_step) * world_size / (now - last_log_time)
+            throughput = (step + 1 - last_log_step) * world_size * len(prepared) / (now - last_log_time)
             last_log_time, last_log_step = now, step + 1
             log = {**{key: float(value) for key, value in loss_sums.items()},
                    'windows_per_second': throughput, 'data_time_ms': data_time_ms,
@@ -381,7 +391,7 @@ def main():
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
-                   'solver_calls': args.solver_calls, 'frames': frames,
+                   'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
