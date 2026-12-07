@@ -33,7 +33,7 @@
   "stage2": {
     "output": "experiments/terra3r_canonical_stage2",
     "stage1_checkpoint": "experiments/terra3r_canonical_stage1/best.pt",
-    "steps": 3000,
+    "steps": 30000,
     "frames": 8,
     "fixed_frames": true,
     "frame_schedule": [

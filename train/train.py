@@ -228,15 +228,16 @@ def configure_stage(model, stage):
     model.requires_grad_(False)
     model.refiner.qkv_delta.requires_grad_(True)
     model.alignment_head.requires_grad_(True)
+    model.refiner.separate_satellite_frame(model.block)
+    model.satellite_encoder.position_projection.requires_grad_(True)
     if stage == 2:
-        model.refiner.separate_satellite_frame(model.block)
+        model.block.inj.requires_grad_(True)
         model.block.frame_attn.requires_grad_(True)
         model.block.global_attn.requires_grad_(True)
         model.block.g_global.requires_grad_(True)
         model.refiner.satellite_inj.requires_grad_(True)
         model.refiner.satellite_gates.requires_grad_(True)
         model.satellite_encoder.output_projection.requires_grad_(True)
-        model.satellite_encoder.position_projection.requires_grad_(True)
         model.satellite_encoder.view_token.requires_grad_(True)
 
 
@@ -268,11 +269,12 @@ def prepare_model(model, args):
     weights = dict(state['model'])
     if legacy:
         weights = {key: value for key, value in weights.items() if not key.startswith('alignment_head.')}
-    # A separate Stage 2 satellite frame starts from the loaded UAV frame.
+    # Older Stage 1 checkpoints shared the UAV frame; new ones have their own trained frame.
+    has_satellite_frame = any(key.startswith('refiner.satellite_frame.') for key in weights)
     for key, value in model.state_dict().items():
         if legacy and key.startswith('alignment_head.'):
             weights[key] = value
-        elif key.startswith('refiner.satellite_frame.'):
+        elif not has_satellite_frame and key.startswith('refiner.satellite_frame.'):
             source = 'block.frame_attn.' + key[len('refiner.satellite_frame.'):]
             weights[key] = weights[source].clone()
     model.load_state_dict(weights, strict=True)
@@ -409,7 +411,8 @@ def main():
             {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
             {'params': list(model.block.global_attn.parameters()) + [model.block.g_global],
              'lr': args.global_lr, 'name': 'global'},
-            {'params': list(model.block.frame_attn.parameters()), 'lr': args.uav_frame_lr, 'name': 'uav_frame'},
+            {'params': list(model.block.frame_attn.parameters()) + list(model.block.inj.parameters()),
+             'lr': args.uav_frame_lr, 'name': 'uav_frame'},
         ]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
     def schedule(step):
