@@ -29,6 +29,18 @@ class Terra3RNetwork(nn.Module):
     camera_head  pose encoding from the camera token          /
     """
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        cross_prefix = prefix + 'refiner.cross_attention.'
+        if not any(key.startswith(cross_prefix) for key in state_dict):
+            for key in self.refiner.cross_attention.state_dict():
+                source = prefix + 'block.global_attn.' + key
+                if source in state_dict:
+                    state_dict[cross_prefix + key] = state_dict[source]
+            source = prefix + 'block.g_global'
+            if source in state_dict:
+                state_dict[prefix + 'refiner.cross_gates'] = state_dict[source]
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8):
         super().__init__()
@@ -83,14 +95,15 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, matching=None):
+    def solve(self, x0, pos, satellite, calls=16, matching=None, previous_view=None):
         """Update UAV and satellite states together on each solver call."""
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls)
-        geo = {'phi': self.alignment_head(sat, sat_pos)[0]}
+        z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls, previous_view=previous_view)
+        phi, view = self.alignment_head(sat, sat_pos, return_view=True)
+        geo = {'phi': phi[0], 'alignment_view': view[0]}
         if matching is not None:
             geo['matching'] = {'labels': matching['labels'], 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
@@ -100,8 +113,9 @@ class Terra3RNetwork(nn.Module):
         """Run the original solver without a satellite state."""
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
-    def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16):
+    def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16, previous_view=None):
         block = self.block
+        modulation = None if previous_view is None else self.refiner.prior_encoder(previous_view.reshape(-1, self.embed_dim))
         z = x0.clone()
         single = z.ndim == 3
         if single:
@@ -113,7 +127,7 @@ class Terra3RNetwork(nn.Module):
             uav = block.global_attn(uav, block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
             if satellite is not None:
-                satellite = self.refiner(block, z, satellite, satellite_pos, satellite_mask)
+                satellite = self.refiner(block, z, satellite, satellite_pos, satellite_mask, modulation)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs

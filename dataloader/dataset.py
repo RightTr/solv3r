@@ -30,3 +30,20 @@ class TerraDataset(Dataset):
         sample['satellite_bounds'] = torch.stack((xmin + left * dx, ymax - (bottom - 1) * dy,
                                                    xmin + (right - 1) * dx, ymax - top * dy))
         return sample
+
+
+class AdjacentWindows(Dataset):
+    """Consecutive indexed windows belonging to the same sequence."""
+    def __init__(self, dataset, stride):
+        self.dataset = dataset
+        entries = dataset.dataset.index
+        self.pairs = [(i - 1, i) for i in range(1, len(entries))
+                      if entries[i - 1][0] == entries[i][0]
+                      and entries[i][1][0] - entries[i - 1][1][0] == stride]
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def __getitem__(self, index):
+        previous, current = self.pairs[index]
+        return self.dataset[previous], self.dataset[current]

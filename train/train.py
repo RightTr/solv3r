@@ -64,7 +64,7 @@ def uav_inputs(model, sample):
     return features, x0, pos, h, w
 
 
-def predict(model, sample, steps=16, matching=None):
+def predict(model, sample, steps=16, matching=None, previous_view=None):
     """Run UAV geometry and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
@@ -73,7 +73,7 @@ def predict(model, sample, steps=16, matching=None):
             encoder = model.satellite_encoder
             sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
-    z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching)
+    z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching, previous_view=previous_view)
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
 
@@ -94,7 +94,14 @@ class TrainingStep(torch.nn.Module):
         self.model = model
         self.criterion = criterion
 
-    def forward(self, samples, calls):
+    def forward(self, pairs, calls):
+        previous, samples = zip(*pairs)
+        with torch.no_grad():
+            _, _, prior = self.run_windows(previous, calls, compute_loss=False)
+        pred, losses, _ = self.run_windows(samples, calls, previous_view=prior)
+        return pred, losses
+
+    def run_windows(self, samples, calls, previous_view=None, compute_loss=True):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
         features, x0, pos, h, w = zip(*inputs)
@@ -110,11 +117,14 @@ class TrainingStep(torch.nn.Module):
         tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
         positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
         mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
-        z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls=calls)
-        batch, views, patches, dim = z.shape
+        z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
+                                              calls=calls, previous_view=previous_view)
+        phi, view = model.alignment_head(satellite, positions, mask, return_view=True)
+        if not compute_loss:
+            return None, None, view
+        batch, views = z.shape[:2]
         decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
         decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
-        phi = model.alignment_head(satellite, positions, mask)
         losses = []
         for i, sample in enumerate(samples):
             labels = prepare_matching(model, sample, self.criterion) if self.criterion.lambda_matching else None
@@ -126,7 +136,7 @@ class TrainingStep(torch.nn.Module):
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
             losses.append(self.criterion(pred, sample))
         mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
-        return pred, mean
+        return pred, mean, view
 
 
 def window_batch(samples):
@@ -273,6 +283,7 @@ def main():
     if not args.resume and output.exists() and any(output.iterdir()):
         raise ValueError(f'Canonical output directory is not empty: {output}; choose a new --output or use --resume')
     from dataloader import TerraDataset
+    from dataloader.dataset import AdjacentWindows
     world_size = int(os.environ['WORLD_SIZE'])
     rank = int(os.environ['RANK'])
     local_rank = int(os.environ['LOCAL_RANK'])
@@ -312,7 +323,10 @@ def main():
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
+        {'params': list(model.refiner.cross_attention.parameters()) + [model.refiner.cross_gates],
+         'lr': args.satellite_lr, 'name': 'satellite_cross'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
+                   list(model.refiner.prior_encoder.parameters()) +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
@@ -340,6 +354,7 @@ def main():
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches)
+    dataset = AdjacentWindows(dataset, args.stride)
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
     loader = DataLoader(dataset, batch_size=args.batch_size, sampler=sampler,
                         collate_fn=window_batch, drop_last=True, **loader_options)
@@ -372,29 +387,34 @@ def main():
         data_time_ms = (time.monotonic() - data_start) * 1000
         with torch.autocast('cuda', dtype=torch.bfloat16):
             prepared = []
-            for sample in samples:
-                feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
-                                 'satellite_features': feature_cache.key(sample, 'satellite')}
-                sample = move(sample, device)
-                sample['world_points'], sample['point_mask'] = target_points(sample)
-                for key, path in feature_paths.items():
-                    cached = feature_cache.get(path, device)
-                    cache_lookups += 1
-                    cache_hits += int(cached is not None)
-                    if cached is None:
-                        with torch.no_grad():
-                            if key == 'uav_features':
-                                cached = model.encode_images(sample['rgb'])
-                            else:
-                                encoder = model.satellite_encoder
-                                cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-                        feature_cache.put(path, cached)
-                    sample[key] = cached
-                prepared.append(sample)
+            for pair in samples:
+                pair_prepared = []
+                for index, sample in enumerate(pair):
+                    feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
+                                     'satellite_features': feature_cache.key(sample, 'satellite')}
+                    sample = move(sample, device)
+                    if index == 1:
+                        sample['world_points'], sample['point_mask'] = target_points(sample)
+                    for key, path in feature_paths.items():
+                        cached = feature_cache.get(path, device)
+                        cache_lookups += 1
+                        cache_hits += int(cached is not None)
+                        if cached is None:
+                            with torch.no_grad():
+                                if key == 'uav_features':
+                                    cached = model.encode_images(sample['rgb'])
+                                else:
+                                    encoder = model.satellite_encoder
+                                    cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+                            feature_cache.put(path, cached)
+                        sample[key] = cached
+                    pair_prepared.append(sample)
+                prepared.append(pair_prepared)
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
             pred, losses = training_step(prepared, args.solver_calls)
+            sample = prepared[-1][-1]
             if measure:
                 events[1].record()
             losses['total'].backward()
@@ -436,7 +456,12 @@ def main():
                 continue
             model.eval()
             records = []
+            streaming_records = []
+            streaming_baseline_records = []
             ablation_records = {'correct': [], 'wrong': [], 'shuffle': []}
+            val_base = val_set.dataset if isinstance(val_set, torch.utils.data.Subset) else val_set
+            val_indices = val_set.indices if isinstance(val_set, torch.utils.data.Subset) else range(len(val_set))
+            entries = val_base.dataset.index
             with torch.no_grad():
                 for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
                     val = move(val, device)
@@ -451,6 +476,20 @@ def main():
                         values.update(trajectory_metrics(out, val, args.canonical_options))
                         values.update(alignment_metrics(out, val, config.get('canonical')))
                         records.append(values)
+                        source_index = val_indices[val_index]
+                        if (source_index > 0 and entries[source_index - 1][0] == entries[source_index][0]
+                                and entries[source_index][1][0] - entries[source_index - 1][1][0] == args.val_stride):
+                            streaming_baseline_records.append(values)
+                            previous = move(val_base[source_index - 1], device)
+                            previous_out = predict(model, previous, val_calls)
+                            stream_val = {**val, 'uav_features': out['uav_features'],
+                                          'satellite_features': out['satellite_features'].unsqueeze(0)}
+                            stream_out = predict(model, stream_val, val_calls, matching=labels,
+                                                 previous_view=previous_out['geo_state']['alignment_view'])
+                            stream_losses = criterion(stream_out, val)
+                            stream_values = {key: float(value) for key, value in stream_losses.items()}
+                            stream_values.update(alignment_metrics(stream_out, val, config.get('canonical')))
+                            streaming_records.append(stream_values)
                         # Compare all three runs to the original window's ground truth.
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
@@ -494,10 +533,16 @@ def main():
                                          'conditions': ablations}) + '\n')
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
+            streaming = {'windows': len(streaming_records), **average_metrics(streaming_records)}
+            streaming_baseline = {'windows': len(streaming_baseline_records), **average_metrics(streaming_baseline_records)}
+            with (output / 'train.log').open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps({'split': 'validation_streaming', 'step': step + 1,
+                                         **streaming, 'offline_same_windows': streaming_baseline}) + '\n')
             (val_dir / f'step_{step + 1:06d}.json').write_text(
                 json.dumps({'step': step + 1, 'results': validation_results,
-                            'satellite_ablation': ablations}, indent=2) + '\n')
-            score = metrics['total'] if records else None
+                            'satellite_ablation': ablations, 'streaming': streaming,
+                            'offline_same_windows': streaming_baseline}, indent=2) + '\n')
+            score = streaming.get('total')
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score

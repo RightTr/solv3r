@@ -30,7 +30,7 @@ class SatelliteAlignmentHead(nn.Module):
         with torch.no_grad():
             self.gates.copy_(satellite_gates)
 
-    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None):
+    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None, return_view=False):
         block = self.frame_attention
         attn = block.attn
         batch, count, channels = satellite_tokens.shape
@@ -49,7 +49,9 @@ class SatelliteAlignmentHead(nn.Module):
         view = satellite_tokens[:, :1] + self.gates[0] * block.ls1(view)
         view = view + self.gates[1] * block.ls2(block.mlp(block.norm2(view)))
         view = self.gates[2] * view
-        return activate_phi(self.phi0 + self.readout(self.norm(view[:, 0])).float())
+        view = view[:, 0]
+        phi = activate_phi(self.phi0 + self.readout(self.norm(view)).float())
+        return (phi, view) if return_view else phi
 
 
 def satellite_axes(phi):

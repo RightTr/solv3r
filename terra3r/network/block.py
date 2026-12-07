@@ -11,6 +11,24 @@ from copy import deepcopy
 from .layers import Attention, LayerScale, Mlp
 
 
+class AlignmentPriorEncoder(nn.Module):
+    def __init__(self, dim, hidden=256):
+        super().__init__()
+        self.prior_proj = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden))
+        self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, 2 * dim))
+        nn.init.zeros_(self.modulation[-1].weight)
+        nn.init.zeros_(self.modulation[-1].bias)
+
+    def forward(self, previous_view):
+        return self.modulation(self.prior_proj(previous_view.float())).chunk(2, dim=-1)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if not any(key.startswith(prefix) for key in state_dict):
+            for key, value in self.state_dict().items():
+                state_dict[prefix + key] = value
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
 class GatedAttentionBlock(nn.Module):
     """Pre-norm attention + MLP with constant gates (3, C): attention residual, MLP residual, output carry."""
 
@@ -63,25 +81,34 @@ class SatelliteMatchingBlock(nn.Module):
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
+        self.cross_attention = deepcopy(block.global_attn).requires_grad_(True)
+        self.cross_gates = nn.Parameter(block.g_global.detach().clone())
+        self.prior_encoder = AlignmentPriorEncoder(block.inj.in_features)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
+        self.cross_attention.load_state_dict(block.global_attn.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
+            self.cross_gates.copy_(block.g_global)
 
-    def forward(self, block, z, satellite, satellite_pos, satellite_mask=None):
+    def forward(self, block, z, satellite, satellite_pos, satellite_mask=None, modulation=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite)),
                                    self.satellite_gates, satellite_pos, attention_mask)
-        global_block = block.global_attn
+        global_block = self.cross_attention
         attn = global_block.attn
         heads, head_dim = attn.num_heads, attn.head_dim
         sat_norm = global_block.norm1(sat)
         uav_norm = global_block.norm1(uav)
+        if modulation is not None:
+            scale, shift = modulation
+            view = sat_norm[:, :1] * (1 + scale[:, None].to(sat_norm.dtype)) + shift[:, None].to(sat_norm.dtype)
+            sat_norm = torch.cat((view, sat_norm[:, 1:]), dim=1)
         sat_q = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 0]
         uav_kv = attn.qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
         q = attn.q_norm(sat_q.transpose(1, 2))
@@ -89,9 +116,9 @@ class SatelliteMatchingBlock(nn.Module):
         v = uav_kv[:, :, 1].transpose(1, 2)
         h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
         h = attn.proj(h.transpose(1, 2).reshape(batch, -1, dim))
-        sat = sat + block.g_global[0] * global_block.ls1(h)
-        sat = sat + block.g_global[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
-        sat = block.g_global[2] * sat
+        sat = sat + self.cross_gates[0] * global_block.ls1(h)
+        sat = sat + self.cross_gates[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
+        sat = self.cross_gates[2] * sat
         if satellite_mask is None:
             return block._rescale(sat)
         rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)
