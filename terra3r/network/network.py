@@ -23,7 +23,7 @@ class Terra3RNetwork(nn.Module):
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
     block        the UAV Solv3R block
-    refiner      satellite matching against the final UAV state
+    refiner      satellite matching after each UAV solver call
     ray_head     dense rays (direction, origin) per pixel     \
     depth_head   dense depth and its confidence per pixel      } output heads (from DVLT)
     camera_head  pose encoding from the camera token          /
@@ -84,13 +84,12 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     def solve(self, x0, pos, satellite, calls=16, matching=None):
-        """Run UAV geometry, then satellite-to-UAV cross attention once."""
-        z = self.solve_uav_only(x0, pos, calls=calls)
+        """Update UAV and satellite states together on each solver call."""
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
-        sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
+        sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        sat = self.refiner(self.block, z, sat0, sat_pos)
+        z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls)
         geo = {'phi': self.alignment_head(sat, sat_pos)[0]}
         if matching is not None:
             geo['matching'] = {'labels': matching['labels'], 'uav_tokens': z[:, self.patch_start_idx:],
@@ -99,6 +98,9 @@ class Terra3RNetwork(nn.Module):
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""
+        return self.solve_iterations(x0, pos, calls=calls)[0]
+
+    def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16):
         block = self.block
         z = x0.clone()
         single = z.ndim == 3
@@ -110,7 +112,9 @@ class Terra3RNetwork(nn.Module):
             uav = uav.reshape(batch, views * patches, dim)
             uav = block.global_attn(uav, block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
-        return z[0] if single else z
+            if satellite is not None:
+                satellite = self.refiner(block, z, satellite, satellite_pos, satellite_mask)
+        return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs
     def decode(self, z, H, W, pos):

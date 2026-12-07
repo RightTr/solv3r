@@ -21,7 +21,7 @@
     "num_workers": 4,
     "log_every": 25,
     "feature_cache": "experiments/feature_cache",
-    "solver_calls": 6,
+    "solver_calls": 16,
     "crop_jitter_patches": 8,
     "output": "experiments/terra3r_geometry_satellite_joint",
     "satellite_lr": 2e-05,

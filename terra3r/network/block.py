@@ -57,7 +57,7 @@ class SolverBlock(nn.Module):
 
 
 class SatelliteMatchingBlock(nn.Module):
-    """Read the final UAV state with a separate satellite cross-attention."""
+    """Update the satellite state by reading the current UAV state."""
     def __init__(self, block):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)

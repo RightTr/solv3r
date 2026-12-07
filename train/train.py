@@ -98,24 +98,22 @@ class TrainingStep(torch.nn.Module):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
         features, x0, pos, h, w = zip(*inputs)
-        z = model.solve_uav_only(torch.stack(x0), torch.stack(pos), calls=calls)
-        batch, views, patches, dim = z.shape
-        decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
-        decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
-
         satellites = [model.encode_satellite(sample['satellite'][None], features=sample['satellite_features'])
                       for sample in samples]
         tokens, positions = [], []
         for satellite in satellites:
             tokens.append(torch.cat((model.satellite_encoder.view_token[0], satellite['features']), dim=0))
             grid_h, grid_w = satellite['grid_size']
-            spatial = model.position_getter(1, grid_h, grid_w, z.device)[0] + 1
+            spatial = model.position_getter(1, grid_h, grid_w, x0[0].device)[0] + 1
             positions.append(torch.cat((spatial.new_zeros(1, 2), spatial), dim=0))
-        lengths = torch.tensor([len(token) for token in tokens], device=z.device)
+        lengths = torch.tensor([len(token) for token in tokens], device=x0[0].device)
         tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
         positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
-        mask = torch.arange(tokens.shape[1], device=z.device)[None, :] < lengths[:, None]
-        satellite = model.refiner(model.block, z, tokens, positions, mask)
+        mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
+        z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls=calls)
+        batch, views, patches, dim = z.shape
+        decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
+        decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
         phi = model.alignment_head(satellite, positions, mask)
         losses = []
         for i, sample in enumerate(samples):
