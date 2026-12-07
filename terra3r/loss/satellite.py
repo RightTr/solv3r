@@ -13,7 +13,10 @@ import torch.nn.functional as F
 from ..network.sah import activate_phi, project_to_satellite, satellite_xy_to_uv
 from ..network.cameras import pose_enc_to_extri_intri
 from ..network.canonical import canonicalize_geometry
-from .geometry import masked_mean, zero
+
+def masked_mean(values, mask):
+    mask = mask.bool() & torch.isfinite(values)
+    return torch.where(mask, values, torch.zeros_like(values)).sum() / mask.sum().clamp_min(1)
 
 
 def target_points(targets):
@@ -40,7 +43,7 @@ def target_points(targets):
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None):
     """Supervise the current final alignment state once."""
     weights = {'camera_xy': 1., 'point_xy': 1., 'point_3d': .2, **(weights or {})}
-    point_3d = zero(outputs)
+    point_3d = outputs['depth'].float().sum() * 0
     phi = activate_phi(outputs['geo_state']['phi'])
     points_gt, valid_points = target_points(targets)
     pred_pose = pose_enc_to_extri_intri(outputs['pose_enc'].float())[0]

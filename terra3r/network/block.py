@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from copy import deepcopy
 
@@ -22,9 +23,8 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates, pos=None, uav_tokens=None, delta=None, masked=False, matching=None):
-        h = self.ls1(self.attn(self.norm1(x), pos=pos, uav_tokens=uav_tokens,
-                               delta=delta, masked=masked, matching=matching))
+    def forward(self, x, gates, pos=None):
+        h = self.ls1(self.attn(self.norm1(x), pos=pos))
         x = x + gates[0] * h
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
@@ -56,33 +56,42 @@ class SolverBlock(nn.Module):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
 
-class JointSolverBlock(nn.Module):
-    """Satellite frame followed by the original shared global attention."""
+class SatelliteMatchingBlock(nn.Module):
+    """Read the final UAV state with a separate satellite cross-attention."""
     def __init__(self, block):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
-        self.satellite_frame = None
-        self.qkv_delta = QKVDelta(block.g_global.shape[-1])
-
-    def separate_satellite_frame(self, block):
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
+        self.qkv_delta = QKVDelta(block.g_global.shape[-1])
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
+        self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
-    def forward(self, block, z, x0, pos, satellite, satellite0, satellite_pos,
-                stage=1, matching=None):
-        views, patches, dim = z.shape
-        uav = block._frame(z, x0, pos).reshape(1, views * patches, dim)
-        satellite_frame = block.frame_attn if self.satellite_frame is None else self.satellite_frame
-        sat = satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
-                              self.satellite_gates, satellite_pos)
-        joint = torch.cat((uav, sat), dim=1)
-        n = views * patches
-        joint = block.global_attn(joint, block.g_global, uav_tokens=n, delta=self.qkv_delta,
-                                  masked=stage == 1, matching=matching)
-        uav, sat = joint.split((n, sat.shape[1]), dim=1)
-        return block._rescale(uav).reshape(views, patches, dim), block._rescale(sat)
+    def forward(self, block, z, satellite, satellite_pos):
+        dim = z.shape[-1]
+        uav = z.reshape(1, -1, dim)
+        sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite)),
+                                   self.satellite_gates, satellite_pos)
+        global_block = block.global_attn
+        attn = global_block.attn
+        heads, head_dim = attn.num_heads, attn.head_dim
+        sat_norm = global_block.norm1(sat)
+        uav_norm = global_block.norm1(uav)
+        sat_q = attn.qkv(sat_norm).reshape(1, -1, 3, heads, head_dim)[:, :, 0]
+        uav_kv = attn.qkv(uav_norm).reshape(1, -1, 3, heads, head_dim)[:, :, 1:]
+        dq = self.qkv_delta.query(sat_norm[:, 1:]).reshape(1, -1, heads, head_dim)
+        sat_q = torch.cat((sat_q[:, :1], sat_q[:, 1:] + dq), dim=1)
+        dkv = self.qkv_delta.key_value(uav_norm).reshape(1, -1, 2, heads, head_dim)
+        uav_kv = uav_kv + dkv
+        q = attn.q_norm(sat_q.transpose(1, 2))
+        k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
+        v = uav_kv[:, :, 1].transpose(1, 2)
+        h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
+        h = attn.proj(h.transpose(1, 2).reshape(1, -1, dim))
+        sat = sat + block.g_global[0] * global_block.ls1(h)
+        sat = sat + block.g_global[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
+        return block._rescale(block.g_global[2] * sat)

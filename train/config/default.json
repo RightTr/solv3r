@@ -6,7 +6,7 @@
   },
   "train": {
     "steps": 15000,
-    "frames": 8,
+    "frames": 6,
     "stride": 8,
     "image_size": [
       252,
@@ -22,59 +22,9 @@
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 8,
-    "stage": 1
-  },
-  "stage1": {
-    "output": "experiments/terra3r_canonical_stage1",
-    "steps": 15000,
-    "frames": 8,
-    "lr": 0.0001
-  },
-  "stage2": {
-    "output": "experiments/terra3r_canonical_stage2",
-    "stage1_checkpoint": "experiments/terra3r_canonical_stage1/best.pt",
-    "steps": 30000,
-    "frames": 8,
-    "fixed_frames": true,
-    "frame_schedule": [
-      {
-        "start": 0,
-        "frames": [
-          8
-        ],
-        "probabilities": [
-          1.0
-        ]
-      },
-      {
-        "start": 3000,
-        "frames": [
-          8,
-          12
-        ],
-        "probabilities": [
-          0.7,
-          0.3
-        ]
-      },
-      {
-        "start": 8000,
-        "frames": [
-          8,
-          12,
-          16
-        ],
-        "probabilities": [
-          0.5,
-          0.3,
-          0.2
-        ]
-      }
-    ],
+    "output": "experiments/terra3r_satellite_alignment",
     "satellite_lr": 2e-05,
     "alignment_lr": 5e-05,
-    "global_lr": 2e-06,
-    "uav_frame_lr": 2e-06,
     "delta_lr": 2e-05
   },
   "validation": {
@@ -83,7 +33,6 @@
     "val_max_windows": 36
   },
   "loss": {
-    "lambda_geo": 0.0,
     "lambda_alignment": 0.2,
     "alignment_weights": {
       "camera_xy": 1.0,
@@ -94,9 +43,7 @@
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,
-    "matching_negative_margin_patches": 3,
-    "lambda_relative": 0.1,
-    "relative_translation_weight": 1.0
+    "matching_negative_margin_patches": 3
   },
   "canonical": {
     "reference_frame": 0,

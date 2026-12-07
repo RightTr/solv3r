@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock, JointSolverBlock
+from .block import SolverBlock, SatelliteMatchingBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
@@ -23,7 +23,7 @@ class Terra3RNetwork(nn.Module):
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
     block        the frozen UAV Solv3R block
-    refiner      the three-stage UAV-satellite solver, shared across solver calls
+    refiner      satellite matching against the final UAV state
     ray_head     dense rays (direction, origin) per pixel     \
     depth_head   dense depth and its confidence per pixel      } output heads (frozen, from DVLT)
     camera_head  pose encoding from the camera token          /
@@ -43,7 +43,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = JointSolverBlock(self.block)
+        self.refiner = SatelliteMatchingBlock(self.block)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -82,27 +82,24 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, on_refinement=None, matching=None, stage=1):
-        """Run the masked Stage 1 or fully joint Stage 2 solver."""
-        z = x0.clone()
+    def solve(self, x0, pos, satellite, calls=16, matching=None):
+        """Run frozen UAV geometry, then satellite-to-UAV cross attention once."""
+        with torch.no_grad():
+            z = self.solve_uav_only(x0, pos, calls=calls)
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        sat = sat0
-        for step in range(calls):
-            z, sat = self.refiner(self.block, z, x0, pos, sat, sat0, sat_pos, stage=stage)
-            if on_refinement is not None and step + 1 in (1, 4, 8, 12, 16):
-                on_refinement(step + 1, z, {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0]})
+        sat = self.refiner(self.block, z, sat0, sat_pos)
         geo = {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0]}
         if matching is not None:
             geo['matching'] = {'labels': matching['labels'], 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
         return z, geo
 
-    def solve_uav_only(self, x0, pos, calls=16, block=None):
+    def solve_uav_only(self, x0, pos, calls=16):
         """Run the original frozen solver without a satellite state."""
-        block = self.block if block is None else block
+        block = self.block
         z = x0.clone()
         views, patches, dim = z.shape
         for step in range(calls):

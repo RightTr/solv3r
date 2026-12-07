@@ -43,11 +43,6 @@ def project_to_satellite(points, phi):
     return phi[5].exp() * xy + phi[6:8]
 
 
-def project_canonical_to_satellite(canonical_points, phi):
-    """Project canonical geometry using a directly predicted canonical scale."""
-    return project_to_satellite(canonical_points, phi)
-
-
 def satellite_xy_to_uv(xy, bounds):
     bounds = torch.as_tensor(bounds, device=xy.device, dtype=xy.dtype)
     low, high = bounds[:2], bounds[2:]

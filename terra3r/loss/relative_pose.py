@@ -1,4 +1,4 @@
-"""All-pairs camera-relative pose supervision in per-window canonical units."""
+"""Camera trajectory metrics in per-window canonical units."""
 import math
 import torch
 
@@ -72,20 +72,6 @@ def _pairs(pred, gt, mask, pred_scale, gt_scale):
     n = mask.shape[0]
     pairs = mask[:, None] & mask[None, :] & ~torch.eye(n, device=mask.device, dtype=torch.bool)
     return angle, trans - gt_trans, pairs
-
-
-@torch.autocast(device_type='cuda', enabled=False)
-@torch.autocast(device_type='cpu', enabled=False)
-def relative_pose_loss(outputs, targets, canonical_options=None, translation_weight=1.0):
-    zero = torch.nan_to_num(outputs['pose_enc'].float()).sum() * 0.
-    prepared = _poses_and_scales(outputs, targets, canonical_options)
-    if prepared is None:
-        return {'rel_total': zero, 'rel_rotation': zero, 'rel_translation': zero}
-    angle, delta, pairs = _pairs(*prepared)
-    rotation = angle[pairs].mean()
-    translation = delta[pairs].abs().mean()
-    return {'rel_total': rotation + translation_weight * translation,
-            'rel_rotation': rotation, 'rel_translation': translation}
 
 
 @torch.no_grad()
