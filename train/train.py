@@ -97,8 +97,7 @@ class TrainingStep(torch.nn.Module):
         self.model = model
         self.criterion = criterion
 
-    def forward(self, windows, calls):
-        sample = windows[0]
+    def forward(self, sample, calls):
         labels = prepare_matching(self.model, sample, self.criterion) if self.criterion.lambda_matching else None
         pred = predict(self.model, sample, calls, matching=labels)
         return pred, self.criterion(pred, sample)
@@ -331,39 +330,35 @@ def main():
                                  (step + 1) % args.validate_every == 0 or step + 1 == args.steps)
         data_start = time.monotonic()
         frames = args.frames
-        samples = next_window()
+        sample = next_window()[0]
         data_time_ms = (time.monotonic() - data_start) * 1000
-        windows = []
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            for sample in samples:
-                feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
-                                 'satellite_features': feature_cache.key(sample, 'satellite')}
-                sample = move(sample, device)
-                sample['world_points'], sample['point_mask'] = target_points(sample)
-                for key, path in feature_paths.items():
-                    cached = feature_cache.get(path, device)
-                    cache_lookups += 1
-                    cache_hits += int(cached is not None)
-                    if cached is None:
-                        with torch.no_grad():
-                            if key == 'uav_features':
-                                cached = model.encode_images(sample['rgb'])
-                            else:
-                                encoder = model.satellite_encoder
-                                cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-                        feature_cache.put(path, cached)
-                    sample[key] = cached
-                windows.append(sample)
+            feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
+                             'satellite_features': feature_cache.key(sample, 'satellite')}
+            sample = move(sample, device)
+            sample['world_points'], sample['point_mask'] = target_points(sample)
+            for key, path in feature_paths.items():
+                cached = feature_cache.get(path, device)
+                cache_lookups += 1
+                cache_hits += int(cached is not None)
+                if cached is None:
+                    with torch.no_grad():
+                        if key == 'uav_features':
+                            cached = model.encode_images(sample['rgb'])
+                        else:
+                            encoder = model.satellite_encoder
+                            cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+                    feature_cache.put(path, cached)
+                sample[key] = cached
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            pred, losses = training_step(windows, args.solver_calls)
+            pred, losses = training_step(sample, args.solver_calls)
             if measure:
                 events[1].record()
             losses['total'].backward()
             if measure:
                 events[2].record()
-        sample = windows[0]
         loss_sums = {key: value.detach() for key, value in losses.items()}
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
@@ -372,7 +367,7 @@ def main():
             events[3].record()
             events[3].synchronize()
             now = time.monotonic()
-            throughput = (step + 1 - last_log_step) * world_size * len(windows) / (now - last_log_time)
+            throughput = (step + 1 - last_log_step) * world_size / (now - last_log_time)
             last_log_time, last_log_step = now, step + 1
             log = {**{key: float(value) for key, value in loss_sums.items()},
                    'windows_per_second': throughput, 'data_time_ms': data_time_ms,
@@ -414,7 +409,7 @@ def main():
                         values.update(geometry_metrics(out, val))
                         values.update(trajectory_metrics(out, val, args.canonical_options))
                         values.update(alignment_metrics(out, val, config.get('canonical')))
-                        records.append((int(val_calls), values))
+                        records.append(values)
                         # Compare all three runs to the original window's ground truth.
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
@@ -442,9 +437,8 @@ def main():
             keep_frozen_eval(model)
             validation_results = []
             val_calls = args.solver_calls
-            rows = [r for c, r in records if c == val_calls]
-            if rows:
-                metrics = average_metrics(rows)
+            if records:
+                metrics = average_metrics(records)
                 validation_results.append({'solver_calls': val_calls, **metrics})
                 with (output / 'train.log').open('a', encoding='utf-8') as handle:
                     handle.write(json.dumps({'split':'validation','step':step+1,
@@ -462,9 +456,7 @@ def main():
             (val_dir / f'step_{step + 1:06d}.json').write_text(
                 json.dumps({'step': step + 1, 'results': validation_results,
                             'satellite_ablation': ablations}, indent=2) + '\n')
-            reference = next((row for row in validation_results
-                              if row['solver_calls'] == args.solver_calls), None)
-            score = reference.get('total') if reference else None
+            score = metrics['total'] if records else None
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score
