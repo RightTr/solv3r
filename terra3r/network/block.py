@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch import nn
 from copy import deepcopy
 
-from .layers import Attention, LayerScale, Mlp, QKVDelta
+from .layers import Attention, LayerScale, Mlp
 
 
 class GatedAttentionBlock(nn.Module):
@@ -63,7 +63,6 @@ class SatelliteMatchingBlock(nn.Module):
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
-        self.qkv_delta = QKVDelta(block.g_global.shape[-1])
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
@@ -83,10 +82,6 @@ class SatelliteMatchingBlock(nn.Module):
         uav_norm = global_block.norm1(uav)
         sat_q = attn.qkv(sat_norm).reshape(1, -1, 3, heads, head_dim)[:, :, 0]
         uav_kv = attn.qkv(uav_norm).reshape(1, -1, 3, heads, head_dim)[:, :, 1:]
-        dq = self.qkv_delta.query(sat_norm[:, 1:]).reshape(1, -1, heads, head_dim)
-        sat_q = torch.cat((sat_q[:, :1], sat_q[:, 1:] + dq), dim=1)
-        dkv = self.qkv_delta.key_value(uav_norm).reshape(1, -1, 2, heads, head_dim)
-        uav_kv = uav_kv + dkv
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
         v = uav_kv[:, :, 1].transpose(1, 2)

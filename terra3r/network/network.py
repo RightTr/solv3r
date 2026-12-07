@@ -59,7 +59,8 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
-        self.alignment_head = SatelliteAlignmentHead(embed_dim)
+        self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
+                                                     self.refiner.satellite_gates)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -91,7 +92,7 @@ class Terra3RNetwork(nn.Module):
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         sat = self.refiner(self.block, z, sat0, sat_pos)
-        geo = {'phi': self.alignment_head(sat[0, 0]), 'satellite_view': sat[0, 0]}
+        geo = {'phi': self.alignment_head(sat, sat_pos)}
         if matching is not None:
             geo['matching'] = {'labels': matching['labels'], 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}

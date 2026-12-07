@@ -33,16 +33,6 @@ class Attention(nn.Module):
         return self.proj(out.transpose(1, 2).reshape(B, N, C))
 
 
-class QKVDelta(nn.Module):
-    """Zero-initialized updates for satellite queries and UAV keys/values."""
-    def __init__(self, dim):
-        super().__init__()
-        self.query = nn.Linear(dim, dim, bias=False)
-        self.key_value = nn.Linear(dim, 2 * dim, bias=False)
-        nn.init.zeros_(self.query.weight)
-        nn.init.zeros_(self.key_value.weight)
-
-
 class LayerScale(nn.Module):
     def __init__(self, dim, init_values=1e-5):
         super().__init__()

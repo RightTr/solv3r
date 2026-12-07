@@ -51,6 +51,7 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
+    model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
@@ -67,20 +68,17 @@ def uav_inputs(model, sample):
 
 
 def predict(model, sample, steps=16, matching=None):
-    """Run the joint solver and decode UAV geometry and alignment."""
+    """Run the frozen UAV solver and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
     if sat_features is None:
         with torch.no_grad():
             encoder = model.satellite_encoder
             sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-    def decode(state, geo_state):
-        return {**model.decode(state, h, w, pos), 'geo_state': geo_state}
-
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
     z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching)
-    decoded = decode(z, geo)
-    return {**decoded, 'uav_features': features, 'satellite_features': sat_features[0]}
+    return {**model.decode(z, h, w, pos), 'geo_state': geo,
+            'uav_features': features, 'satellite_features': sat_features[0]}
 
 
 def prepare_matching(model, sample, criterion):
@@ -164,7 +162,7 @@ def average_metrics(rows):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_satellite_cross_v1', rank_rng=rank_rng, best_score=best_score)
+                 architecture='terra_satellite_cross_v3', rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -176,14 +174,11 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_satellite_cross_v1':
+    if state.get('architecture') != 'terra_satellite_cross_v3':
         raise ValueError('Resume requires a satellite cross-attention checkpoint')
     old_args = state.get('args', {})
-    if old_args.get('alignment_mode', 'raw') != args.alignment_mode:
-        raise ValueError('Resume requires the same alignment mode')
-    if (old_args.get('canonical_recipe') != args.canonical_recipe or
-            old_args.get('canonical_options') != args.canonical_options):
-        raise ValueError('Resume requires the same supervised canonical recipe and scale settings')
+    if old_args.get('canonical_options') != args.canonical_options:
+        raise ValueError('Resume requires the same canonical scale settings')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -193,37 +188,11 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 def configure_alignment(model):
     """Freeze the UAV backbone and train the satellite alignment branch."""
     model.requires_grad_(False)
-    model.refiner.qkv_delta.requires_grad_(True)
     model.alignment_head.requires_grad_(True)
-    model.refiner.satellite_frame.requires_grad_(True)
-    model.satellite_encoder.position_projection.requires_grad_(True)
-    model.refiner.satellite_inj.requires_grad_(True)
-    model.refiner.satellite_gates.requires_grad_(True)
-    model.satellite_encoder.output_projection.requires_grad_(True)
-    model.satellite_encoder.view_token.requires_grad_(True)
+    model.refiner.requires_grad_(True)
+    model.satellite_encoder.requires_grad_(True)
+    model.satellite_encoder.backbone.requires_grad_(False)
 
-
-
-def prepare_model(model, args):
-    """Optionally initialize satellite weights from a legacy Raw Stage 1 checkpoint."""
-    configure_alignment(model)
-    if not args.init_raw_checkpoint:
-        return
-    state = torch.load(args.init_raw_checkpoint, map_location='cpu', weights_only=False)
-    if state.get('architecture') != 'terra_joint_v3' or state.get('stage') != 1:
-        raise ValueError('Expected a legacy Stage 1 checkpoint')
-    if state.get('args', {}).get('alignment_mode', 'raw') != 'raw':
-        raise ValueError('Expected a Raw Stage 1 checkpoint')
-    source, weights = state['model'], model.state_dict()
-    delta_keys = {key for key in weights if key.startswith('refiner.qkv_delta.')}
-    if delta_keys - source.keys():
-        raise ValueError('Stage 1 checkpoint is missing QKV Delta weights')
-    prefixes = ('refiner.qkv_delta.', 'refiner.satellite_frame.', 'refiner.satellite_inj.',
-                'refiner.satellite_gates', 'satellite_encoder.')
-    for key in weights:
-        if key.startswith(prefixes) and key in source:
-            weights[key] = source[key]
-    model.load_state_dict(weights, strict=True)
 
 
 def make_args():
@@ -242,12 +211,9 @@ def make_args():
     parser.add_argument('--stride', type=int)
     parser.add_argument('--warmup', type=int)
     parser.add_argument('--validate-every', type=int)
-    checkpoint_group = parser.add_mutually_exclusive_group()
-    checkpoint_group.add_argument('--resume')
-    checkpoint_group.add_argument('--init-raw-checkpoint', help='Initialize satellite weights from an old Raw Stage 1 checkpoint')
+    parser.add_argument('--resume')
     parser.add_argument('--satellite-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
-    parser.add_argument('--delta-lr', type=float)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--feature-cache', default=None)
@@ -262,8 +228,6 @@ def make_args():
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
-    args.alignment_mode = 'canonical'
-    args.canonical_recipe = 'canonical_alignment_v1'
     return args, config
 
 
@@ -302,7 +266,7 @@ def main():
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
-    prepare_model(model, args)
+    configure_alignment(model)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical')}
@@ -314,7 +278,6 @@ def main():
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],
          'lr': args.satellite_lr, 'name': 'satellite'},
-        {'params': list(model.refiner.qkv_delta.parameters()), 'lr': args.delta_lr, 'name': 'qkv_delta'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
     ]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
@@ -402,9 +365,6 @@ def main():
                 events[2].record()
         sample = windows[0]
         loss_sums = {key: value.detach() for key, value in losses.items()}
-        if measure:
-            delta_grads = [p.grad.detach().float().norm() for p in model.refiner.qkv_delta.parameters() if p.grad is not None]
-            delta_grad_norm = torch.stack(delta_grads).norm() if delta_grads else torch.zeros((), device=device)
         torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -423,7 +383,6 @@ def main():
                    'solver_calls': args.solver_calls, 'frames': frames,
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']),
-                   'qkv_delta_grad_norm': float(delta_grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
 
