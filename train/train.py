@@ -1,4 +1,4 @@
-"""Train satellite cross-attention and canonical alignment on MovingDrone."""
+"""Jointly train UAV geometry and satellite alignment on MovingDrone."""
 from __future__ import annotations
 
 import argparse
@@ -32,12 +32,9 @@ from terra3r.network.sah import project_to_satellite, satellite_xy_to_uv
 
 
 def keep_frozen_eval(model):
-    # .train() otherwise toggles frozen encoder/head dropout back to train mode.
+    # Keep the frozen DINO encoders in evaluation mode.
     model.encoder.eval()
     model.satellite_encoder.backbone.eval()
-    model.ray_head.eval()
-    model.depth_head.eval()
-    model.camera_head.eval()
 
 
 def load_base(model, path):
@@ -68,7 +65,7 @@ def uav_inputs(model, sample):
 
 
 def predict(model, sample, steps=16, matching=None):
-    """Run the frozen UAV solver and predict satellite alignment."""
+    """Run UAV geometry and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
     if sat_features is None:
@@ -185,8 +182,12 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_alignment(model):
-    """Freeze the UAV backbone and train the satellite alignment branch."""
+    """Train geometry and satellite alignment while keeping both DINO encoders frozen."""
     model.requires_grad_(False)
+    model.block.requires_grad_(True)
+    model.ray_head.requires_grad_(True)
+    model.depth_head.requires_grad_(True)
+    model.camera_head.requires_grad_(True)
     model.alignment_head.requires_grad_(True)
     model.refiner.requires_grad_(True)
     model.satellite_encoder.requires_grad_(True)
@@ -213,6 +214,8 @@ def make_args():
     parser.add_argument('--resume')
     parser.add_argument('--satellite-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
+    parser.add_argument('--solver-lr', type=float)
+    parser.add_argument('--geometry-head-lr', type=float)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--feature-cache', default=None)
@@ -273,6 +276,9 @@ def main():
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
     groups = [
+        {'params': list(model.block.parameters()), 'lr': args.solver_lr, 'name': 'solver'},
+        {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
+                   list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],

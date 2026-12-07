@@ -22,10 +22,10 @@ class Terra3RNetwork(nn.Module):
     """UAV views use camera, register and patch tokens; the satellite uses a view token and patches.
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
-    block        the frozen UAV Solv3R block
+    block        the UAV Solv3R block
     refiner      satellite matching against the final UAV state
     ray_head     dense rays (direction, origin) per pixel     \
-    depth_head   dense depth and its confidence per pixel      } output heads (frozen, from DVLT)
+    depth_head   dense depth and its confidence per pixel      } output heads (from DVLT)
     camera_head  pose encoding from the camera token          /
     """
 
@@ -84,9 +84,8 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     def solve(self, x0, pos, satellite, calls=16, matching=None):
-        """Run frozen UAV geometry, then satellite-to-UAV cross attention once."""
-        with torch.no_grad():
-            z = self.solve_uav_only(x0, pos, calls=calls)
+        """Run UAV geometry, then satellite-to-UAV cross attention once."""
+        z = self.solve_uav_only(x0, pos, calls=calls)
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, z.device) + 1
@@ -99,7 +98,7 @@ class Terra3RNetwork(nn.Module):
         return z, geo
 
     def solve_uav_only(self, x0, pos, calls=16):
-        """Run the original frozen solver without a satellite state."""
+        """Run the original solver without a satellite state."""
         block = self.block
         z = x0.clone()
         views, patches, dim = z.shape
