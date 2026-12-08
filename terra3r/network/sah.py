@@ -2,7 +2,6 @@
 import torch
 import torch.nn.functional as F
 from torch import nn
-from copy import deepcopy
 
 def activate_phi(raw):
     gravity, yaw = raw[..., :3].float(), raw[..., 3:5].float()
@@ -14,11 +13,9 @@ def activate_phi(raw):
 
 
 class SatelliteAlignmentHead(nn.Module):
-    """Gather final spatial tokens into the view token and read alignment."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates):
+    """Read alignment from the final satellite view token."""
+    def __init__(self, embed_dim):
         super().__init__()
-        self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
-        self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.norm = nn.LayerNorm(embed_dim)
         self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
@@ -27,18 +24,13 @@ class SatelliteAlignmentHead(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         for key in list(state_dict):
-            if key == prefix + 'gates' or key.startswith(prefix + 'frame_attention.'):
+            if key in (prefix + 'gates', prefix + 'final_gates') or key.startswith(
+                    (prefix + 'frame_attention.', prefix + 'final_frame.')):
                 del state_dict[key]
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def initialize_from(self, satellite_frame, satellite_gates):
-        self.final_frame.load_state_dict(satellite_frame.state_dict())
-        with torch.no_grad():
-            self.final_gates.copy_(satellite_gates)
-
-    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None):
-        mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
+    def forward(self, satellite_tokens):
+        view = satellite_tokens[:, 0]
         phi = activate_phi(self.phi0 + self.readout(self.norm(view)).float())
         return phi, view
 
