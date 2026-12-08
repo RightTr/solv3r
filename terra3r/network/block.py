@@ -56,6 +56,7 @@ class GatedAttentionBlock(nn.Module):
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
 
+
 class SolverBlock(nn.Module):
     """z (S, P, C) states, x0 (S, P, C) encodings, pos (S, P, 2) RoPE positions -> the states after one call.
 
@@ -115,12 +116,11 @@ class SatelliteMatchingBlock(nn.Module):
         heads, head_dim = attn.num_heads, attn.head_dim
         sat_norm = global_block.norm1(sat)
         uav_norm = global_block.norm1(uav)
-        sat_q = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 0]
-        spatial_delta = self.qkv_delta.query(sat_norm[:, 1:]).reshape(batch, -1, heads, head_dim)
-        sat_q = torch.cat((sat_q[:, :1], sat_q[:, 1:] + spatial_delta), dim=1)
+        sat_qkv = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)
+        sat_q = sat_qkv[:, :, 0] + self.qkv_delta.query(sat_norm).reshape(batch, -1, heads, head_dim)
         uav_kv = attn.qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
         uav_kv = uav_kv + self.qkv_delta.key_value(uav_norm).reshape(batch, -1, 2, heads, head_dim)
-        sat_kv = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
+        sat_kv = sat_qkv[:, :, 1:]
         kv = torch.cat((uav_kv, sat_kv), dim=1)
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(kv[:, :, 0].transpose(1, 2))
@@ -128,32 +128,29 @@ class SatelliteMatchingBlock(nn.Module):
         if matching is not None:
             for i, item in enumerate(matching):
                 labels = item['labels']
-                if labels is not None:
-                    count = item['heads']
-                    if not 1 <= count <= heads:
-                        raise ValueError(f'matching_heads must be between 1 and {heads}')
-                    indices = labels['sat_indices'][:128]
-                    item['q_sat'] = q[i, :count][:, indices + 1]
-                    item['k_uav'] = k[i, :count][:, labels['uav_indices']]
+                if labels is None:
+                    continue
+                count = item['heads']
+                if not 1 <= count <= heads:
+                    raise ValueError(f'matching_heads must be between 1 and {heads}')
+                indices = labels['sat_indices'][:128]
+                item['q_sat'] = q[i, :count][:, indices + 1]
+                item['k_uav'] = k[i, :count][:, labels['uav_indices']]
         kv_mask = None
         if satellite_mask is not None:
             valid_uav = torch.ones(batch, uav.shape[1], device=sat.device, dtype=torch.bool)
             kv_mask = torch.cat((valid_uav, satellite_mask), dim=1)[:, None, None, :]
-        view_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        view_h = F.scaled_dot_product_attention(q[:, :, :1], k[:, :, uav.shape[1]:],
-                                               v[:, :, uav.shape[1]:], attn_mask=view_mask, dropout_p=0.)
-        spatial_h = F.scaled_dot_product_attention(q[:, :, 1:], k, v, attn_mask=kv_mask, dropout_p=0.)
-        h = torch.cat((view_h, spatial_h), dim=2)
+        h = F.scaled_dot_product_attention(q, k, v, attn_mask=kv_mask, dropout_p=0.)
         if attention_stats is not None:
             with torch.no_grad():
                 indicator = torch.zeros_like(v)
                 indicator[:, :, :uav.shape[1]] = 1
-                mass = F.scaled_dot_product_attention(q[:, :, 1:].detach(), k.detach(), indicator,
+                mass = F.scaled_dot_product_attention(q.detach(), k.detach(), indicator,
                                                       attn_mask=kv_mask, dropout_p=0.)[..., 0].float()
-                spatial_mask = (torch.ones_like(mass[:, 0], dtype=torch.bool)
+                spatial_mask = (torch.ones_like(mass[:, 0, 1:], dtype=torch.bool)
                                 if satellite_mask is None else satellite_mask[:, 1:])
-                spatial = mass * spatial_mask[:, None, :]
-                attention_stats.append({'view': mass.new_zeros(()),
+                spatial = mass[:, :, 1:] * spatial_mask[:, None, :]
+                attention_stats.append({'view': mass[:, :, 0].mean(),
                                         'spatial': spatial.sum() / (spatial_mask.sum() * heads).clamp_min(1)})
         h = attn.proj(h.transpose(1, 2).reshape(batch, -1, dim))
         sat = sat + block.g_global[0] * global_block.ls1(h)

@@ -39,10 +39,10 @@ class Terra3RLoss(nn.Module):
             geometry = geometry_loss(outputs, targets)
             total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
         matching = outputs['geo_state'].get('matching')
+        metrics = {}
         if matching is not None:
             loss_fn = {'cosine': matching_loss, 'qk_infonce': qk_matching_loss,
                        'output_infonce': output_matching_loss}[self.matching_mode]
             metrics = loss_fn(matching, outputs['geo_state']['phi'])
             total = total + self.lambda_matching * metrics['match_loss']
-            return {'total': total, **geometry, **alignment, **metrics}
-        return {'total': total, **geometry, **alignment}
+        return {'total': total, **geometry, **alignment, **metrics}
