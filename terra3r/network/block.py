@@ -56,26 +56,6 @@ class GatedAttentionBlock(nn.Module):
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
 
-    def forward_view(self, x, gates, pos=None, mask=None):
-        """Compute only the view row of this block's self-attention."""
-        batch, count, dim = x.shape
-        tokens = self.norm1(x)
-        attn = self.attn
-        weight, bias = attn.qkv.weight, attn.qkv.bias
-        q = F.linear(tokens[:, :1], weight[:dim], bias[:dim])
-        kv = F.linear(tokens, weight[dim:], bias[dim:])
-        q = q.reshape(batch, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
-        k, v = kv.reshape(batch, count, 2, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
-        q, k = attn.q_norm(q), attn.k_norm(k)
-        if attn.rope is not None and pos is not None:
-            q, k = attn.rope(q, pos[:, :1]), attn.rope(k, pos)
-        h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
-        h = attn.proj(h.transpose(1, 2).reshape(batch, 1, dim))
-        view = x[:, :1] + gates[0] * self.ls1(h)
-        view = view + gates[1] * self.ls2(self.mlp(self.norm2(view)))
-        return gates[2] * view
-
-
 class SolverBlock(nn.Module):
     """z (S, P, C) states, x0 (S, P, C) encodings, pos (S, P, 2) RoPE positions -> the states after one call.
 

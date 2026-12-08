@@ -127,9 +127,7 @@ class TrainingStep(torch.nn.Module):
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
                                               calls=calls, previous_view=previous_view, attention_stats=attention_stats,
                                               matching=qk, matching_features=matching_features)
-        final_view = model.refiner.satellite_frame.forward_view(
-            satellite, model.refiner.satellite_gates, positions, mask[:, None, None, :])
-        phi, view = model.alignment_head(final_view)
+        phi, view = model.alignment_head(satellite)
         if not compute_loss:
             return None, None, view
         batch, views = z.shape[:2]
