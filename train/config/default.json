@@ -1,5 +1,8 @@
 {
-  "model": {},
+  "model": {
+    "matching_dim": 256,
+    "matching_temperature": 0.1
+  },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
@@ -7,6 +10,7 @@
   "train": {
     "steps": 15000,
     "batch_size": 1,
+    "freeze_uav": true,
     "frames": 6,
     "stride": 8,
     "image_size": [
@@ -43,7 +47,7 @@
       "point_3d": 0.2
     },
     "lambda_matching": 0.05,
-    "matching_mode": "cosine",
+    "matching_mode": "output_infonce",
     "matching_heads": 4,
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,

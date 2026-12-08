@@ -131,3 +131,33 @@ def qk_matching_loss(matching, phi):
                    match_qk_recall3=hits.any(1).float().mean().detach(),
                    match_qk_queries=zero.new_tensor(len(positive)).detach())
     return metrics
+
+
+def output_matching_loss(matching, phi):
+    """Multi-positive output matching with ambiguous pairs excluded."""
+    with torch.no_grad():
+        metrics = matching_loss(matching, phi)
+    zero = phi.sum() * 0
+    metrics.update(match_output_loss=zero.detach(), match_output_recall1=zero.detach(),
+                   match_output_recall3=zero.detach(), match_output_queries=zero.detach())
+    if matching is None or matching['labels'] is None:
+        metrics['match_loss'] = zero
+        return metrics
+    labels = matching['labels']
+    positive = labels['positive'][:128]
+    valid = positive | labels['negative'][:, labels['sat_indices'][:128]].T
+    keep = positive.any(dim=1)
+    if not keep.any():
+        metrics['match_loss'] = zero
+        return metrics
+    positive, valid = positive[keep], valid[keep]
+    logits = matching['output_logits'][keep].float().masked_fill(~valid, -torch.inf)
+    loss = (torch.logsumexp(logits, -1) -
+            torch.logsumexp(logits.masked_fill(~positive, -torch.inf), -1)).mean()
+    ranking = logits.topk(min(3, logits.shape[-1]), dim=-1).indices
+    hits = positive.gather(1, ranking)
+    metrics.update(match_loss=loss, match_output_loss=loss.detach(),
+                   match_output_recall1=hits[:, :1].any(1).float().mean().detach(),
+                   match_output_recall3=hits.any(1).float().mean().detach(),
+                   match_output_queries=zero.new_tensor(len(positive)).detach())
+    return metrics

@@ -13,6 +13,7 @@ from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
+from .matching_head import SatelliteMatchingHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -42,7 +43,7 @@ class Terra3RNetwork(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8):
+                 head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -72,6 +73,7 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim)
+        self.matching_head = SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -108,6 +110,9 @@ class Terra3RNetwork(nn.Module):
         if matching is not None:
             geo['matching'] = {**matching, 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
+            if matching.get('mode') == 'output_infonce' and matching['labels'] is not None:
+                geo['matching']['output_logits'] = self.matching_head(
+                    geo['matching']['uav_tokens'], geo['matching']['satellite_tokens'], matching['labels'])
         return z, geo
 
     def solve_uav_only(self, x0, pos, calls=16):

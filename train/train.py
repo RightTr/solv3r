@@ -136,6 +136,9 @@ class TrainingStep(torch.nn.Module):
             if labels is not None:
                 geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
+                if self.criterion.matching_mode == 'output_infonce' and labels['labels'] is not None:
+                    geo['matching']['output_logits'] = model.matching_head(
+                        geo['matching']['uav_tokens'], geo['matching']['satellite_tokens'], labels['labels'])
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
             losses.append(self.criterion(pred, sample))
@@ -228,7 +231,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     scheduler.load_state_dict(state['scheduler'])
 
 
-def configure_alignment(model, freeze_uav=False):
+def configure_alignment(model, freeze_uav=False, matching_mode='cosine'):
     """Train geometry and satellite alignment while keeping both DINO encoders frozen."""
     model.requires_grad_(False)
     model.block.requires_grad_(not freeze_uav)
@@ -237,6 +240,7 @@ def configure_alignment(model, freeze_uav=False):
     model.camera_head.requires_grad_(not freeze_uav)
     model.alignment_head.requires_grad_(True)
     model.refiner.requires_grad_(True)
+    model.matching_head.requires_grad_(matching_mode == 'output_infonce')
     model.satellite_encoder.requires_grad_(True)
     model.satellite_encoder.backbone.requires_grad_(False)
 
@@ -318,7 +322,7 @@ def main():
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
-    configure_alignment(model, args.freeze_uav)
+    configure_alignment(model, args.freeze_uav, config['loss'].get('matching_mode', 'cosine'))
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical')}
@@ -337,6 +341,7 @@ def main():
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
+        {'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'},
     ]
     groups = [{**group, 'params': [p for p in group['params'] if p.requires_grad]}
               for group in groups if any(p.requires_grad for p in group['params'])]
