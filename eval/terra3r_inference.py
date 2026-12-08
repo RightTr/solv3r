@@ -26,7 +26,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from solv3r import list_images, load_images  # noqa: E402
 from solv3r.export import write_html, write_ply  # noqa: E402
-from eval.incremental import TerraIncrementalAlignment  # noqa: E402
+from eval.incremental import TerraIncrementalAlignment, animate_history  # noqa: E402
 from terra3r.network import Terra3RNetwork  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
 from terra3r.network.sah import project_to_satellite, satellite_axes  # noqa: E402
@@ -44,25 +44,19 @@ def satellite_image(path, patch_size):
     return torch.from_numpy(pixels).permute(2, 0, 1).float() / 255
 
 
-def archive_window(directory, ids, output, images, state, points_per_frame):
-    """Write bounded per-frame samples in the fixed bootstrap canonical frame."""
+def archive_window(directory, ids, output, images, state):
+    """Write all finite points in the fixed bootstrap canonical frame."""
     poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
     points = output['world_points'].float()
-    confidence = output['depth_conf'].float()
     for i, frame_id in enumerate(ids):
         xyz = (points[i].reshape(-1, 3) - state.canonical_origin) / state.canonical_scale
         color = images[i].permute(1, 2, 0).reshape(-1, 3).to(xyz.device)
-        conf = confidence[i].reshape(-1)
-        valid = torch.isfinite(xyz).all(-1) & torch.isfinite(conf)
-        indices = valid.nonzero().flatten()
-        if len(indices) > points_per_frame:
-            selected = torch.topk(conf[indices], points_per_frame, sorted=False).indices
-            indices = indices[selected]
+        valid = torch.isfinite(xyz).all(-1)
         pose = poses[i].clone()
         pose[:3, 3] = (pose[:3, 3] - state.canonical_origin) / state.canonical_scale
         np.savez_compressed(directory / f'{int(frame_id):08d}.npz',
-                            points=xyz[indices].cpu().numpy(),
-                            rgb=(color[indices].clamp(0, 1) * 255).byte().cpu().numpy(),
+                            points=xyz[valid].cpu().numpy(),
+                            rgb=(color[valid].clamp(0, 1) * 255).byte().cpu().numpy(),
                             pose=pose.cpu().numpy())
 
 
@@ -131,6 +125,7 @@ def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, dev
     if any(archive.glob('*.npz')):
         raise ValueError(f'{archive} is not empty; choose a new output directory')
     options = config.get('canonical', {})
+    history = []
     if mode == 'offline':
         images = load_images(paths, size).to(device)
         solver = TerraOfflineAlignment(model, satellite.to(device), bounds, args.bootstrap_calls, options)
@@ -138,18 +133,23 @@ def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, dev
         for start in range(0, len(paths), 3):
             indices = list(range(start, min(start + 3, len(paths))))
             batch_output = {key: value[indices] for key, value in output.items()}
-            archive_window(archive, indices, batch_output, images[indices], solver.state, args.points_per_frame)
+            archive_window(archive, indices, batch_output, images[indices], solver.state)
     elif mode == 'incremental':
         solver = TerraIncrementalAlignment(model, satellite.to(device), bounds, args.bootstrap_calls,
                                            args.calls, not args.unlock_anchor, options)
         result = solver.bootstrap(load_images(paths[:6], size).to(device))
+        if args.animate:
+            history.append({'frames': 6, 'cameras': result['camera_xy_m'].float().cpu().tolist()})
         for start in range(6, len(paths), 3):
             result = solver.add_frames(load_images(paths[start:start + 3], size).to(device))
+            if args.animate:
+                history.append({'frames': len(result['frame_ids']),
+                                'cameras': result['camera_xy_m'].float().cpu().tolist()})
         for start in range(0, len(paths), 3):
             images = load_images(paths[start:start + 3], size).to(device)
             indices = list(range(start, start + len(images)))
             output = {key: value[indices] for key, value in result['output'].items()}
-            archive_window(archive, indices, output, images, solver.state, args.points_per_frame)
+            archive_window(archive, indices, output, images, solver.state)
     else:
         solver = TerraStreamingAlignment(model, satellite.to(device), bounds, args.bootstrap_calls,
                                          args.calls, options)
@@ -157,9 +157,23 @@ def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, dev
         for result in solver.sequence(frames):
             ids = result['frame_ids']
             images = load_images([paths[i] for i in ids], size).to(device)
-            archive_window(archive, ids, result['output'], images, solver.state, args.points_per_frame)
+            archive_window(archive, ids, result['output'], images, solver.state)
+            if args.animate:
+                positions = []
+                for file in sorted(archive.glob('*.npz')):
+                    with np.load(file) as data:
+                        positions.append(data['pose'][:3, 3].copy())
+                positions = torch.as_tensor(np.stack(positions), device=device)
+                uv = project_to_satellite(positions, solver.state.global_phi)
+                box = solver.state.satellite_bounds
+                xy = (box[:2] + box[2:]) / 2 + (uv - .5) * uv.new_tensor((1., -1.)) * (box[2:] - box[:2]).max()
+                history.append({'frames': len(positions), 'cameras': xy.float().cpu().tolist()})
     names = [os.path.basename(path) for path in paths]
-    return export_result(out, satellite, solver.state, names, f'Terra3R {mode}', args.html)
+    exported = export_result(out, satellite, solver.state, names, f'Terra3R {mode}', args.html)
+    if history:
+        (out / 'history.json').write_text(json.dumps(history) + '\n')
+        exported['history'] = history
+    return exported
 
 
 def plot_results(results, satellite, bounds, ground_truth, output):
@@ -217,20 +231,20 @@ def main():
     parser.add_argument('--gt-stride', type=int, help='GT frame interval (defaults to --stride)')
     parser.add_argument('--out', required=True)
     parser.add_argument('--html', action='store_true', help='also export 3D HTML and PLY')
+    parser.add_argument('--animate', action='store_true', help='also render incremental/streaming trajectory GIFs')
     parser.add_argument('--device', default='cuda:0' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--stride', type=int, default=1)
     parser.add_argument('--max-frames', type=int)
     parser.add_argument('--bootstrap-calls', type=int, default=16)
     parser.add_argument('--calls', type=int, default=8)
-    parser.add_argument('--points-per-frame', type=int, default=2000)
     parser.add_argument('--unlock-anchor', action='store_true')
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride
     if args.bounds[2] <= args.bounds[0] or args.bounds[3] <= args.bounds[1]:
         parser.error('bounds must have positive width and height')
-    if args.points_per_frame < 1 or args.stride < 1 or args.gt_stride < 1:
-        parser.error('points-per-frame and strides must be positive')
+    if args.stride < 1 or args.gt_stride < 1:
+        parser.error('strides must be positive')
     config = json.loads(Path(args.config).read_text())
     device = torch.device(args.device)
     model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
@@ -273,6 +287,12 @@ def main():
                 results[(mode, condition)] = run_mode(mode, model, satellite, paths, size, args.bounds,
                                                       config, args, out / mode / condition, device)
     plot_results(results, correct, args.bounds, ground_truth, out)
+    if args.animate:
+        image = Image.fromarray((correct.permute(1, 2, 0).numpy() * 255).astype(np.uint8))
+        for (mode, condition), result in results.items():
+            if 'history' in result:
+                animate_history(result['history'], image, args.bounds, out / mode / condition / 'trajectory.gif',
+                                ground_truth, f'{mode} / {condition}', args.gt_stride, args.gt_start)
     print(f'Wrote {out / "trajectory_comparison.png"} and {out / "summary.json"}')
 
 

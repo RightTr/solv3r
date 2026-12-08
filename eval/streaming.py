@@ -118,6 +118,12 @@ class TerraStreamingAlignment:
             recent.extend(new)
 
 
+if __name__ == '__main__' and '--history' in sys.argv:
+    from eval.incremental import animation_cli
+    animation_cli('Streaming')
+    sys.exit()
+
+
 if __name__ == '__main__':
     """Streaming camera-pose benchmark (paper Table 3, pose columns): Sintel, TUM-dynamics and ScanNet.
 

@@ -1,10 +1,15 @@
 """Incremental global alignment using all observed UAV frames."""
+if __name__ == '__main__':
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from dataclasses import dataclass
 
 import torch
 
 from terra3r.network.cameras import canonicalize_geometry
-from .alignment import global_alignment
+from eval.alignment import global_alignment
 
 
 @dataclass
@@ -131,3 +136,86 @@ class TerraIncrementalAlignment:
 
     def get_state(self):
         return self.state
+
+
+def animate_history(history, satellite, bounds, out, ground_truth=None, label='Incremental', stride=1, start=0):
+    """Render stage-by-stage global trajectories and optional GT errors to GIF."""
+    import io
+    import json
+    from pathlib import Path
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from PIL import Image
+
+    background = np.asarray(satellite)
+    tracks = [np.asarray(row['cameras'], dtype=float) for row in history]
+    points = [track[np.isfinite(track).all(axis=1)] for track in tracks]
+    if ground_truth is not None:
+        points.append(np.asarray(ground_truth)[np.isfinite(ground_truth).all(axis=1)])
+    points = np.concatenate([np.asarray(bounds[:2])[None], np.asarray(bounds[2:])[None], *points])
+    low, high = points.min(0), points.max(0)
+    margin = .05 * max(high - low)
+    frames, metrics = [], []
+    for row, pred in zip(history, tracks):
+        n = len(pred)
+        fig, ax = plt.subplots(figsize=(8, 7), constrained_layout=True)
+        ax.imshow(background, extent=(bounds[0], bounds[2], bounds[1], bounds[3]), origin='upper', alpha=.7)
+        title = f'{label}: {n} frames'
+        metric = {'frames': n, 'source_frame': start + (n - 1) * stride}
+        if ground_truth is not None:
+            gt = np.asarray(ground_truth)[:n]
+            valid = np.isfinite(pred).all(axis=1) & np.isfinite(gt).all(axis=1)
+            ax.plot(gt[:, 0], gt[:, 1], '-o', color='black', lw=2, ms=3, label='GT')
+            if valid.any():
+                error = np.linalg.norm(pred[valid] - gt[valid], axis=1)
+                metric.update(xy_mean_m=float(error.mean()), xy_rmse_m=float(np.sqrt(np.mean(error ** 2))))
+                title += f" | XY mean {metric['xy_mean_m']:.1f} m"
+        metrics.append(metric)
+        ax.plot(pred[:, 0], pred[:, 1], '-o', color='#ed1677', lw=2, ms=3, label=label)
+        ax.set(xlim=(low[0] - margin, high[0] + margin), ylim=(low[1] - margin, high[1] + margin),
+               aspect='equal', xlabel='Easting (m)', ylabel='Northing (m)', title=title)
+        ax.legend(loc='best')
+        buffer = io.BytesIO()
+        fig.savefig(buffer, format='png', dpi=110)
+        plt.close(fig)
+        buffer.seek(0)
+        with Image.open(buffer) as image:
+            frames.append(image.convert('RGB'))
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(out, save_all=True, append_images=frames[1:], duration=450, loop=0, optimize=True)
+    out.with_suffix('.json').write_text(json.dumps(metrics, indent=2) + '\n')
+
+
+def animation_cli(label):
+    import argparse
+    import csv
+    import json
+    from pathlib import Path
+    import numpy as np
+    from PIL import Image
+
+    parser = argparse.ArgumentParser(description=f'Animate saved {label} trajectories')
+    parser.add_argument('--history', required=True)
+    parser.add_argument('--gt-csv')
+    parser.add_argument('--satellite', required=True)
+    parser.add_argument('--bounds', type=float, nargs=4, required=True)
+    parser.add_argument('--start', type=int, default=0)
+    parser.add_argument('--stride', type=int, default=5)
+    parser.add_argument('--out', required=True)
+    args = parser.parse_args()
+    history = json.loads(Path(args.history).read_text())
+    gt = None
+    if args.gt_csv:
+        with open(args.gt_csv, newline='') as file:
+            poses = {int(row['frame_id']): (float(row['x']), float(row['y'])) for row in csv.DictReader(file)}
+        gt = np.array([poses[args.start + i * args.stride] for i in range(history[-1]['frames'])])
+    with Image.open(args.satellite) as image:
+        animate_history(history, image.convert('RGB'), args.bounds, args.out, gt, label, args.stride, args.start)
+    print(args.out)
+
+
+if __name__ == '__main__':
+    animation_cli('Incremental')
