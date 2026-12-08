@@ -176,7 +176,7 @@ class Terra3RNetwork(nn.Module):
                 satellite = self.refiner(block, satellite_uav, satellite, satellite0, satellite_pos, satellite_mask,
                                          modulation, selected)
                 if self.uav_satellite_injection is not None:
-                    z = self.uav_satellite_injection(z, satellite, self.patch_start_idx, satellite_mask)
+                    z = self.uav_satellite_injection(z, satellite, satellite_mask)
             if matching_features is not None and step == calls - 1:
                 selected_features = frame if self.matching_uav_source == 'frame' else z
                 matching_features.append(selected_features[0] if single else selected_features)

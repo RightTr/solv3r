@@ -66,7 +66,7 @@ def _attn_with_cache(attn, x, k_cache, v_cache):
 
 
 class UAVSatelliteInjection(nn.Module):
-    """Gated spatial UAV update from the current satellite spatial tokens."""
+    """Gated update of all UAV tokens from satellite spatial tokens."""
     def __init__(self, dim, heads=12):
         super().__init__()
         hidden = dim
@@ -97,20 +97,18 @@ class UAVSatelliteInjection(nn.Module):
     def initialize_from(self, global_block):
         self.load_state_dict(self.initial_state(global_block.state_dict()))
 
-    def forward(self, z, satellite, patch_start, satellite_mask=None):
+    def forward(self, z, satellite, satellite_mask=None):
         batch, views, patches, dim = z.shape
-        spatial = z[:, :, patch_start:]
-        q = self.query(self.query_norm(spatial)).reshape(batch, -1, self.heads, self.query.out_features // self.heads)
+        q = self.query(self.query_norm(z)).reshape(batch, -1, self.heads, self.query.out_features // self.heads)
         kv = self.key_value(self.satellite_norm(satellite[:, 1:]))
         kv = kv.reshape(batch, -1, 2, self.heads, self.query.out_features // self.heads)
         q = q.transpose(1, 2)
         k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
         mask = satellite_mask[:, None, None, 1:] if satellite_mask is not None else None
         h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
-        h = h.transpose(1, 2).reshape(batch, views, patches - patch_start, -1)
+        h = h.transpose(1, 2).reshape(batch, views, patches, -1)
         delta = self.output_norm(self.projection(h))
-        updated = spatial + self.gate.tanh().to(spatial.dtype) * delta
-        return torch.cat((z[:, :, :patch_start], updated), dim=2)
+        return z + self.gate.tanh().to(z.dtype) * delta
 
 class SolverBlock(nn.Module):
     """z (S, P, C) states, x0 (S, P, C) encodings, pos (S, P, 2) RoPE positions -> the states after one call.
