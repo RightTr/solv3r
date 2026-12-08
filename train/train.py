@@ -240,18 +240,16 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False):
-    """Train geometry and satellite alignment while keeping both DINO encoders frozen."""
+    """Train QKV Delta and SAH; optionally train the prior or output matching head."""
     model.requires_grad_(False)
     model.block.requires_grad_(False)
     model.ray_head.requires_grad_(not freeze_uav)
     model.depth_head.requires_grad_(not freeze_uav)
     model.camera_head.requires_grad_(not freeze_uav)
     model.alignment_head.requires_grad_(True)
-    model.refiner.requires_grad_(True)
+    model.refiner.qkv_delta.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
     model.matching_head.requires_grad_(matching_mode == 'output_infonce')
-    model.satellite_encoder.requires_grad_(True)
-    model.satellite_encoder.backbone.requires_grad_(False)
 
 
 
