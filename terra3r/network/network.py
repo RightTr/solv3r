@@ -104,18 +104,23 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, matching=None, previous_view=None):
+    def solve(self, x0, pos, satellite, calls=16, matching=None, previous_view=None,
+              initial_z=None, fixed_anchor_z=None, satellite_spatial=None, return_satellite_state=False):
         """Update UAV and satellite states together on each solver call."""
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
+        sat = sat0 if satellite_spatial is None else torch.cat((sat0[:, :1], satellite_spatial), dim=1)
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         qk = [matching] if matching is not None and matching.get('mode') == 'qk_infonce' else None
         matching_features = [] if matching is not None else None
-        z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls, previous_view=previous_view,
-                                       matching=qk, matching_features=matching_features)
+        z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls, previous_view=previous_view,
+                                       matching=qk, matching_features=matching_features,
+                                       initial_z=initial_z, fixed_anchor_z=fixed_anchor_z, satellite0=sat0)
         phi, view = self.alignment_head(sat, sat_pos)
         geo = {'phi': phi[0], 'alignment_view': view[0]}
+        if return_satellite_state:
+            geo['satellite_spatial'] = sat[:, 1:]
         if matching is not None:
             geo['matching'] = {**matching, 'uav_tokens': matching_features[0][:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
@@ -129,26 +134,33 @@ class Terra3RNetwork(nn.Module):
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         previous_view=None, matching=None, matching_features=None):
+                         previous_view=None, matching=None, matching_features=None, initial_z=None,
+                         fixed_anchor_z=None, satellite0=None):
         block = self.block
         modulation = None if previous_view is None else self.refiner.prior_encoder(previous_view.reshape(-1, self.embed_dim))
-        z = x0.clone()
+        z = x0.clone() if initial_z is None else initial_z.clone()
         single = z.ndim == 3
         if single:
             z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
         batch, views, patches, dim = z.shape
-        satellite0 = satellite
+        if satellite0 is None:
+            satellite0 = satellite
         for step in range(calls):
             frame = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
             frame = frame.reshape(batch, views, patches, dim)
             uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
+            if fixed_anchor_z is not None:
+                anchor = fixed_anchor_z.reshape(batch, 1, patches, dim)
+                z = torch.cat((anchor, z[:, 1:]), dim=1)
             if matching_features is not None and step == calls - 1:
                 selected_features = frame if self.matching_uav_source == 'frame' else z
                 matching_features.append(selected_features[0] if single else selected_features)
             if satellite is not None:
                 selected = matching if step == calls - 1 else None
                 satellite_uav = frame if self.satellite_uav_source == 'frame' else z
+                if fixed_anchor_z is not None and self.satellite_uav_source == 'frame':
+                    satellite_uav = torch.cat((anchor, satellite_uav[:, 1:]), dim=1)
                 satellite = self.refiner(block, satellite_uav, satellite, satellite0, satellite_pos, satellite_mask,
                                          modulation, selected)
         return (z[0] if single else z), satellite
