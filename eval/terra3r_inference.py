@@ -1,0 +1,280 @@
+"""Compare Terra3R offline, incremental and streaming satellite alignment.
+
+Example: python eval/terra3r_inference.py --mode incremental streaming --images frames/
+    --satellite crop.png --bounds XMIN YMIN XMAX YMAX --checkpoint best.pt --out output/
+The 2D trajectory plot is always saved; --html also exports a 3D viewer.
+Bounds describe the fixed crop in projected metres, without using future frames.
+"""
+import argparse
+import base64
+import csv
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.patheffects as path_effects
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from solv3r import list_images, load_images  # noqa: E402
+from solv3r.export import write_html, write_ply  # noqa: E402
+from eval.incremental import TerraIncrementalAlignment  # noqa: E402
+from terra3r.network import Terra3RNetwork  # noqa: E402
+from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
+from terra3r.network.sah import project_to_satellite, satellite_axes  # noqa: E402
+from eval.offline import TerraOfflineAlignment  # noqa: E402
+from eval.streaming import TerraStreamingAlignment  # noqa: E402
+
+
+def satellite_image(path, patch_size):
+    with Image.open(path) as source:
+        image = source.convert('RGB')
+        width = max(patch_size, round(image.width / patch_size) * patch_size)
+        height = max(patch_size, round(image.height / patch_size) * patch_size)
+        image = image.resize((width, height), Image.Resampling.BILINEAR)
+        pixels = np.array(image, copy=True)
+    return torch.from_numpy(pixels).permute(2, 0, 1).float() / 255
+
+
+def archive_window(directory, ids, output, images, state, points_per_frame):
+    """Write bounded per-frame samples in the fixed bootstrap canonical frame."""
+    poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
+    points = output['world_points'].float()
+    confidence = output['depth_conf'].float()
+    for i, frame_id in enumerate(ids):
+        xyz = (points[i].reshape(-1, 3) - state.canonical_origin) / state.canonical_scale
+        color = images[i].permute(1, 2, 0).reshape(-1, 3).to(xyz.device)
+        conf = confidence[i].reshape(-1)
+        valid = torch.isfinite(xyz).all(-1) & torch.isfinite(conf)
+        indices = valid.nonzero().flatten()
+        if len(indices) > points_per_frame:
+            selected = torch.topk(conf[indices], points_per_frame, sorted=False).indices
+            indices = indices[selected]
+        pose = poses[i].clone()
+        pose[:3, 3] = (pose[:3, 3] - state.canonical_origin) / state.canonical_scale
+        np.savez_compressed(directory / f'{int(frame_id):08d}.npz',
+                            points=xyz[indices].cpu().numpy(),
+                            rgb=(color[indices].clamp(0, 1) * 255).byte().cpu().numpy(),
+                            pose=pose.cpu().numpy())
+
+
+def export_result(out, satellite, state, names, title, html=False):
+    """Reproject archived canonical geometry with the final shared alignment."""
+    phi = state.global_phi.float().cpu()
+    bounds = state.satellite_bounds.float().cpu()
+    midpoint, span = (bounds[:2] + bounds[2:]) / 2, (bounds[2:] - bounds[:2]).max()
+    _, gravity, x_axis, y_axis = satellite_axes(phi)
+    rotation = torch.stack((x_axis, -y_axis, gravity))
+    scale = phi[5].exp() * span
+    points, colors, poses = [], [], []
+    for file in sorted((out / 'geometry').glob('*.npz')):
+        with np.load(file) as data:
+            xyz = torch.from_numpy(data['points']).float()
+            pose = torch.from_numpy(data['pose']).float()
+            uv = project_to_satellite(xyz, phi)
+            xy = midpoint + (uv - .5) * torch.tensor((1., -1.)) * span
+            height = (xyz * gravity).sum(-1) * scale
+            points.append(torch.cat((xy, height[:, None]), dim=-1).numpy())
+            colors.append(data['rgb'])
+            camera_uv = project_to_satellite(pose[:3, 3], phi)
+            camera_xy = midpoint + (camera_uv - .5) * torch.tensor((1., -1.)) * span
+            camera = torch.zeros(3, 4)
+            camera[:, :3] = rotation @ pose[:3, :3]
+            camera[:, 3] = torch.cat((camera_xy, (pose[:3, 3] @ gravity * scale).view(1)))
+            poses.append(camera.numpy())
+    xyz, rgb, c2w = np.concatenate(points), np.concatenate(colors), np.stack(poses)
+    if not len(xyz):
+        raise ValueError('No finite point-cloud samples are available for the viewer')
+    np.savez_compressed(out / 'solve.npz', c2w=c2w, phi=phi.numpy(), bounds=bounds.numpy(),
+                        canonical_origin=state.canonical_origin.float().cpu().numpy(),
+                        canonical_scale=state.canonical_scale.float().cpu().numpy(), names=np.array(names))
+    result = {'cameras': c2w[:, :2, 3], 'points': xyz[:, :2], 'colors': rgb,
+              'phi': phi.numpy(), 'canonical_scale': float(state.canonical_scale)}
+    if not html:
+        return result
+    write_ply(str(out / 'solve.ply'), xyz, rgb)
+    write_html(str(out / 'solve.html'), xyz, rgb, c2w=c2w, title=title)
+    # Add the fixed DOP and the final trajectory to the same viewer page.
+    image = Image.fromarray((satellite.permute(1, 2, 0).numpy() * 255).astype(np.uint8))
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    positions = c2w[:, :2, 3]
+    lo, hi = bounds[:2].numpy(), bounds[2:].numpy()
+    coords = np.stack(((positions[:, 0] - lo[0]) / (hi[0] - lo[0]),
+                       (hi[1] - positions[:, 1]) / (hi[1] - lo[1])), axis=-1)
+    data = json.dumps({'image': base64.b64encode(buffer.getvalue()).decode(), 'path': coords.tolist()})
+    overlay = '''<div style="position:absolute;left:12px;bottom:12px;background:#111;padding:6px;color:white">
+<div>Satellite crop · latest global alignment</div><canvas id="terra-map" style="width:320px;max-width:40vw"></canvas></div>
+<script>const TERRA=__TERRA__;const tc=document.getElementById('terra-map');const ti=new Image();
+ti.onload=()=>{tc.width=ti.width;tc.height=ti.height;const c=tc.getContext('2d');c.drawImage(ti,0,0);
+c.strokeStyle='#ffdd33';c.lineWidth=Math.max(2,tc.width/300);c.beginPath();
+TERRA.path.forEach((p,i)=>{const x=p[0]*tc.width,y=p[1]*tc.height;i?c.lineTo(x,y):c.moveTo(x,y)});c.stroke();
+c.fillStyle='#ff4433';TERRA.path.forEach(p=>{c.beginPath();c.arc(p[0]*tc.width,p[1]*tc.height,Math.max(3,tc.width/200),0,7);c.fill()})};
+ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', data)
+    html = out / 'solve.html'
+    html.write_text(html.read_text().replace('</body>', overlay + '</body>'))
+    return result
+
+
+
+def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, device):
+    archive = out / 'geometry'
+    archive.mkdir(parents=True, exist_ok=True)
+    if any(archive.glob('*.npz')):
+        raise ValueError(f'{archive} is not empty; choose a new output directory')
+    options = config.get('canonical', {})
+    if mode == 'offline':
+        images = load_images(paths, size).to(device)
+        solver = TerraOfflineAlignment(model, satellite.to(device), bounds, args.bootstrap_calls, options)
+        output = solver.predict(images)['output']
+        for start in range(0, len(paths), 3):
+            indices = list(range(start, min(start + 3, len(paths))))
+            batch_output = {key: value[indices] for key, value in output.items()}
+            archive_window(archive, indices, batch_output, images[indices], solver.state, args.points_per_frame)
+    elif mode == 'incremental':
+        solver = TerraIncrementalAlignment(model, satellite.to(device), bounds, args.bootstrap_calls,
+                                           args.calls, not args.unlock_anchor, options)
+        result = solver.bootstrap(load_images(paths[:6], size).to(device))
+        for start in range(6, len(paths), 3):
+            result = solver.add_frames(load_images(paths[start:start + 3], size).to(device))
+        for start in range(0, len(paths), 3):
+            images = load_images(paths[start:start + 3], size).to(device)
+            indices = list(range(start, start + len(images)))
+            output = {key: value[indices] for key, value in result['output'].items()}
+            archive_window(archive, indices, output, images, solver.state, args.points_per_frame)
+    else:
+        solver = TerraStreamingAlignment(model, satellite.to(device), bounds, args.bootstrap_calls,
+                                         args.calls, options)
+        frames = (load_images([path], size)[0].to(device) for path in paths)
+        for result in solver.sequence(frames):
+            ids = result['frame_ids']
+            images = load_images([paths[i] for i in ids], size).to(device)
+            archive_window(archive, ids, result['output'], images, solver.state, args.points_per_frame)
+    names = [os.path.basename(path) for path in paths]
+    return export_result(out, satellite, solver.state, names, f'Terra3R {mode}', args.html)
+
+
+def plot_results(results, satellite, bounds, ground_truth, output):
+    modes = list(dict.fromkeys(mode for mode, _ in results))
+    conditions = list(dict.fromkeys(condition for _, condition in results))
+    fig, axes = plt.subplots(len(modes), len(conditions), figsize=(7 * len(conditions), 7 * len(modes)),
+                             squeeze=False, constrained_layout=True)
+    image = satellite.permute(1, 2, 0).numpy()
+    outline = [path_effects.Stroke(linewidth=4, foreground='white'), path_effects.Normal()]
+    summary = {}
+    for row, mode in enumerate(modes):
+        for col, condition in enumerate(conditions):
+            ax = axes[row, col]
+            result = results[(mode, condition)]
+            ax.imshow(image, extent=(bounds[0], bounds[2], bounds[1], bounds[3]), origin='upper', alpha=.72)
+            points, colors = result['points'], result['colors']
+            valid = np.isfinite(points).all(axis=1)
+            ax.scatter(points[valid, 0], points[valid, 1], c=colors[valid] / 255., s=.8, alpha=.7,
+                       linewidths=0, rasterized=True)
+            pred = result['cameras']
+            ax.plot(pred[:, 0], pred[:, 1], '-o', color='#ed1677', linewidth=2, markersize=4,
+                    path_effects=outline, label='Predicted cameras')
+            metrics = {'sah_scale': float(np.exp(result['phi'][5])),
+                       'canonical_scale': result['canonical_scale']}
+            title = f'{mode} / {condition}'
+            if ground_truth is not None:
+                ax.plot(ground_truth[:, 0], ground_truth[:, 1], '-o', color='black', linewidth=2,
+                        markersize=4, path_effects=outline, label='GT cameras')
+                mask = np.isfinite(pred).all(axis=1) & np.isfinite(ground_truth).all(axis=1)
+                if mask.any():
+                    error = np.linalg.norm(pred[mask] - ground_truth[mask], axis=1)
+                    metrics.update(xy_mean_m=float(error.mean()), xy_rmse_m=float(np.sqrt(np.mean(error ** 2))),
+                                   valid_frames=int(mask.sum()))
+                    title += f" | XY mean {metrics['xy_mean_m']:.1f} m"
+            summary.setdefault(mode, {})[condition] = metrics
+            ax.set(xlabel='Easting (m)', ylabel='Northing (m)', title=title, aspect='equal')
+            ax.legend(loc='best', fontsize=8)
+    fig.savefig(output / 'trajectory_comparison.png', dpi=160)
+    plt.close(fig)
+    (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode', nargs='+', choices=('offline', 'incremental', 'streaming'), default=['offline'])
+    parser.add_argument('--images', required=True, help='UAV image directory or video')
+    parser.add_argument('--satellite', required=True, help='correct fixed satellite crop image')
+    parser.add_argument('--wrong-dop', help='optional wrong satellite crop for ablation')
+    parser.add_argument('--shuffle', action='store_true', help='also test shuffled satellite patches')
+    parser.add_argument('--bounds', type=float, nargs=4, required=True, metavar=('XMIN', 'YMIN', 'XMAX', 'YMAX'))
+    parser.add_argument('--checkpoint', required=True, help='trained Terra3R .pt checkpoint')
+    parser.add_argument('--config', default='train/config/default.json')
+    parser.add_argument('--gt-csv', help='optional MovingDrone poses.csv (frame_id,x,y)')
+    parser.add_argument('--gt-start', type=int, default=0)
+    parser.add_argument('--gt-stride', type=int, help='GT frame interval (defaults to --stride)')
+    parser.add_argument('--out', required=True)
+    parser.add_argument('--html', action='store_true', help='also export 3D HTML and PLY')
+    parser.add_argument('--device', default='cuda:0' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--stride', type=int, default=1)
+    parser.add_argument('--max-frames', type=int)
+    parser.add_argument('--bootstrap-calls', type=int, default=16)
+    parser.add_argument('--calls', type=int, default=8)
+    parser.add_argument('--points-per-frame', type=int, default=2000)
+    parser.add_argument('--unlock-anchor', action='store_true')
+    args = parser.parse_args()
+    if args.gt_stride is None:
+        args.gt_stride = args.stride
+    if args.bounds[2] <= args.bounds[0] or args.bounds[3] <= args.bounds[1]:
+        parser.error('bounds must have positive width and height')
+    if args.points_per_frame < 1 or args.stride < 1 or args.gt_stride < 1:
+        parser.error('points-per-frame and strides must be positive')
+    config = json.loads(Path(args.config).read_text())
+    device = torch.device(args.device)
+    model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
+    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    model.load_state_dict(checkpoint['model'], strict=True)
+    correct = satellite_image(args.satellite, model.patch_size)
+    conditions = {'correct': correct}
+    if args.wrong_dop:
+        wrong = satellite_image(args.wrong_dop, model.patch_size)
+        conditions['wrong'] = F.interpolate(wrong[None], size=correct.shape[-2:], mode='bilinear',
+                                             align_corners=False, antialias=True)[0]
+    if args.shuffle:
+        patch = model.patch_size
+        patches = correct.unfold(1, patch, patch).unfold(2, patch, patch)
+        rows, cols = patches.shape[1:3]
+        patches = patches.permute(1, 2, 0, 3, 4).reshape(-1, 3, patch, patch)
+        perm = torch.randperm(len(patches), generator=torch.Generator().manual_seed(42))
+        conditions['shuffled'] = patches[perm].reshape(rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape_as(correct)
+    paths = list_images(args.images, args.stride, args.max_frames)
+    if len(paths) < 6 and any(mode != 'offline' for mode in args.mode):
+        parser.error('incremental and streaming require at least six UAV frames')
+    ground_truth = None
+    if args.gt_csv:
+        with open(args.gt_csv, newline='') as file:
+            poses = {int(row['frame_id']): (float(row['x']), float(row['y'])) for row in csv.DictReader(file)}
+        ids = [args.gt_start + i * args.gt_stride for i in range(len(paths))]
+        missing = [frame_id for frame_id in ids if frame_id not in poses]
+        if missing:
+            raise ValueError(f'Ground truth is missing frame IDs: {missing[:10]}')
+        ground_truth = np.array([poses[frame_id] for frame_id in ids])
+    size = tuple(config['train']['image_size'])
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    results = {}
+    with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                                                enabled=device.type == 'cuda'):
+        for mode in dict.fromkeys(args.mode):
+            for condition, satellite in conditions.items():
+                print(f'Running {mode} / {condition}', flush=True)
+                results[(mode, condition)] = run_mode(mode, model, satellite, paths, size, args.bounds,
+                                                      config, args, out / mode / condition, device)
+    plot_results(results, correct, args.bounds, ground_truth, out)
+    print(f'Wrote {out / "trajectory_comparison.png"} and {out / "summary.json"}')
+
+
+if __name__ == '__main__':
+    main()
