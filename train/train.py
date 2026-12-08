@@ -48,7 +48,7 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
-    model.alignment_head.initialize_from(model.refiner.satellite_frame)
+    model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
@@ -125,7 +125,7 @@ class TrainingStep(torch.nn.Module):
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
                                               calls=calls, previous_view=previous_view, attention_stats=attention_stats,
                                               matching=qk, matching_features=matching_features)
-        phi, view = model.alignment_head(satellite, positions, mask, return_view=True)
+        phi, view = model.alignment_head(satellite, positions, mask)
         if not compute_loss:
             return None, None, view
         batch, views = z.shape[:2]
@@ -236,7 +236,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 def configure_alignment(model, freeze_uav=False, matching_mode='cosine'):
     """Train geometry and satellite alignment while keeping both DINO encoders frozen."""
     model.requires_grad_(False)
-    model.block.requires_grad_(not freeze_uav)
+    model.block.requires_grad_(False)
     model.ray_head.requires_grad_(not freeze_uav)
     model.depth_head.requires_grad_(not freeze_uav)
     model.camera_head.requires_grad_(not freeze_uav)
@@ -268,6 +268,7 @@ def make_args():
     parser.add_argument('--validate-every', type=int)
     parser.add_argument('--resume')
     parser.add_argument('--satellite-lr', type=float)
+    parser.add_argument('--delta-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--solver-lr', type=float)
     parser.add_argument('--geometry-head-lr', type=float)
@@ -337,8 +338,7 @@ def main():
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
-        {'params': list(model.refiner.cross_attention.parameters()) + [model.refiner.cross_gates],
-         'lr': args.satellite_lr, 'name': 'satellite_cross'},
+        {'params': list(model.refiner.qkv_delta.parameters()), 'lr': args.delta_lr, 'name': 'qkv_delta'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                    list(model.refiner.prior_encoder.parameters()) +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],

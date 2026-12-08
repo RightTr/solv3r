@@ -29,6 +29,15 @@ class AlignmentPriorEncoder(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
+class QKVDelta(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.query = nn.Linear(dim, dim, bias=False)
+        self.key_value = nn.Linear(dim, 2 * dim, bias=False)
+        nn.init.zeros_(self.query.weight)
+        nn.init.zeros_(self.key_value.weight)
+
+
 class GatedAttentionBlock(nn.Module):
     """Pre-norm attention + MLP with constant gates (3, C): attention residual, MLP residual, output carry."""
 
@@ -81,17 +90,14 @@ class SatelliteMatchingBlock(nn.Module):
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
-        self.cross_attention = deepcopy(block.global_attn).requires_grad_(True)
-        self.cross_gates = nn.Parameter(block.g_global.detach().clone())
+        self.qkv_delta = QKVDelta(block.inj.in_features)
         self.prior_encoder = AlignmentPriorEncoder(block.inj.in_features)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
-        self.cross_attention.load_state_dict(block.global_attn.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
-            self.cross_gates.copy_(block.g_global)
 
     def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, modulation=None, attention_stats=None,
                 matching=None):
@@ -99,24 +105,24 @@ class SatelliteMatchingBlock(nn.Module):
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
-                                   self.satellite_gates, satellite_pos, attention_mask)
-        global_block = self.cross_attention
+        sat_input = satellite + self.satellite_inj(block.inj_norm(satellite0))
+        if modulation is not None:
+            scale, shift = modulation
+            view = sat_input[:, :1] * (1 + scale[:, None].to(sat_input.dtype)) + shift[:, None].to(sat_input.dtype)
+            sat_input = torch.cat((view, sat_input[:, 1:]), dim=1)
+        sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
+        global_block = block.global_attn
         attn = global_block.attn
         heads, head_dim = attn.num_heads, attn.head_dim
         sat_norm = global_block.norm1(sat)
         uav_norm = global_block.norm1(uav)
-        query_input = sat_norm
-        if modulation is not None:
-            scale, shift = modulation
-            view = sat_norm[:, :1] * (1 + scale[:, None].to(sat_norm.dtype)) + shift[:, None].to(sat_norm.dtype)
-            query_input = torch.cat((view, sat_norm[:, 1:]), dim=1)
-        sat_q = attn.qkv(query_input).reshape(batch, -1, 3, heads, head_dim)[:, :, 0]
-        sat_kv = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
+        sat_q = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 0]
+        sat_q = sat_q + self.qkv_delta.query(sat_norm).reshape(batch, -1, heads, head_dim)
         uav_kv = attn.qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
+        uav_kv = uav_kv + self.qkv_delta.key_value(uav_norm).reshape(batch, -1, 2, heads, head_dim)
         q = attn.q_norm(sat_q.transpose(1, 2))
-        k = attn.k_norm(torch.cat((uav_kv[:, :, 0], sat_kv[:, :, 0]), dim=1).transpose(1, 2))
-        v = torch.cat((uav_kv[:, :, 1], sat_kv[:, :, 1]), dim=1).transpose(1, 2)
+        k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
+        v = uav_kv[:, :, 1].transpose(1, 2)
         if matching is not None:
             for i, item in enumerate(matching):
                 labels = item['labels']
@@ -127,30 +133,14 @@ class SatelliteMatchingBlock(nn.Module):
                     indices = labels['sat_indices'][:128]
                     item['q_sat'] = q[i, :count][:, indices + 1]
                     item['k_uav'] = k[i, :count][:, labels['uav_indices']]
-        kv_mask = None
-        if satellite_mask is not None:
-            valid_uav = torch.ones(batch, uav.shape[1], device=sat.device, dtype=torch.bool)
-            kv_mask = torch.cat((valid_uav, satellite_mask), dim=1)[:, None, None, :]
-        view_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        view_h = F.scaled_dot_product_attention(q[:, :, :1], k[:, :, uav.shape[1]:],
-                                               v[:, :, uav.shape[1]:], attn_mask=view_mask, dropout_p=0.)
-        spatial_h = F.scaled_dot_product_attention(q[:, :, 1:], k, v, attn_mask=kv_mask, dropout_p=0.)
-        h = torch.cat((view_h, spatial_h), dim=2)
+        h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
         if attention_stats is not None:
             with torch.no_grad():
-                indicator = torch.zeros_like(v)
-                indicator[:, :, :uav.shape[1]] = 1
-                mass = F.scaled_dot_product_attention(q[:, :, 1:].detach(), k.detach(), indicator,
-                                                      attn_mask=kv_mask, dropout_p=0.)[..., 0].float()
-                spatial_mask = (torch.ones_like(mass[:, 0], dtype=torch.bool)
-                                if satellite_mask is None else satellite_mask[:, 1:])
-                spatial = mass * spatial_mask[:, None, :]
-                attention_stats.append({'view': mass.new_zeros(()),
-                                        'spatial': spatial.sum() / (spatial_mask.sum() * heads).clamp_min(1)})
+                attention_stats.append({'view': q.new_ones(()), 'spatial': q.new_ones(())})
         h = attn.proj(h.transpose(1, 2).reshape(batch, -1, dim))
-        sat = sat + self.cross_gates[0] * global_block.ls1(h)
-        sat = sat + self.cross_gates[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
-        sat = self.cross_gates[2] * sat
+        sat = sat + block.g_global[0] * global_block.ls1(h)
+        sat = sat + block.g_global[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
+        sat = block.g_global[2] * sat
         if satellite_mask is None:
             return block._rescale(sat)
         rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)

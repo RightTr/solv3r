@@ -15,11 +15,10 @@ def activate_phi(raw):
 
 class SatelliteAlignmentHead(nn.Module):
     """Gather final spatial tokens into the view token and read alignment."""
-    def __init__(self, embed_dim, satellite_frame):
+    def __init__(self, embed_dim, satellite_frame, satellite_gates):
         super().__init__()
-        self.view_norm = deepcopy(satellite_frame.norm1).requires_grad_(True)
-        self.view_attention = deepcopy(satellite_frame.attn).requires_grad_(True)
-        self.gamma = nn.Parameter(torch.tensor(.01))
+        self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
+        self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.norm = nn.LayerNorm(embed_dim)
         self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
@@ -32,28 +31,16 @@ class SatelliteAlignmentHead(nn.Module):
                 del state_dict[key]
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def initialize_from(self, satellite_frame):
-        self.view_norm.load_state_dict(satellite_frame.norm1.state_dict())
-        self.view_attention.load_state_dict(satellite_frame.attn.state_dict())
+    def initialize_from(self, satellite_frame, satellite_gates):
+        self.final_frame.load_state_dict(satellite_frame.state_dict())
+        with torch.no_grad():
+            self.final_gates.copy_(satellite_gates)
 
-    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None, return_view=False):
-        batch, count, channels = satellite_tokens.shape
-        attn = self.view_attention
-        tokens = self.view_norm(satellite_tokens)
-        weight, bias = attn.qkv.weight, attn.qkv.bias
-        q = F.linear(tokens[:, :1], weight[:channels], None if bias is None else bias[:channels])
-        kv = F.linear(tokens[:, 1:], weight[channels:], None if bias is None else bias[channels:])
-        q = q.reshape(batch, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
-        k, v = kv.reshape(batch, count - 1, 2, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
-        q, k = attn.q_norm(q), attn.k_norm(k)
-        if attn.rope is not None and satellite_pos is not None:
-            q, k = attn.rope(q, satellite_pos[:, :1]), attn.rope(k, satellite_pos[:, 1:])
-        mask = satellite_mask[:, None, None, 1:] if satellite_mask is not None else None
-        gathered = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
-        gathered = attn.proj(gathered.transpose(1, 2).reshape(batch, channels))
-        view = satellite_tokens[:, 0] + self.gamma * gathered
+    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None):
+        mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
+        view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
         phi = activate_phi(self.phi0 + self.readout(self.norm(view)).float())
-        return (phi, view) if return_view else phi
+        return phi, view
 
 
 def satellite_axes(phi):
