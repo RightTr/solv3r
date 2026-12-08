@@ -65,6 +65,53 @@ def _attn_with_cache(attn, x, k_cache, v_cache):
     return attn.proj(out.transpose(1, 2).reshape(batch, count, dim))
 
 
+class UAVSatelliteInjection(nn.Module):
+    """Gated spatial UAV update from the current satellite spatial tokens."""
+    def __init__(self, dim, heads=12):
+        super().__init__()
+        hidden = dim
+        self.heads = heads
+        self.query_norm = nn.LayerNorm(dim)
+        self.satellite_norm = nn.LayerNorm(dim)
+        self.query = nn.Linear(dim, hidden)
+        self.key_value = nn.Linear(dim, 2 * hidden)
+        self.projection = nn.Linear(hidden, dim)
+        self.output_norm = nn.LayerNorm(dim)
+        self.gate = nn.Parameter(torch.zeros(()))
+
+    def initial_state(self, global_state):
+        """Initialize from Global QKV without sharing parameters."""
+        state = self.state_dict()
+        dim, hidden = self.query.in_features, self.query.out_features
+        for field in ('weight', 'bias'):
+            norm = global_state[f'norm1.{field}']
+            state[f'query_norm.{field}'] = norm
+            state[f'satellite_norm.{field}'] = norm
+            qkv = global_state[f'attn.qkv.{field}']
+            state[f'query.{field}'] = qkv[:hidden]
+            state[f'key_value.{field}'] = torch.cat((qkv[dim:dim + hidden], qkv[2 * dim:2 * dim + hidden]))
+        state['projection.weight'] = global_state['attn.proj.weight'][:, :hidden]
+        state['projection.bias'] = global_state['attn.proj.bias']
+        return state
+
+    def initialize_from(self, global_block):
+        self.load_state_dict(self.initial_state(global_block.state_dict()))
+
+    def forward(self, z, satellite, patch_start, satellite_mask=None):
+        batch, views, patches, dim = z.shape
+        spatial = z[:, :, patch_start:]
+        q = self.query(self.query_norm(spatial)).reshape(batch, -1, self.heads, self.query.out_features // self.heads)
+        kv = self.key_value(self.satellite_norm(satellite[:, 1:]))
+        kv = kv.reshape(batch, -1, 2, self.heads, self.query.out_features // self.heads)
+        q = q.transpose(1, 2)
+        k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
+        mask = satellite_mask[:, None, None, 1:] if satellite_mask is not None else None
+        h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
+        h = h.transpose(1, 2).reshape(batch, views, patches - patch_start, -1)
+        delta = self.output_norm(self.projection(h))
+        updated = spatial + self.gate.tanh().to(spatial.dtype) * delta
+        return torch.cat((z[:, :, :patch_start], updated), dim=2)
+
 class SolverBlock(nn.Module):
     """z (S, P, C) states, x0 (S, P, C) encodings, pos (S, P, 2) RoPE positions -> the states after one call.
 

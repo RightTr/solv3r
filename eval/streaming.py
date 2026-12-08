@@ -163,6 +163,9 @@ class TerraStreamingAlignment:
             for _ in range(self.calls):
                 active_z, frame = model.block.forward_cached(active_z, x[count:], pos[count:], cache['geometry'])
                 sat = model.refiner(model.block, frame, sat, sat0, sat_pos, held_kv=cache['satellite'])
+                injection = model.uav_satellite_injection
+                if injection is not None:
+                    active_z = injection(active_z[None], sat, model.patch_start_idx)[0]
             z = torch.cat((z[:count], active_z), dim=0)
             phi, _ = model.alignment_head(sat, sat_pos)
             spatial, phi = sat[:, 1:], phi[0]

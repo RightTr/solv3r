@@ -48,6 +48,8 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
+    if model.uav_satellite_injection is not None:
+        model.uav_satellite_injection.initialize_from(model.block.global_attn)
     model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
@@ -59,8 +61,8 @@ def uav_inputs(model, sample):
         features = sample.get('uav_features')
         if features is None:
             features = model.encode_images(images)
-        x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
-        pos = model.rope_positions(len(images), h, w, images.device)
+    x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
+    pos = model.rope_positions(len(images), h, w, images.device)
     return features, x0, pos, h, w
 
 
@@ -234,9 +236,18 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False,
-                        satellite_trainable=None):
+                        satellite_trainable=None, train_injection_only=False, train_all_except_dino=False):
     """Train satellite QKV and SAH; optionally train the prior or matching head."""
     model.requires_grad_(False)
+    if train_all_except_dino:
+        model.requires_grad_(True)
+        model.encoder.requires_grad_(False)
+        model.satellite_encoder.backbone.requires_grad_(False)
+        model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
+        return
+    if train_injection_only:
+        model.uav_satellite_injection.requires_grad_(True)
+        return
     model.ray_head.requires_grad_(not freeze_uav)
     model.depth_head.requires_grad_(not freeze_uav)
     model.camera_head.requires_grad_(not freeze_uav)
@@ -274,6 +285,9 @@ def make_args():
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--freeze-uav', action='store_true')
     parser.add_argument('--use-alignment-prior', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--train-injection-only', action='store_true')
+    parser.add_argument('--train-all-except-dino', action='store_true')
+    parser.add_argument('--injection-lr', type=float, default=2e-5)
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--stride', type=int)
@@ -344,18 +358,26 @@ def main():
     load_base(model, args.checkpoint)
     if args.init_checkpoint:
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
+        injection = model.uav_satellite_injection
+        injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
+                          if injection is not None and not any(
+                              key.startswith('uav_satellite_injection.') for key in state['model']) else None)
         model.load_state_dict(state['model'], strict=True)
+        if injection_init is not None:
+            injection.load_state_dict(injection_init)
     configure_alignment(model, args.freeze_uav, config['loss'].get('matching_mode', 'cosine'),
-                        args.use_alignment_prior, config.get('satellite_trainable'))
+                        args.use_alignment_prior, config.get('satellite_trainable'), args.train_injection_only,
+                        args.train_all_except_dino)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
-                   'monitor_geometry': args.freeze_uav}
+                   'monitor_geometry': args.freeze_uav and not (args.train_injection_only or args.train_all_except_dino)}
     criterion = Terra3RLoss(**loss_config).to(device)
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
     groups = [
-        {'params': list(model.block.parameters()), 'lr': args.solver_lr, 'name': 'solver'},
+        {'params': list(model.block.parameters()) + [model.camera_token, model.register_token],
+         'lr': args.solver_lr, 'name': 'solver'},
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
@@ -369,6 +391,9 @@ def main():
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
         {'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'},
     ]
+    if model.uav_satellite_injection is not None:
+        groups.append({'params': list(model.uav_satellite_injection.parameters()), 'lr': args.injection_lr,
+                       'name': 'uav_satellite_injection'})
     groups = [{**group, 'params': [p for p in group['params'] if p.requires_grad]}
               for group in groups if any(p.requires_grad for p in group['params'])]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
@@ -483,6 +508,8 @@ def main():
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
+            if model.uav_satellite_injection is not None:
+                log['injection_gate'] = float(model.uav_satellite_injection.gate.tanh().detach())
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")

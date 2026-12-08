@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock, SatelliteMatchingBlock
+from .block import SolverBlock, SatelliteMatchingBlock, UAVSatelliteInjection
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
@@ -31,6 +31,15 @@ class Terra3RNetwork(nn.Module):
     """
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if self.uav_satellite_injection is not None:
+            target = prefix + 'uav_satellite_injection.'
+            if not any(key.startswith(target) for key in state_dict):
+                source = prefix + 'block.global_attn.'
+                global_state = {key[len(source):]: value for key, value in state_dict.items() if key.startswith(source)}
+                initial = (self.uav_satellite_injection.initial_state(global_state)
+                           if 'attn.qkv.weight' in global_state else self.uav_satellite_injection.state_dict())
+                for key, value in initial.items():
+                    state_dict[target + key] = value
         for target_name, source_name in (('refiner.cross_projection.', 'block.global_attn.attn.proj.'),
                                          ('refiner.cross_mlp.', 'block.global_attn.mlp.')):
             target, source = prefix + target_name, prefix + source_name
@@ -56,7 +65,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
-                 satellite_uav_source='global', matching_uav_source='global'):
+                 satellite_uav_source='global', matching_uav_source='global', uav_satellite_injection=False):
         super().__init__()
         if satellite_uav_source not in ('frame', 'global') or matching_uav_source not in ('frame', 'global'):
             raise ValueError('UAV feature source must be frame or global')
@@ -74,6 +83,7 @@ class Terra3RNetwork(nn.Module):
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
         self.refiner = SatelliteMatchingBlock(self.block)
+        self.uav_satellite_injection = UAVSatelliteInjection(embed_dim) if uav_satellite_injection else None
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -160,14 +170,16 @@ class Terra3RNetwork(nn.Module):
             frame = frame.reshape(batch, views, patches, dim)
             uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
-            if matching_features is not None and step == calls - 1:
-                selected_features = frame if self.matching_uav_source == 'frame' else z
-                matching_features.append(selected_features[0] if single else selected_features)
             if satellite is not None:
                 selected = matching if step == calls - 1 else None
                 satellite_uav = frame if self.satellite_uav_source == 'frame' else z
                 satellite = self.refiner(block, satellite_uav, satellite, satellite0, satellite_pos, satellite_mask,
                                          modulation, selected)
+                if self.uav_satellite_injection is not None:
+                    z = self.uav_satellite_injection(z, satellite, self.patch_start_idx, satellite_mask)
+            if matching_features is not None and step == calls - 1:
+                selected_features = frame if self.matching_uav_source == 'frame' else z
+                matching_features.append(selected_features[0] if single else selected_features)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs
