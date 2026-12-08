@@ -48,6 +48,7 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
+    model.alignment_head.initialize_from(model.refiner.satellite_frame)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
@@ -124,7 +125,7 @@ class TrainingStep(torch.nn.Module):
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
                                               calls=calls, previous_view=previous_view, attention_stats=attention_stats,
                                               matching=qk, matching_features=matching_features)
-        phi, view = model.alignment_head(satellite, return_view=True)
+        phi, view = model.alignment_head(satellite, positions, mask, return_view=True)
         if not compute_loss:
             return None, None, view
         batch, views = z.shape[:2]

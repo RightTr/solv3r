@@ -40,6 +40,19 @@ class Terra3RNetwork(nn.Module):
             source = prefix + 'block.g_global'
             if source in state_dict:
                 state_dict[prefix + 'refiner.cross_gates'] = state_dict[source]
+        view_prefix = prefix + 'alignment_head.view_attention.'
+        if not any(key.startswith(view_prefix) for key in state_dict):
+            for target, source_part, module in (
+                    ('view_attention.', 'attn.', self.alignment_head.view_attention),
+                    ('view_norm.', 'norm1.', self.alignment_head.view_norm)):
+                for key in module.state_dict():
+                    sources = (prefix + 'alignment_head.frame_attention.' + source_part + key,
+                               prefix + 'refiner.satellite_frame.' + source_part + key,
+                               prefix + 'block.frame_attn.' + source_part + key)
+                    source = next((name for name in sources if name in state_dict), None)
+                    if source is not None:
+                        state_dict[prefix + 'alignment_head.' + target + key] = state_dict[source]
+            state_dict[prefix + 'alignment_head.gamma'] = self.alignment_head.gamma.detach()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
@@ -77,7 +90,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
-        self.alignment_head = SatelliteAlignmentHead(embed_dim)
+        self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame)
         self.matching_head = SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
 
     # ------------------------------------------------------------------ inputs
@@ -111,7 +124,7 @@ class Terra3RNetwork(nn.Module):
         matching_features = [] if matching is not None else None
         z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls, previous_view=previous_view,
                                        matching=qk, matching_features=matching_features)
-        phi, view = self.alignment_head(sat, return_view=True)
+        phi, view = self.alignment_head(sat, sat_pos, return_view=True)
         geo = {'phi': phi[0], 'alignment_view': view[0]}
         if matching is not None:
             geo['matching'] = {**matching, 'uav_tokens': matching_features[0][:, self.patch_start_idx:],
