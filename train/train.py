@@ -48,7 +48,6 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
-    model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
@@ -94,14 +93,14 @@ class TrainingStep(torch.nn.Module):
         self.model = model
         self.criterion = criterion
 
-    def forward(self, pairs, calls):
+    def forward(self, pairs, calls, collect_attention=False):
         previous, samples = zip(*pairs)
         with torch.no_grad():
             _, _, prior = self.run_windows(previous, calls, compute_loss=False)
-        pred, losses, _ = self.run_windows(samples, calls, previous_view=prior)
+        pred, losses, _ = self.run_windows(samples, calls, previous_view=prior, collect_attention=collect_attention)
         return pred, losses
 
-    def run_windows(self, samples, calls, previous_view=None, compute_loss=True):
+    def run_windows(self, samples, calls, previous_view=None, compute_loss=True, collect_attention=False):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
         features, x0, pos, h, w = zip(*inputs)
@@ -117,9 +116,10 @@ class TrainingStep(torch.nn.Module):
         tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
         positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
         mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
+        attention_stats = {} if collect_attention else None
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
-                                              calls=calls, previous_view=previous_view)
-        phi, view = model.alignment_head(satellite, positions, mask, return_view=True)
+                                              calls=calls, previous_view=previous_view, attention_stats=attention_stats)
+        phi, view = model.alignment_head(satellite, return_view=True)
         if not compute_loss:
             return None, None, view
         batch, views = z.shape[:2]
@@ -135,6 +135,8 @@ class TrainingStep(torch.nn.Module):
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
             losses.append(self.criterion(pred, sample))
+        if attention_stats is not None:
+            pred['uav_attention_mass'] = attention_stats
         mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
         return pred, mean, view
 
@@ -416,7 +418,7 @@ def main():
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            pred, losses = training_step(prepared, args.solver_calls)
+            pred, losses = training_step(prepared, args.solver_calls, collect_attention=measure)
             sample = prepared[-1][-1]
             if measure:
                 events[1].record()
@@ -444,6 +446,8 @@ def main():
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
+            log['uav_attention_mass'] = {call: {key: float(value) for key, value in stats.items()}
+                                         for call, stats in pred['uav_attention_mass'].items()}
 
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
