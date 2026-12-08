@@ -93,13 +93,13 @@ class SatelliteMatchingBlock(nn.Module):
             self.satellite_gates.copy_(block.g_frame)
             self.cross_gates.copy_(block.g_global)
 
-    def forward(self, block, z, satellite, satellite_pos, satellite_mask=None, modulation=None, attention_stats=None,
+    def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, modulation=None, attention_stats=None,
                 matching=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite)),
+        sat = self.satellite_frame(satellite + self.satellite_inj(block.inj_norm(satellite0)),
                                    self.satellite_gates, satellite_pos, attention_mask)
         global_block = self.cross_attention
         attn = global_block.attn

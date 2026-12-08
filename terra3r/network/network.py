@@ -134,6 +134,7 @@ class Terra3RNetwork(nn.Module):
         if single:
             z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
         batch, views, patches, dim = z.shape
+        satellite0 = satellite
         for step in range(calls):
             frame = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
             frame = frame.reshape(batch, views, patches, dim)
@@ -147,7 +148,7 @@ class Terra3RNetwork(nn.Module):
                 stats = [] if collect else None
                 selected = matching if step == calls - 1 else None
                 satellite_uav = frame if self.satellite_uav_source == 'frame' else z
-                satellite = self.refiner(block, satellite_uav, satellite, satellite_pos, satellite_mask,
+                satellite = self.refiner(block, satellite_uav, satellite, satellite0, satellite_pos, satellite_mask,
                                          modulation, stats, selected)
                 if collect:
                     attention_stats[str(step + 1)] = stats[0]
