@@ -17,7 +17,6 @@ class TerraIncrementalState:
     x0: torch.Tensor
     z: torch.Tensor
     pos: torch.Tensor
-    anchor_z: torch.Tensor
     satellite_features: torch.Tensor
     satellite_spatial: torch.Tensor
     satellite_bounds: torch.Tensor
@@ -37,7 +36,7 @@ class TerraIncrementalAlignment:
     """
 
     def __init__(self, model, satellite_image, satellite_bounds, bootstrap_calls=16,
-                 incremental_calls=8, lock_anchor=True, canonical_options=None,
+                 incremental_calls=8, canonical_options=None,
                  persist_satellite=True):
         self.model = model
         self.satellite_image = satellite_image.detach().clone()
@@ -45,7 +44,6 @@ class TerraIncrementalAlignment:
                                                 dtype=torch.float32).detach().clone()
         self.bootstrap_calls = bootstrap_calls
         self.incremental_calls = incremental_calls
-        self.lock_anchor = lock_anchor
         self.canonical_options = canonical_options or {}
         self.persist_satellite = persist_satellite
         self.state = None
@@ -81,7 +79,7 @@ class TerraIncrementalAlignment:
         output = self.model.decode(z, height, width, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
         self.state = TerraIncrementalState(
-            x0=x0.detach(), z=z.detach(), pos=pos.detach(), anchor_z=z[0].detach().clone(),
+            x0=x0.detach(), z=z.detach(), pos=pos.detach(),
             satellite_features=sat_features.detach(), satellite_spatial=geo['satellite_spatial'].detach(),
             satellite_bounds=self.satellite_bounds, canonical_origin=canonical['origin'].detach(),
             canonical_scale=canonical['scale'].detach(), global_phi=geo['phi'].detach(),
@@ -110,7 +108,6 @@ class TerraIncrementalAlignment:
         satellite = self.model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
         z, geo = self.model.solve(
             x0, pos, satellite, calls=self.incremental_calls, initial_z=initial_z,
-            fixed_anchor_z=state.anchor_z if self.lock_anchor else None,
             satellite_spatial=state.satellite_spatial if self.persist_satellite else None,
             return_satellite_state=True,
         )

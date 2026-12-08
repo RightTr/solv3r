@@ -16,7 +16,6 @@ from terra3r.network.cameras import canonicalize_geometry
 @dataclass
 class TerraStreamingState:
     frame0_id: object
-    anchor_z: torch.Tensor
     recent_states: dict
     global_phi: torch.Tensor
     canonical_origin: torch.Tensor
@@ -61,7 +60,7 @@ class TerraStreamingAlignment:
         if self.state is None:
             encoder = model.satellite_encoder
             sat_features = encoder.backbone((self.satellite_image[None] - encoder._mean) / encoder._std)
-            initial_z = fixed_anchor = satellite_spatial = None
+            initial_z = satellite_spatial = None
             calls = self.bootstrap_calls
         else:
             sat_features = self.state.satellite_features
@@ -69,20 +68,18 @@ class TerraStreamingAlignment:
             for index, frame_id in enumerate(frame_ids):
                 if frame_id in self.state.recent_states:
                     initial_z[index] = self.state.recent_states[frame_id]
-            fixed_anchor = self.state.anchor_z
-            initial_z[0] = fixed_anchor
             satellite_spatial = self.state.satellite_spatial
             calls = self.calls
         satellite = model.encode_satellite(self.satellite_image[None], features=sat_features)
         z, geo = model.solve(x0, pos, satellite, calls=calls, initial_z=initial_z,
-                             fixed_anchor_z=fixed_anchor, satellite_spatial=satellite_spatial,
+                             satellite_spatial=satellite_spatial,
                              return_satellite_state=True)
         output = model.decode(z, height, width, pos)
         output['geo_state'] = geo
         if self.state is None:
             canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
             self.state = TerraStreamingState(
-                frame0_id=frame_ids[0], anchor_z=z[0].detach().clone(), recent_states={},
+                frame0_id=frame_ids[0], recent_states={},
                 global_phi=geo['phi'].detach(),
                 canonical_origin=canonical['origin'].detach(), canonical_scale=canonical['scale'].detach(),
                 satellite_features=sat_features.detach(), satellite_spatial=geo['satellite_spatial'].detach(),

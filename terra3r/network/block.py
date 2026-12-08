@@ -82,14 +82,20 @@ class SatelliteMatchingBlock(nn.Module):
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.qkv = deepcopy(block.global_attn.attn.qkv)
+        self.cross_projection = deepcopy(block.global_attn.attn.proj)
+        self.cross_mlp = deepcopy(block.global_attn.mlp)
+        self.cross_gates = nn.Parameter(block.g_global.detach().clone())
         self.prior_encoder = AlignmentPriorEncoder(block.inj.in_features)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
         self.qkv.load_state_dict(block.global_attn.attn.qkv.state_dict())
+        self.cross_projection.load_state_dict(block.global_attn.attn.proj.state_dict())
+        self.cross_mlp.load_state_dict(block.global_attn.mlp.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
+            self.cross_gates.copy_(block.g_global)
 
     def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, modulation=None,
                 matching=None):
@@ -126,10 +132,10 @@ class SatelliteMatchingBlock(nn.Module):
                 item['q_sat'] = q[i, :count][:, indices + 1]
                 item['k_uav'] = k[i, :count][:, labels['uav_indices']]
         h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
-        h = attn.proj(h.transpose(1, 2).reshape(batch, -1, dim))
-        sat = sat + block.g_global[0] * global_block.ls1(h)
-        sat = sat + block.g_global[1] * global_block.ls2(global_block.mlp(global_block.norm2(sat)))
-        sat = block.g_global[2] * sat
+        h = self.cross_projection(h.transpose(1, 2).reshape(batch, -1, dim))
+        sat = sat + self.cross_gates[0] * global_block.ls1(h)
+        sat = sat + self.cross_gates[1] * global_block.ls2(self.cross_mlp(global_block.norm2(sat)))
+        sat = self.cross_gates[2] * sat
         if satellite_mask is None:
             return block._rescale(sat)
         rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)

@@ -136,7 +136,7 @@ def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, dev
             archive_window(archive, indices, batch_output, images[indices], solver.state)
     elif mode == 'incremental':
         solver = TerraIncrementalAlignment(model, satellite.to(device), bounds, args.bootstrap_calls,
-                                           args.calls, not args.unlock_anchor, options)
+                                           args.calls, options)
         result = solver.bootstrap(load_images(paths[:6], size).to(device))
         if args.animate:
             history.append({'frames': 6, 'cameras': result['camera_xy_m'].float().cpu().tolist()})
@@ -237,7 +237,6 @@ def main():
     parser.add_argument('--max-frames', type=int)
     parser.add_argument('--bootstrap-calls', type=int, default=16)
     parser.add_argument('--calls', type=int, default=8)
-    parser.add_argument('--unlock-anchor', action='store_true')
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride

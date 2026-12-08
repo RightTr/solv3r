@@ -235,7 +235,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     scheduler.load_state_dict(state['scheduler'])
 
 
-def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False):
+def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False,
+                        satellite_trainable=None):
     """Train satellite QKV and SAH; optionally train the prior or matching head."""
     model.requires_grad_(False)
     model.ray_head.requires_grad_(not freeze_uav)
@@ -245,6 +246,16 @@ def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_ali
     model.refiner.qkv.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
     model.matching_head.requires_grad_(matching_mode == 'output_infonce')
+    options = satellite_trainable or {}
+    model.satellite_encoder.position_projection.requires_grad_(options.get('position_projection', False))
+    model.satellite_encoder.output_projection.requires_grad_(options.get('output_projection', False))
+    model.satellite_encoder.view_token.requires_grad_(options.get('view_token', False))
+    model.refiner.satellite_frame.requires_grad_(options.get('frame_attention', False))
+    model.refiner.satellite_inj.requires_grad_(options.get('input_injection', False))
+    model.refiner.satellite_gates.requires_grad_(options.get('gates', False))
+    model.refiner.cross_projection.requires_grad_(options.get('cross_output_projection', False))
+    model.refiner.cross_mlp.requires_grad_(options.get('cross_mlp', False))
+    model.refiner.cross_gates.requires_grad_(options.get('cross_gates', False))
 
 
 
@@ -313,7 +324,8 @@ def main():
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
-                                                                         'loss': config['loss']}, indent=2))
+                                         'loss': config['loss'],
+                                         'satellite_trainable': config.get('satellite_trainable', {})}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
@@ -333,7 +345,7 @@ def main():
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
         model.load_state_dict(state['model'], strict=True)
     configure_alignment(model, args.freeze_uav, config['loss'].get('matching_mode', 'cosine'),
-                        args.use_alignment_prior)
+                        args.use_alignment_prior, config.get('satellite_trainable'))
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
@@ -348,6 +360,8 @@ def main():
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
         {'params': list(model.refiner.qkv.parameters()), 'lr': args.qkv_lr, 'name': 'satellite_qkv'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
+                   list(model.refiner.cross_projection.parameters()) + list(model.refiner.cross_mlp.parameters()) +
+                   [model.refiner.cross_gates] +
                    list(model.refiner.prior_encoder.parameters()) +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],
          'lr': args.satellite_lr, 'name': 'satellite'},
