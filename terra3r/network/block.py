@@ -93,7 +93,8 @@ class SatelliteMatchingBlock(nn.Module):
             self.satellite_gates.copy_(block.g_frame)
             self.cross_gates.copy_(block.g_global)
 
-    def forward(self, block, z, satellite, satellite_pos, satellite_mask=None, modulation=None, attention_stats=None):
+    def forward(self, block, z, satellite, satellite_pos, satellite_mask=None, modulation=None, attention_stats=None,
+                matching=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
@@ -116,6 +117,16 @@ class SatelliteMatchingBlock(nn.Module):
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(torch.cat((uav_kv[:, :, 0], sat_kv[:, :, 0]), dim=1).transpose(1, 2))
         v = torch.cat((uav_kv[:, :, 1], sat_kv[:, :, 1]), dim=1).transpose(1, 2)
+        if matching is not None:
+            for i, item in enumerate(matching):
+                labels = item['labels']
+                if labels is not None:
+                    count = item['heads']
+                    if not 1 <= count <= heads:
+                        raise ValueError(f'matching_heads must be between 1 and {heads}')
+                    indices = labels['sat_indices'][:128]
+                    item['q_sat'] = q[i, :count][:, indices + 1]
+                    item['k_uav'] = k[i, :count][:, labels['uav_indices']]
         kv_mask = None
         if satellite_mask is not None:
             valid_uav = torch.ones(batch, uav.shape[1], device=sat.device, dtype=torch.bool)

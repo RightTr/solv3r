@@ -43,6 +43,8 @@
       "point_3d": 0.2
     },
     "lambda_matching": 0.05,
+    "matching_mode": "cosine",
+    "matching_heads": 4,
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,

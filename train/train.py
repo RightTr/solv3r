@@ -84,7 +84,7 @@ def prepare_matching(model, sample, criterion):
                              overlap_threshold=criterion.matching_overlap_threshold,
                              min_valid_fraction=criterion.matching_min_valid_fraction,
                              negative_margin_patches=criterion.matching_negative_margin_patches)
-    return {'labels': labels}
+    return {'labels': labels, 'mode': criterion.matching_mode, 'heads': criterion.matching_heads}
 
 
 class TrainingStep(torch.nn.Module):
@@ -116,9 +116,13 @@ class TrainingStep(torch.nn.Module):
         tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
         positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
         mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
+        matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
+                    if compute_loss and self.criterion.lambda_matching else None)
+        qk = matching if matching is not None and self.criterion.matching_mode == 'qk_infonce' else None
         attention_stats = {} if collect_attention else None
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
-                                              calls=calls, previous_view=previous_view, attention_stats=attention_stats)
+                                              calls=calls, previous_view=previous_view, attention_stats=attention_stats,
+                                              matching=qk)
         phi, view = model.alignment_head(satellite, return_view=True)
         if not compute_loss:
             return None, None, view
@@ -127,10 +131,10 @@ class TrainingStep(torch.nn.Module):
         decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
         losses = []
         for i, sample in enumerate(samples):
-            labels = prepare_matching(model, sample, self.criterion) if self.criterion.lambda_matching else None
+            labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i]}
             if labels is not None:
-                geo['matching'] = {'labels': labels['labels'], 'uav_tokens': z[i, :, model.patch_start_idx:],
+                geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
