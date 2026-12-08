@@ -41,11 +41,28 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates, pos=None, mask=None):
-        h = self.ls1(self.attn(self.norm1(x), pos=pos, mask=mask))
+    def forward(self, x, gates, pos=None, mask=None, attn_fn=None):
+        norm = self.norm1(x)
+        h = self.ls1(self.attn(norm, pos=pos, mask=mask) if attn_fn is None else attn_fn(norm))
         x = x + gates[0] * h
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
+
+
+def _attn_kv(projection, k_norm, x, heads):
+    batch, count, dim = x.shape
+    qkv = projection(x).reshape(batch, count, 3, heads, dim // heads).permute(2, 0, 3, 1, 4)
+    return k_norm(qkv[1]).to(qkv[2].dtype), qkv[2]
+
+
+def _attn_with_cache(attn, x, k_cache, v_cache):
+    batch, count, dim = x.shape
+    qkv = attn.qkv(x).reshape(batch, count, 3, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+    q, k, v = qkv.unbind(0)
+    keys = torch.cat((k_cache, attn.k_norm(k).to(v.dtype)), dim=2)
+    values = torch.cat((v_cache, v), dim=2)
+    out = F.scaled_dot_product_attention(attn.q_norm(q).to(v.dtype), keys, values)
+    return attn.proj(out.transpose(1, 2).reshape(batch, count, dim))
 
 
 class SolverBlock(nn.Module):
@@ -71,7 +88,28 @@ class SolverBlock(nn.Module):
 
     def _rescale(self, y):
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
+        return self._rescale_with_rms(y, rms)
+
+    def _rescale_with_rms(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
+
+    def cache(self, z, x0, pos):
+        views, patches, dim = z.shape
+        frame = self._frame(z, x0, pos).reshape(1, views * patches, dim)
+        attention = self.global_attn.attn
+        k, v = _attn_kv(attention.qkv, attention.k_norm, self.global_attn.norm1(frame), attention.num_heads)
+        sum_sq = self.global_attn(frame, self.g_global).float().square().sum()
+        return {'k': k, 'v': v, 'sum_sq': sum_sq, 'numel': z.numel(), 'frame': frame.reshape(views, patches, dim)}
+
+    def forward_cached(self, z, x0, pos, cache):
+        views, patches, dim = z.shape
+        frame = self._frame(z, x0, pos)
+        attention = self.global_attn.attn
+        y = self.global_attn(frame.reshape(1, views * patches, dim), self.g_global,
+                             attn_fn=lambda x: _attn_with_cache(attention, x, cache['k'], cache['v']))
+        y = y.reshape(views, patches, dim)
+        rms = ((cache['sum_sq'] + y.float().square().sum()) / (cache['numel'] + y.numel())).clamp_min(1e-12).sqrt()
+        return self._rescale_with_rms(y, rms), frame
 
 
 class SatelliteMatchingBlock(nn.Module):
@@ -97,8 +135,15 @@ class SatelliteMatchingBlock(nn.Module):
             self.satellite_gates.copy_(block.g_frame)
             self.cross_gates.copy_(block.g_global)
 
+    def cache(self, block, frame):
+        dim = frame.shape[-1]
+        norm = block.global_attn.norm1(frame.reshape(1, -1, dim))
+        attn = block.global_attn.attn
+        k, v = _attn_kv(self.qkv, attn.k_norm, norm, attn.num_heads)
+        return {'k': k, 'v': v}
+
     def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, modulation=None,
-                matching=None):
+                matching=None, held_kv=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
@@ -120,6 +165,9 @@ class SatelliteMatchingBlock(nn.Module):
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
         v = uav_kv[:, :, 1].transpose(1, 2)
+        if held_kv is not None:
+            k = torch.cat((held_kv['k'], k.to(v.dtype)), dim=2)
+            v = torch.cat((held_kv['v'], v), dim=2)
         if matching is not None:
             for i, item in enumerate(matching):
                 labels = item['labels']

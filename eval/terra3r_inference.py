@@ -119,6 +119,17 @@ ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', da
 
 
 
+def archived_cameras(archive, state, device):
+    positions = []
+    for file in sorted(archive.glob('*.npz')):
+        with np.load(file) as data:
+            positions.append(data['pose'][:3, 3].copy())
+    uv = project_to_satellite(torch.as_tensor(np.stack(positions), device=device), state.global_phi)
+    box = state.satellite_bounds
+    xy = (box[:2] + box[2:]) / 2 + (uv - .5) * uv.new_tensor((1., -1.)) * (box[2:] - box[:2]).max()
+    return {'frames': len(positions), 'cameras': xy.float().cpu().tolist()}
+
+
 def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, device):
     archive = out / 'geometry'
     archive.mkdir(parents=True, exist_ok=True)
@@ -151,23 +162,36 @@ def run_mode(mode, model, satellite, paths, size, bounds, config, args, out, dev
             output = {key: value[indices] for key, value in result['output'].items()}
             archive_window(archive, indices, output, images, solver.state)
     else:
-        solver = TerraStreamingAlignment(model, satellite.to(device), bounds, args.bootstrap_calls,
-                                         args.calls, options)
-        frames = (load_images([path], size)[0].to(device) for path in paths)
-        for result in solver.sequence(frames):
+        if device.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(device)
+        solver = TerraStreamingAlignment(
+            model, satellite.to(device), bounds, anchors=args.anchors, recent=args.recent, memory=args.memory,
+            memory_stride=args.memory_stride, bootstrap_calls=args.bootstrap_calls, calls=args.calls,
+            enable_refresh=args.enable_refresh, refresh_check=args.refresh_check, refresh_tau=args.refresh_tau,
+            canonical_options=options, use_state_offset=not args.no_state_offset)
+        first = load_images(paths[:args.anchors], size).to(device)
+        result = solver.bootstrap(first)
+        archive_window(archive, result['frame_ids'], result['output'], first, solver.state)
+        if args.animate:
+            history.append(archived_cameras(archive, solver.state, device))
+        timings, new_count = [], 0
+        for start in range(args.anchors, len(paths), args.new_frames):
+            images = load_images(paths[start:start + args.new_frames], size).to(device)
+            result = solver.add_frames(images)
+            timings.append(result['latency_ms'])
+            new_count += result['new_frames']
             ids = result['frame_ids']
-            images = load_images([paths[i] for i in ids], size).to(device)
-            archive_window(archive, ids, result['output'], images, solver.state)
+            window = load_images([paths[i] for i in ids], size).to(device)
+            archive_window(archive, ids, result['output'], window, solver.state)
             if args.animate:
-                positions = []
-                for file in sorted(archive.glob('*.npz')):
-                    with np.load(file) as data:
-                        positions.append(data['pose'][:3, 3].copy())
-                positions = torch.as_tensor(np.stack(positions), device=device)
-                uv = project_to_satellite(positions, solver.state.global_phi)
-                box = solver.state.satellite_bounds
-                xy = (box[:2] + box[2:]) / 2 + (uv - .5) * uv.new_tensor((1., -1.)) * (box[2:] - box[:2]).max()
-                history.append({'frames': len(positions), 'cameras': xy.float().cpu().tolist()})
+                history.append(archived_cameras(archive, solver.state, device))
+        (out / 'cache_metrics.json').write_text(json.dumps({
+            'refresh_count': solver.state.refresh_count, 'cache_rebuild_count': solver.state.cache_rebuild_count,
+            'held_frames': len(solver.state.anchor_ids) + len(solver.state.memory_ids),
+            'active_frames': len(solver.state.recent_ids),
+            'latency_ms_per_frame': float(sum(timings) / new_count) if new_count else None,
+            'peak_gpu_memory_gb': torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == 'cuda' else None,
+        }, indent=2) + '\n')
     names = [os.path.basename(path) for path in paths]
     exported = export_result(out, satellite, solver.state, names, f'Terra3R {mode}', args.html)
     if history:
@@ -198,6 +222,10 @@ def plot_results(results, satellite, bounds, ground_truth, output):
                     path_effects=outline, label='Predicted cameras')
             metrics = {'sah_scale': float(np.exp(result['phi'][5])),
                        'canonical_scale': result['canonical_scale']}
+            finite_step = np.isfinite(pred[1:]).all(axis=1) & np.isfinite(pred[:-1]).all(axis=1)
+            if finite_step.any():
+                steps = np.linalg.norm(np.diff(pred, axis=0)[finite_step], axis=1)
+                metrics.update(trajectory_step_mean_m=float(steps.mean()), trajectory_step_max_m=float(steps.max()))
             title = f'{mode} / {condition}'
             if ground_truth is not None:
                 ax.plot(ground_truth[:, 0], ground_truth[:, 1], '-o', color='black', linewidth=2,
@@ -207,6 +235,10 @@ def plot_results(results, satellite, bounds, ground_truth, output):
                     error = np.linalg.norm(pred[mask] - ground_truth[mask], axis=1)
                     metrics.update(xy_mean_m=float(error.mean()), xy_rmse_m=float(np.sqrt(np.mean(error ** 2))),
                                    valid_frames=int(mask.sum()))
+                    pairs = mask[1:] & mask[:-1]
+                    if pairs.any():
+                        rel = np.diff(pred, axis=0)[pairs] - np.diff(ground_truth, axis=0)[pairs]
+                        metrics['rpe_translation_xy_rmse_m'] = float(np.sqrt(np.mean(np.square(rel).sum(axis=1))))
                     title += f" | XY mean {metrics['xy_mean_m']:.1f} m"
             summary.setdefault(mode, {})[condition] = metrics
             ax.set(xlabel='Easting (m)', ylabel='Northing (m)', title=title, aspect='equal')
@@ -237,6 +269,15 @@ def main():
     parser.add_argument('--max-frames', type=int)
     parser.add_argument('--bootstrap-calls', type=int, default=16)
     parser.add_argument('--calls', type=int, default=8)
+    parser.add_argument('--anchors', type=int, default=6)
+    parser.add_argument('--recent', type=int, default=6)
+    parser.add_argument('--memory', type=int, default=16)
+    parser.add_argument('--memory-stride', type=int, default=16)
+    parser.add_argument('--new-frames', type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument('--enable-refresh', action='store_true')
+    parser.add_argument('--refresh-check', type=int, default=4)
+    parser.add_argument('--refresh-tau', type=float, default=.02)
+    parser.add_argument('--no-state-offset', action='store_true')
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride
@@ -263,8 +304,10 @@ def main():
         perm = torch.randperm(len(patches), generator=torch.Generator().manual_seed(42))
         conditions['shuffled'] = patches[perm].reshape(rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape_as(correct)
     paths = list_images(args.images, args.stride, args.max_frames)
-    if len(paths) < 6 and any(mode != 'offline' for mode in args.mode):
+    if len(paths) < 6 and 'incremental' in args.mode:
         parser.error('incremental and streaming require at least six UAV frames')
+    if 'streaming' in args.mode and len(paths) < args.anchors:
+        parser.error('cached streaming requires at least --anchors frames')
     ground_truth = None
     if args.gt_csv:
         with open(args.gt_csv, newline='') as file:

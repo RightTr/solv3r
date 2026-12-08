@@ -225,8 +225,6 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
-    if old_args.get('batch_size', 1) != args.batch_size:
-        raise ValueError('Resume requires the same per-GPU batch size')
     if old_args.get('use_alignment_prior', True) != args.use_alignment_prior:
         raise ValueError('Resume requires the same alignment prior setting; use --init-checkpoint to start a new phase')
     model.load_state_dict(state['model'], strict=True)
@@ -246,16 +244,19 @@ def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_ali
     model.refiner.qkv.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
     model.matching_head.requires_grad_(matching_mode == 'output_infonce')
-    options = satellite_trainable or {}
-    model.satellite_encoder.position_projection.requires_grad_(options.get('position_projection', False))
-    model.satellite_encoder.output_projection.requires_grad_(options.get('output_projection', False))
-    model.satellite_encoder.view_token.requires_grad_(options.get('view_token', False))
-    model.refiner.satellite_frame.requires_grad_(options.get('frame_attention', False))
-    model.refiner.satellite_inj.requires_grad_(options.get('input_injection', False))
-    model.refiner.satellite_gates.requires_grad_(options.get('gates', False))
-    model.refiner.cross_projection.requires_grad_(options.get('cross_output_projection', False))
-    model.refiner.cross_mlp.requires_grad_(options.get('cross_mlp', False))
-    model.refiner.cross_gates.requires_grad_(options.get('cross_gates', False))
+    modules = {
+        'position_projection': model.satellite_encoder.position_projection,
+        'output_projection': model.satellite_encoder.output_projection,
+        'view_token': model.satellite_encoder.view_token,
+        'frame_attention': model.refiner.satellite_frame,
+        'input_injection': model.refiner.satellite_inj,
+        'gates': model.refiner.satellite_gates,
+        'cross_output_projection': model.refiner.cross_projection,
+        'cross_mlp': model.refiner.cross_mlp,
+        'cross_gates': model.refiner.cross_gates,
+    }
+    for name, module in modules.items():
+        module.requires_grad_((satellite_trainable or {}).get(name, False))
 
 
 

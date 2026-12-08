@@ -1,118 +1,208 @@
-"""Inference-only, fixed-crop streaming alignment for a single UAV sequence."""
+"""Bounded held/active Terra3R streaming with separate geometry and satellite KV."""
 if __name__ == '__main__':
     import sys
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from collections import deque
 from dataclasses import dataclass
-from itertools import islice, zip_longest
+from itertools import islice
+from time import perf_counter
 
 import torch
 
-from terra3r.network.cameras import canonicalize_geometry
+from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 
 
 @dataclass
 class TerraStreamingState:
-    frame0_id: object
-    recent_states: dict
-    global_phi: torch.Tensor
-    canonical_origin: torch.Tensor
-    canonical_scale: torch.Tensor
+    anchor_ids: list
+    memory_ids: list
+    recent_ids: list
+    x0: dict
+    z: dict
+    pos: dict
+    held_cache: dict | None
+    cache_key: tuple | None
     satellite_features: torch.Tensor
     satellite_spatial: torch.Tensor
     satellite_bounds: torch.Tensor
+    global_phi: torch.Tensor
+    canonical_origin: torch.Tensor
+    canonical_scale: torch.Tensor
+    anchor_pose: torch.Tensor
+    refresh_count: int = 0
+    cache_rebuild_count: int = 0
+    steps: int = 0
 
 
 class TerraStreamingAlignment:
-    """Reuse one fixed satellite crop while processing overlapping six-frame windows.
+    """Keep anchors and selected memory fixed while refining recent/new frames.
 
-    Frames and satellite images use the same preprocessing and device as offline
-    inference. Call ``step`` with six ordered IDs and images, or ``sequence``
-    for the standard anchor + recent + new schedule. Spatial satellite tokens
-    persist across windows; the view token starts fresh. No ground truth is used.
+    Input images and satellite crop must already be on the model device. The
+    controller keeps only held/recent states; callers archive decoded geometry.
+    Refresh is opt-in and refuses a changed anchor gauge rather than silently
+    mixing already archived geometry with a different reference.
     """
-
-    def __init__(self, model, satellite_image, satellite_bounds, bootstrap_calls=16, calls=8,
-                 canonical_options=None):
-        self.model = model
-        self.satellite_image = satellite_image.detach().clone()
-        self.satellite_bounds = torch.as_tensor(satellite_bounds, device=satellite_image.device,
-                                                dtype=torch.float32).detach().clone()
-        self.bootstrap_calls = bootstrap_calls
-        self.calls = calls
-        self.canonical_options = canonical_options or {}
+    def __init__(self, model, satellite_image, satellite_bounds, anchors=6, recent=6, memory=16,
+                 memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=False,
+                 refresh_check=4, refresh_tau=.02, canonical_options=None, use_state_offset=True):
+        if model.satellite_uav_source != 'frame':
+            raise ValueError('Cached satellite attention requires satellite_uav_source="frame"')
+        if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
+            raise ValueError('Invalid cached streaming window settings')
+        self.model, self.satellite_image = model, satellite_image.detach().clone()
+        self.bounds = torch.as_tensor(satellite_bounds, device=satellite_image.device, dtype=torch.float32).clone()
+        self.anchors, self.recent_limit, self.memory_limit = anchors, recent, memory
+        self.memory_stride, self.bootstrap_calls, self.calls = memory_stride, bootstrap_calls, calls
+        self.enable_refresh, self.refresh_check, self.refresh_tau = enable_refresh, refresh_check, refresh_tau
+        self.canonical_options, self.use_state_offset = canonical_options or {}, use_state_offset
         self.state = None
+        self.last_id = None
+
+    def _encode(self, images, reference=False):
+        n, _, height, width = images.shape
+        features = self.model.encode_images(images)
+        tokens = self.model.view_tokens(n if reference else n + 1)
+        if not reference:
+            tokens = tokens[1:]
+        return torch.cat((tokens, features), dim=1).float(), self.model.rope_positions(n, height, width, images.device)
+
+    def _satellite(self, features, spatial=None):
+        model = self.model
+        static = model.encode_satellite(self.satellite_image[None], features=features)
+        sat0 = torch.cat((model.satellite_encoder.view_token, static['features'][None]), dim=1)
+        height, width = static['grid_size']
+        pos = model.position_getter(1, height, width, sat0.device) + 1
+        pos = torch.cat((pos.new_zeros(1, 1, 2), pos), dim=1)
+        sat = sat0 if spatial is None else torch.cat((sat0[:, :1], spatial), dim=1)
+        return sat0, sat, pos
 
     @torch.inference_mode()
-    def step(self, frame_ids, images):
-        """Process one window; return its geometry and the bounded streaming state."""
-        if len(frame_ids) != 6 or images.shape[0] != 6 or len(set(frame_ids)) != 6:
-            raise ValueError('Each streaming window must contain six distinct frames')
-        if self.state is not None and frame_ids[0] != self.state.frame0_id:
-            raise ValueError('The first frame must remain the sequence anchor')
-        model = self.model
-        _, _, height, width = images.shape
-        features = model.encode_images(images)
-        x0 = torch.cat((model.view_tokens(len(images)), features), dim=1).float()
-        pos = model.rope_positions(len(images), height, width, images.device)
-        if self.state is None:
-            encoder = model.satellite_encoder
-            sat_features = encoder.backbone((self.satellite_image[None] - encoder._mean) / encoder._std)
-            initial_z = satellite_spatial = None
-            calls = self.bootstrap_calls
-        else:
-            sat_features = self.state.satellite_features
-            initial_z = x0.clone()
-            for index, frame_id in enumerate(frame_ids):
-                if frame_id in self.state.recent_states:
-                    initial_z[index] = self.state.recent_states[frame_id]
-            satellite_spatial = self.state.satellite_spatial
-            calls = self.calls
-        satellite = model.encode_satellite(self.satellite_image[None], features=sat_features)
-        z, geo = model.solve(x0, pos, satellite, calls=calls, initial_z=initial_z,
-                             satellite_spatial=satellite_spatial,
-                             return_satellite_state=True)
-        output = model.decode(z, height, width, pos)
-        output['geo_state'] = geo
-        if self.state is None:
-            canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
-            self.state = TerraStreamingState(
-                frame0_id=frame_ids[0], recent_states={},
-                global_phi=geo['phi'].detach(),
-                canonical_origin=canonical['origin'].detach(), canonical_scale=canonical['scale'].detach(),
-                satellite_features=sat_features.detach(), satellite_spatial=geo['satellite_spatial'].detach(),
-                satellite_bounds=self.satellite_bounds,
-            )
-        state = self.state
-        state.recent_states = {frame_id: z[i].detach().clone() for i, frame_id in enumerate(frame_ids)}
-        state.global_phi = geo['phi'].detach()
-        state.satellite_spatial = geo['satellite_spatial'].detach()
-        return {'frame_ids': list(frame_ids), 'output': output, 'state': state}
+    def bootstrap(self, images):
+        if self.state is not None or len(images) != self.anchors:
+            raise ValueError('Bootstrap requires one new session and exactly anchors frames')
+        self.hw = tuple(images.shape[-2:])
+        x0, pos = self._encode(images, reference=True)
+        enc = self.model.satellite_encoder
+        features = enc.backbone((self.satellite_image[None] - enc._mean) / enc._std)
+        satellite = self.model.encode_satellite(self.satellite_image[None], features=features)
+        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls, return_satellite_state=True)
+        output = self.model.decode(z, *self.hw, pos)
+        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
+        pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0][0].clone()
+        ids = list(range(self.anchors))
+        self.state = TerraStreamingState(
+            ids, [], [], {i: x0[i].detach().clone() for i in ids}, {i: z[i].detach().clone() for i in ids},
+            {i: pos[i].detach().clone() for i in ids}, None, None, features.detach(),
+            geo['satellite_spatial'].detach(), self.bounds, geo['phi'].detach(), canonical['origin'].detach(),
+            canonical['scale'].detach(), pose.detach())
+        self.last_id = ids[-1]
+        return {'frame_ids': ids, 'output': output, 'state': self.state, 'refresh': False}
 
-    def sequence(self, images, frame_ids=None):
-        """Consume frames lazily and yield anchor + recent + up to three new frames."""
-        if frame_ids is None:
-            frames = enumerate(images)
+    def _cache(self, held):
+        state, block = self.state, self.model.block
+        key = (tuple(held), state.refresh_count)
+        if key != state.cache_key:
+            z = torch.stack([state.z[i] for i in held])
+            x = torch.stack([state.x0[i] for i in held])
+            pos = torch.stack([state.pos[i] for i in held])
+            geometry = block.cache(z, x, pos)
+            satellite = self.model.refiner.cache(block, geometry.pop('frame'))
+            state.held_cache = {'geometry': geometry, 'satellite': satellite}
+            state.cache_key = key
+            state.cache_rebuild_count += 1
+        return state.held_cache
+
+    @torch.inference_mode()
+    def add_frames(self, images):
+        if self.state is None:
+            raise ValueError('Call bootstrap first')
+        if not 1 <= len(images) <= 3 or tuple(images.shape[-2:]) != self.hw:
+            raise ValueError('Add one to three frames with the bootstrap image size')
+        state, model = self.state, self.model
+        if images.device.type == 'cuda':
+            torch.cuda.synchronize(images.device)
+        start = perf_counter()
+        x0_new, pos_new = self._encode(images)
+        new_ids = list(range(self.last_id + 1, self.last_id + len(images) + 1))
+        offset = state.z[self.last_id] - state.x0[self.last_id] if self.use_state_offset else 0
+        held = state.anchor_ids + state.memory_ids
+        active = state.recent_ids + new_ids
+        ids = held + active
+        previous = held + state.recent_ids
+        x = torch.cat((torch.stack([state.x0[i] for i in previous]), x0_new), dim=0)
+        z = torch.cat((torch.stack([state.z[i] for i in previous]), x0_new + offset), dim=0)
+        pos = torch.cat((torch.stack([state.pos[i] for i in previous]), pos_new), dim=0)
+        count = len(held)
+        refresh = False
+        next_step = state.steps + 1
+        if self.enable_refresh and next_step % self.refresh_check == 0:
+            frame = model.block._frame(z, x, pos)
+            candidate = model.block.global_attn(frame.reshape(1, -1, frame.shape[-1]), model.block.g_global)
+            candidate = model.block._rescale(candidate).reshape_as(z)
+            refresh = bool((candidate[:count] - z[:count]).float().norm() /
+                           z[:count].float().norm().clamp_min(1e-12) > self.refresh_tau)
+        sat0, sat, sat_pos = self._satellite(state.satellite_features, state.satellite_spatial)
+        if refresh:
+            satellite = model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
+            z, geo = model.solve(x, pos, satellite, calls=self.calls, initial_z=z,
+                                 satellite_spatial=state.satellite_spatial, return_satellite_state=True)
+            anchor_output = model.decode(z[:1], *self.hw, pos[:1])
+            current_pose = pose_enc_to_extri_intri(anchor_output['pose_enc'].float())[0][0]
+            canonical = canonicalize_geometry(anchor_output['world_points'], anchor_output['pose_enc'],
+                                               **self.canonical_options)
+            if (not torch.allclose(current_pose, state.anchor_pose, rtol=1e-4, atol=1e-4) or
+                    not torch.allclose(canonical['scale'], state.canonical_scale, rtol=1e-4, atol=1e-4)):
+                raise RuntimeError('Refresh changed the anchor gauge; archived geometry cannot be mixed safely')
+            state.refresh_count += 1
+            state.cache_key = None
+            spatial, phi = geo['satellite_spatial'], geo['phi']
         else:
-            missing = object()
-            def paired():
-                for frame_id, image in zip_longest(frame_ids, images, fillvalue=missing):
-                    if frame_id is missing or image is missing:
-                        raise ValueError('Frame IDs and images must have the same length')
-                    yield frame_id, image
-            frames = paired()
-        first = list(islice(frames, 6))
-        if len(first) < 6:
-            raise ValueError('A sequence needs at least six frames')
-        anchor = first[0]
-        recent = deque(first[1:], maxlen=4)
-        yield self.step([item[0] for item in first], torch.stack([item[1] for item in first]))
-        while new := list(islice(frames, 3)):
-            window = [anchor, *list(recent)[-(5 - len(new)):], *new]
-            yield self.step([item[0] for item in window], torch.stack([item[1] for item in window]))
-            recent.extend(new)
+            cache = self._cache(held)
+            active_z = z[count:]
+            for _ in range(self.calls):
+                active_z, frame = model.block.forward_cached(active_z, x[count:], pos[count:], cache['geometry'])
+                sat = model.refiner(model.block, frame, sat, sat0, sat_pos, held_kv=cache['satellite'])
+            z = torch.cat((z[:count], active_z), dim=0)
+            phi, _ = model.alignment_head(sat, sat_pos)
+            spatial, phi = sat[:, 1:], phi[0]
+        for j, frame_id in enumerate(new_ids):
+            state.x0[frame_id], state.pos[frame_id] = x0_new[j].detach(), pos_new[j].detach()
+        self.last_id = new_ids[-1]
+        state.steps = next_step
+        for i, frame_id in enumerate(ids):
+            state.z[frame_id] = z[i].detach().clone()
+        state.satellite_spatial, state.global_phi = spatial.detach(), phi.detach()
+        output = model.decode(z, *self.hw, pos)
+        state.recent_ids.extend(new_ids)
+        while len(state.recent_ids) > self.recent_limit:
+            old = state.recent_ids.pop(0)
+            if old % self.memory_stride == 0 and self.memory_limit:
+                state.memory_ids.append(old)
+                removed = state.memory_ids.pop(0) if len(state.memory_ids) > self.memory_limit else None
+            else:
+                removed = old
+            if removed is not None:
+                for store in (state.x0, state.z, state.pos):
+                    del store[removed]
+        if refresh:
+            self._cache(state.anchor_ids + state.memory_ids)
+        if images.device.type == 'cuda':
+            torch.cuda.synchronize(images.device)
+        return {'frame_ids': ids, 'output': output, 'state': state, 'refresh': refresh,
+                'latency_ms': (perf_counter() - start) * 1000, 'new_frames': len(new_ids)}
+
+    def sequence(self, images, new_frames=3):
+        """Consume an iterable lazily, solving anchors and then one to three frames."""
+        if new_frames not in (1, 2, 3):
+            raise ValueError('new_frames must be 1, 2 or 3')
+        frames = iter(images)
+        first = list(islice(frames, self.anchors))
+        if len(first) != self.anchors:
+            raise ValueError('A sequence needs at least anchors frames')
+        yield self.bootstrap(torch.stack(first))
+        while batch := list(islice(frames, new_frames)):
+            yield self.add_frames(torch.stack(batch))
 
 
 if __name__ == '__main__' and '--history' in sys.argv:
