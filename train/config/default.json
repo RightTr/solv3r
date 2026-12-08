@@ -2,6 +2,7 @@
   "model": {
     "matching_dim": 256,
     "matching_temperature": 0.1,
+    "satellite_qkv_mode": "direct",
     "satellite_uav_source": "frame",
     "matching_uav_source": "frame"
   },
@@ -30,9 +31,9 @@
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 8,
-    "output": "experiments/terra3r_stage1_delta_alignment",
+    "output": "experiments/terra3r_satellite_qkv_alignment",
     "satellite_lr": 2e-05,
-    "delta_lr": 0.0001,
+    "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "solver_lr": 1e-06,
     "geometry_head_lr": 3e-06

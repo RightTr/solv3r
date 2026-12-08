@@ -85,17 +85,25 @@ class SolverBlock(nn.Module):
 
 class SatelliteMatchingBlock(nn.Module):
     """Update the satellite state by reading the current UAV state."""
-    def __init__(self, block):
+    def __init__(self, block, qkv_mode='direct'):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
-        self.qkv_delta = QKVDelta(block.inj.in_features)
+        self.qkv_mode = qkv_mode
+        if qkv_mode == 'direct':
+            self.qkv = deepcopy(block.global_attn.attn.qkv)
+        elif qkv_mode == 'delta':
+            self.qkv_delta = QKVDelta(block.inj.in_features)
+        else:
+            raise ValueError(f'Unknown satellite QKV mode: {qkv_mode}')
         self.prior_encoder = AlignmentPriorEncoder(block.inj.in_features)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
+        if self.qkv_mode == 'direct':
+            self.qkv.load_state_dict(block.global_attn.attn.qkv.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
@@ -116,10 +124,13 @@ class SatelliteMatchingBlock(nn.Module):
         heads, head_dim = attn.num_heads, attn.head_dim
         sat_norm = global_block.norm1(sat)
         uav_norm = global_block.norm1(uav)
-        sat_qkv = attn.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)
-        sat_q = sat_qkv[:, :, 0] + self.qkv_delta.query(sat_norm).reshape(batch, -1, heads, head_dim)
-        uav_kv = attn.qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
-        uav_kv = uav_kv + self.qkv_delta.key_value(uav_norm).reshape(batch, -1, 2, heads, head_dim)
+        qkv = self.qkv if self.qkv_mode == 'direct' else attn.qkv
+        sat_qkv = qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)
+        sat_q = sat_qkv[:, :, 0]
+        uav_kv = qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
+        if self.qkv_mode == 'delta':
+            sat_q = sat_q + self.qkv_delta.query(sat_norm).reshape(batch, -1, heads, head_dim)
+            uav_kv = uav_kv + self.qkv_delta.key_value(uav_norm).reshape(batch, -1, 2, heads, head_dim)
         sat_kv = sat_qkv[:, :, 1:]
         kv = torch.cat((uav_kv, sat_kv), dim=1)
         q = attn.q_norm(sat_q.transpose(1, 2))

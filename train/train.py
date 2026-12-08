@@ -239,13 +239,14 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False):
-    """Train QKV Delta and SAH; optionally train the prior or output matching head."""
+    """Train satellite QKV and SAH; optionally train the prior or matching head."""
     model.requires_grad_(False)
     model.ray_head.requires_grad_(not freeze_uav)
     model.depth_head.requires_grad_(not freeze_uav)
     model.camera_head.requires_grad_(not freeze_uav)
     model.alignment_head.requires_grad_(True)
-    model.refiner.qkv_delta.requires_grad_(True)
+    qkv = model.refiner.qkv if model.refiner.qkv_mode == 'direct' else model.refiner.qkv_delta
+    qkv.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
     model.matching_head.requires_grad_(matching_mode == 'output_infonce')
 
@@ -273,7 +274,7 @@ def make_args():
     parser.add_argument('--resume')
     parser.add_argument('--init-checkpoint')
     parser.add_argument('--satellite-lr', type=float)
-    parser.add_argument('--delta-lr', type=float)
+    parser.add_argument('--qkv-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--solver-lr', type=float)
     parser.add_argument('--geometry-head-lr', type=float)
@@ -349,7 +350,8 @@ def main():
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
-        {'params': list(model.refiner.qkv_delta.parameters()), 'lr': args.delta_lr, 'name': 'qkv_delta'},
+        {'params': list((model.refiner.qkv if model.refiner.qkv_mode == 'direct'
+                         else model.refiner.qkv_delta).parameters()), 'lr': args.qkv_lr, 'name': 'satellite_qkv'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                    list(model.refiner.prior_encoder.parameters()) +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],

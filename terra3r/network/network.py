@@ -46,7 +46,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
-                 satellite_uav_source='global', matching_uav_source='global'):
+                 satellite_uav_source='global', matching_uav_source='global', satellite_qkv_mode='direct'):
         super().__init__()
         if satellite_uav_source not in ('frame', 'global') or matching_uav_source not in ('frame', 'global'):
             raise ValueError('UAV feature source must be frame or global')
@@ -63,7 +63,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = SatelliteMatchingBlock(self.block)
+        self.refiner = SatelliteMatchingBlock(self.block, satellite_qkv_mode)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
