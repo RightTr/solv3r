@@ -222,13 +222,13 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     scheduler.load_state_dict(state['scheduler'])
 
 
-def configure_alignment(model):
+def configure_alignment(model, freeze_uav=False):
     """Train geometry and satellite alignment while keeping both DINO encoders frozen."""
     model.requires_grad_(False)
-    model.block.requires_grad_(True)
-    model.ray_head.requires_grad_(True)
-    model.depth_head.requires_grad_(True)
-    model.camera_head.requires_grad_(True)
+    model.block.requires_grad_(not freeze_uav)
+    model.ray_head.requires_grad_(not freeze_uav)
+    model.depth_head.requires_grad_(not freeze_uav)
+    model.camera_head.requires_grad_(not freeze_uav)
     model.alignment_head.requires_grad_(True)
     model.refiner.requires_grad_(True)
     model.satellite_encoder.requires_grad_(True)
@@ -248,6 +248,7 @@ def make_args():
     parser.add_argument('--output')
     parser.add_argument('--steps', type=int)
     parser.add_argument('--batch-size', type=int)
+    parser.add_argument('--freeze-uav', action='store_true')
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--stride', type=int)
@@ -311,7 +312,7 @@ def main():
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
-    configure_alignment(model)
+    configure_alignment(model, args.freeze_uav)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical')}
@@ -331,6 +332,8 @@ def main():
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
     ]
+    groups = [{**group, 'params': [p for p in group['params'] if p.requires_grad]}
+              for group in groups if any(p.requires_grad for p in group['params'])]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
