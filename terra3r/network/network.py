@@ -99,7 +99,8 @@ class Terra3RNetwork(nn.Module):
         matching_features = [] if matching is not None else None
         z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls, previous_view=previous_view,
                                        matching=qk, matching_features=matching_features)
-        phi, view = self.alignment_head(sat)
+        final_view = self.refiner.satellite_frame.forward_view(sat, self.refiner.satellite_gates, sat_pos)
+        phi, view = self.alignment_head(final_view)
         geo = {'phi': phi[0], 'alignment_view': view[0]}
         if matching is not None:
             geo['matching'] = {**matching, 'uav_tokens': matching_features[0][:, self.patch_start_idx:],
