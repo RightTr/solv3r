@@ -48,7 +48,8 @@ def main():
     model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
     configure_alignment(model)
     model.load_state_dict(checkpoint['model'])
-    loss_config = {**config['loss'], 'canonical_options': config.get('canonical')}
+    loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
+                   'monitor_geometry': config['train'].get('freeze_uav', False)}
     criterion = Terra3RLoss(**loss_config)
     results = {}
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):

@@ -325,7 +325,8 @@ def main():
     configure_alignment(model, args.freeze_uav, config['loss'].get('matching_mode', 'cosine'))
     model = model.to(device).train()
     keep_frozen_eval(model)
-    loss_config = {**config['loss'], 'canonical_options': config.get('canonical')}
+    loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
+                   'monitor_geometry': args.freeze_uav}
     criterion = Terra3RLoss(**loss_config).to(device)
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
