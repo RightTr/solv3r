@@ -1,7 +1,9 @@
 {
   "model": {
     "matching_dim": 256,
-    "matching_temperature": 0.1
+    "matching_temperature": 0.1,
+    "satellite_uav_source": "frame",
+    "matching_uav_source": "frame"
   },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",

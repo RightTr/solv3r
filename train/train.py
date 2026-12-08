@@ -119,10 +119,11 @@ class TrainingStep(torch.nn.Module):
         matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
                     if compute_loss and self.criterion.lambda_matching else None)
         qk = matching if matching is not None and self.criterion.matching_mode == 'qk_infonce' else None
+        matching_features = [] if matching is not None else None
         attention_stats = {} if collect_attention else None
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
                                               calls=calls, previous_view=previous_view, attention_stats=attention_stats,
-                                              matching=qk)
+                                              matching=qk, matching_features=matching_features)
         phi, view = model.alignment_head(satellite, return_view=True)
         if not compute_loss:
             return None, None, view
@@ -134,7 +135,7 @@ class TrainingStep(torch.nn.Module):
             labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i]}
             if labels is not None:
-                geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
+                geo['matching'] = {**labels, 'uav_tokens': matching_features[0][i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
                 if self.criterion.matching_mode == 'output_infonce' and labels['labels'] is not None:
                     geo['matching']['output_logits'] = model.matching_head(

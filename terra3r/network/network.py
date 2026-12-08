@@ -43,8 +43,13 @@ class Terra3RNetwork(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1):
+                 head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
+                 satellite_uav_source='global', matching_uav_source='global'):
         super().__init__()
+        if satellite_uav_source not in ('frame', 'global') or matching_uav_source not in ('frame', 'global'):
+            raise ValueError('UAV feature source must be frame or global')
+        self.satellite_uav_source = satellite_uav_source
+        self.matching_uav_source = matching_uav_source
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
@@ -103,12 +108,13 @@ class Terra3RNetwork(nn.Module):
         sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         qk = [matching] if matching is not None and matching.get('mode') == 'qk_infonce' else None
+        matching_features = [] if matching is not None else None
         z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, calls=calls, previous_view=previous_view,
-                                       matching=qk)
+                                       matching=qk, matching_features=matching_features)
         phi, view = self.alignment_head(sat, return_view=True)
         geo = {'phi': phi[0], 'alignment_view': view[0]}
         if matching is not None:
-            geo['matching'] = {**matching, 'uav_tokens': z[:, self.patch_start_idx:],
+            geo['matching'] = {**matching, 'uav_tokens': matching_features[0][:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
             if matching.get('mode') == 'output_infonce' and matching['labels'] is not None:
                 geo['matching']['output_logits'] = self.matching_head(
@@ -120,7 +126,7 @@ class Terra3RNetwork(nn.Module):
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         previous_view=None, attention_stats=None, matching=None):
+                         previous_view=None, attention_stats=None, matching=None, matching_features=None):
         block = self.block
         modulation = None if previous_view is None else self.refiner.prior_encoder(previous_view.reshape(-1, self.embed_dim))
         z = x0.clone()
@@ -129,15 +135,20 @@ class Terra3RNetwork(nn.Module):
             z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
         batch, views, patches, dim = z.shape
         for step in range(calls):
-            uav = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
-            uav = uav.reshape(batch, views * patches, dim)
-            uav = block.global_attn(uav, block.g_global)
+            frame = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
+            frame = frame.reshape(batch, views, patches, dim)
+            uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
+            if matching_features is not None and step == calls - 1:
+                selected_features = frame if self.matching_uav_source == 'frame' else z
+                matching_features.append(selected_features[0] if single else selected_features)
             if satellite is not None:
                 collect = attention_stats is not None and step + 1 in (1, 8, 16)
                 stats = [] if collect else None
                 selected = matching if step == calls - 1 else None
-                satellite = self.refiner(block, z, satellite, satellite_pos, satellite_mask, modulation, stats, selected)
+                satellite_uav = frame if self.satellite_uav_source == 'frame' else z
+                satellite = self.refiner(block, satellite_uav, satellite, satellite_pos, satellite_mask,
+                                         modulation, stats, selected)
                 if collect:
                     attention_stats[str(step + 1)] = stats[0]
         return (z[0] if single else z), satellite
