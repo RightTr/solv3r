@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from ..network.sah import activate_phi, project_to_satellite, satellite_xy_to_uv
 from ..network.cameras import pose_enc_to_extri_intri
-from ..network.canonical import canonicalize_geometry
+from ..network.cameras import canonicalize_geometry
 
 def masked_mean(values, mask):
     mask = mask.bool() & torch.isfinite(values)

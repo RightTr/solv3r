@@ -46,8 +46,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
-                 satellite_uav_source='global', matching_uav_source='global', satellite_qkv_mode='direct',
-                 satellite_include_satellite_kv=True):
+                 satellite_uav_source='global', matching_uav_source='global'):
         super().__init__()
         if satellite_uav_source not in ('frame', 'global') or matching_uav_source not in ('frame', 'global'):
             raise ValueError('UAV feature source must be frame or global')
@@ -64,7 +63,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = SatelliteMatchingBlock(self.block, satellite_qkv_mode, satellite_include_satellite_kv)
+        self.refiner = SatelliteMatchingBlock(self.block)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -130,7 +129,7 @@ class Terra3RNetwork(nn.Module):
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         previous_view=None, attention_stats=None, matching=None, matching_features=None):
+                         previous_view=None, matching=None, matching_features=None):
         block = self.block
         modulation = None if previous_view is None else self.refiner.prior_encoder(previous_view.reshape(-1, self.embed_dim))
         z = x0.clone()
@@ -148,14 +147,10 @@ class Terra3RNetwork(nn.Module):
                 selected_features = frame if self.matching_uav_source == 'frame' else z
                 matching_features.append(selected_features[0] if single else selected_features)
             if satellite is not None:
-                collect = attention_stats is not None and step + 1 in (1, 8, 16)
-                stats = [] if collect else None
                 selected = matching if step == calls - 1 else None
                 satellite_uav = frame if self.satellite_uav_source == 'frame' else z
                 satellite = self.refiner(block, satellite_uav, satellite, satellite0, satellite_pos, satellite_mask,
-                                         modulation, stats, selected)
-                if collect:
-                    attention_stats[str(step + 1)] = stats[0]
+                                         modulation, selected)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs

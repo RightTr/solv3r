@@ -27,7 +27,7 @@ from terra3r.loss.satellite import target_points
 from terra3r.loss.relative_pose import trajectory_metrics
 from terra3r.loss.matching import matching_labels
 from terra3r.network import Terra3RNetwork
-from terra3r.network.canonical import canonicalize_geometry
+from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.sah import project_to_satellite, satellite_xy_to_uv
 
 
@@ -95,16 +95,16 @@ class TrainingStep(torch.nn.Module):
         self.criterion = criterion
         self.use_alignment_prior = use_alignment_prior
 
-    def forward(self, samples, calls, collect_attention=False):
+    def forward(self, samples, calls):
         prior = None
         if self.use_alignment_prior:
             previous, samples = zip(*samples)
             with torch.no_grad():
                 _, _, prior = self.run_windows(previous, calls, compute_loss=False)
-        pred, losses, _ = self.run_windows(samples, calls, previous_view=prior, collect_attention=collect_attention)
+        pred, losses, _ = self.run_windows(samples, calls, previous_view=prior)
         return pred, losses
 
-    def run_windows(self, samples, calls, previous_view=None, compute_loss=True, collect_attention=False):
+    def run_windows(self, samples, calls, previous_view=None, compute_loss=True):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
         features, x0, pos, h, w = zip(*inputs)
@@ -124,9 +124,8 @@ class TrainingStep(torch.nn.Module):
                     if compute_loss and self.criterion.lambda_matching else None)
         qk = matching if matching is not None and self.criterion.matching_mode == 'qk_infonce' else None
         matching_features = [] if matching is not None else None
-        attention_stats = {} if collect_attention else None
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
-                                              calls=calls, previous_view=previous_view, attention_stats=attention_stats,
+                                              calls=calls, previous_view=previous_view,
                                               matching=qk, matching_features=matching_features)
         phi, view = model.alignment_head(satellite, positions, mask)
         if not compute_loss:
@@ -147,8 +146,6 @@ class TrainingStep(torch.nn.Module):
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
             losses.append(self.criterion(pred, sample))
-        if attention_stats is not None:
-            pred['uav_attention_mass'] = attention_stats
         mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
         return pred, mean, view
 
@@ -245,8 +242,7 @@ def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_ali
     model.depth_head.requires_grad_(not freeze_uav)
     model.camera_head.requires_grad_(not freeze_uav)
     model.alignment_head.requires_grad_(True)
-    qkv = model.refiner.qkv if model.refiner.qkv_mode == 'direct' else model.refiner.qkv_delta
-    qkv.requires_grad_(True)
+    model.refiner.qkv.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
     model.matching_head.requires_grad_(matching_mode == 'output_infonce')
 
@@ -350,8 +346,7 @@ def main():
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
-        {'params': list((model.refiner.qkv if model.refiner.qkv_mode == 'direct'
-                         else model.refiner.qkv_delta).parameters()), 'lr': args.qkv_lr, 'name': 'satellite_qkv'},
+        {'params': list(model.refiner.qkv.parameters()), 'lr': args.qkv_lr, 'name': 'satellite_qkv'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                    list(model.refiner.prior_encoder.parameters()) +
                    [p for p in model.satellite_encoder.parameters() if p.requires_grad],
@@ -445,7 +440,7 @@ def main():
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
-            pred, losses = training_step(prepared, args.solver_calls, collect_attention=measure)
+            pred, losses = training_step(prepared, args.solver_calls)
             sample = prepared[-1][-1] if args.use_alignment_prior else prepared[-1]
             if measure:
                 events[1].record()
@@ -473,9 +468,6 @@ def main():
                    'lr': float(optimizer.param_groups[0]['lr']),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
-            log['uav_attention_mass'] = {call: {key: float(value) for key, value in stats.items()}
-                                         for call, stats in pred['uav_attention_mass'].items()}
-
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")

@@ -3,7 +3,7 @@ import math
 import torch
 
 from ..network.cameras import pose_enc_to_extri_intri
-from ..network.canonical import canonicalize_geometry
+from ..network.cameras import canonicalize_geometry
 
 
 def _poses_and_scales(outputs, targets, canonical_options=None):
