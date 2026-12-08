@@ -85,12 +85,13 @@ class SolverBlock(nn.Module):
 
 class SatelliteMatchingBlock(nn.Module):
     """Update the satellite state by reading the current UAV state."""
-    def __init__(self, block, qkv_mode='direct'):
+    def __init__(self, block, qkv_mode='direct', include_satellite_kv=True):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.qkv_mode = qkv_mode
+        self.include_satellite_kv = include_satellite_kv
         if qkv_mode == 'direct':
             self.qkv = deepcopy(block.global_attn.attn.qkv)
         elif qkv_mode == 'delta':
@@ -131,8 +132,7 @@ class SatelliteMatchingBlock(nn.Module):
         if self.qkv_mode == 'delta':
             sat_q = sat_q + self.qkv_delta.query(sat_norm).reshape(batch, -1, heads, head_dim)
             uav_kv = uav_kv + self.qkv_delta.key_value(uav_norm).reshape(batch, -1, 2, heads, head_dim)
-        sat_kv = sat_qkv[:, :, 1:]
-        kv = torch.cat((uav_kv, sat_kv), dim=1)
+        kv = torch.cat((uav_kv, sat_qkv[:, :, 1:]), dim=1) if self.include_satellite_kv else uav_kv
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(kv[:, :, 0].transpose(1, 2))
         v = kv[:, :, 1].transpose(1, 2)
@@ -148,16 +148,19 @@ class SatelliteMatchingBlock(nn.Module):
                 item['q_sat'] = q[i, :count][:, indices + 1]
                 item['k_uav'] = k[i, :count][:, labels['uav_indices']]
         kv_mask = None
-        if satellite_mask is not None:
+        if self.include_satellite_kv and satellite_mask is not None:
             valid_uav = torch.ones(batch, uav.shape[1], device=sat.device, dtype=torch.bool)
             kv_mask = torch.cat((valid_uav, satellite_mask), dim=1)[:, None, None, :]
         h = F.scaled_dot_product_attention(q, k, v, attn_mask=kv_mask, dropout_p=0.)
         if attention_stats is not None:
             with torch.no_grad():
-                indicator = torch.zeros_like(v)
-                indicator[:, :, :uav.shape[1]] = 1
-                mass = F.scaled_dot_product_attention(q.detach(), k.detach(), indicator,
-                                                      attn_mask=kv_mask, dropout_p=0.)[..., 0].float()
+                if self.include_satellite_kv:
+                    indicator = torch.zeros_like(v)
+                    indicator[:, :, :uav.shape[1]] = 1
+                    mass = F.scaled_dot_product_attention(q.detach(), k.detach(), indicator,
+                                                          attn_mask=kv_mask, dropout_p=0.)[..., 0].float()
+                else:
+                    mass = torch.ones_like(q[..., 0], dtype=torch.float32)
                 spatial_mask = (torch.ones_like(mass[:, 0, 1:], dtype=torch.bool)
                                 if satellite_mask is None else satellite_mask[:, 1:])
                 spatial = mass[:, :, 1:] * spatial_mask[:, None, :]

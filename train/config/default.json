@@ -3,6 +3,7 @@
     "matching_dim": 256,
     "matching_temperature": 0.1,
     "satellite_qkv_mode": "direct",
+    "satellite_include_satellite_kv": false,
     "satellite_uav_source": "frame",
     "matching_uav_source": "frame"
   },
