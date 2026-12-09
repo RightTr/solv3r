@@ -4,4 +4,4 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_dir/.."
 exec "${PYTHON:-python}" -m torch.distributed.run --standalone --nproc_per_node="${GPUS:-2}" \
-  -m train.train --config "${TERRA_CONFIG:-$script_dir/config/default.json}" "$@"
+  -m train.train_terra3r --config "${TERRA_CONFIG:-$script_dir/config/default.json}" "$@"
