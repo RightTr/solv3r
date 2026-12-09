@@ -144,7 +144,7 @@ class SolverBlock(nn.Module):
         attention = self.global_attn.attn
         k, v = _attn_kv(attention.qkv, attention.k_norm, self.global_attn.norm1(frame), attention.num_heads)
         sum_sq = self.global_attn(frame, self.g_global).float().square().sum()
-        return {'k': k, 'v': v, 'sum_sq': sum_sq, 'numel': z.numel(), 'frame': frame.reshape(views, patches, dim)}
+        return {'k': k, 'v': v, 'sum_sq': sum_sq, 'numel': z.numel()}
 
     def forward_cached(self, z, x0, pos, cache):
         views, patches, dim = z.shape
@@ -154,7 +154,7 @@ class SolverBlock(nn.Module):
                              attn_fn=lambda x: _attn_with_cache(attention, x, cache['k'], cache['v']))
         y = y.reshape(views, patches, dim)
         rms = ((cache['sum_sq'] + y.float().square().sum()) / (cache['numel'] + y.numel())).clamp_min(1e-12).sqrt()
-        return self._rescale_with_rms(y, rms), frame
+        return self._rescale_with_rms(y, rms)
 
 
 class SatelliteMatchingBlock(nn.Module):
@@ -180,9 +180,9 @@ class SatelliteMatchingBlock(nn.Module):
             self.satellite_gates.copy_(block.g_frame)
             self.cross_gates.copy_(block.g_global)
 
-    def cache(self, block, frame):
-        dim = frame.shape[-1]
-        norm = block.global_attn.norm1(frame.reshape(1, -1, dim))
+    def cache(self, block, z):
+        dim = z.shape[-1]
+        norm = block.global_attn.norm1(z.reshape(1, -1, dim))
         attn = block.global_attn.attn
         k, v = _attn_kv(self.qkv, attn.k_norm, norm, attn.num_heads)
         return {'k': k, 'v': v}

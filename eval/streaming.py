@@ -46,8 +46,6 @@ class TerraStreamingAlignment:
     def __init__(self, model, satellite_image, satellite_bounds, anchors=6, recent=6, memory=16,
                  memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=False,
                  refresh_check=4, refresh_tau=.02, canonical_options=None, use_state_offset=True):
-        if model.satellite_uav_source != 'frame':
-            raise ValueError('Cached satellite attention requires satellite_uav_source="frame"')
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
         self.model, self.satellite_image = model, satellite_image.detach().clone()
@@ -107,7 +105,7 @@ class TerraStreamingAlignment:
             x = torch.stack([state.x0[i] for i in held])
             pos = torch.stack([state.pos[i] for i in held])
             geometry = block.cache(z, x, pos)
-            satellite = self.model.refiner.cache(block, geometry.pop('frame'))
+            satellite = self.model.refiner.cache(block, z)
             state.held_cache = {'geometry': geometry, 'satellite': satellite}
             state.cache_key = key
             state.cache_rebuild_count += 1
@@ -161,8 +159,8 @@ class TerraStreamingAlignment:
             cache = self._cache(held)
             active_z = z[count:]
             for _ in range(self.calls):
-                active_z, frame = model.block.forward_cached(active_z, x[count:], pos[count:], cache['geometry'])
-                sat = model.refiner(model.block, frame, sat, sat0, sat_pos, held_kv=cache['satellite'])
+                active_z = model.block.forward_cached(active_z, x[count:], pos[count:], cache['geometry'])
+                sat = model.refiner(model.block, active_z, sat, sat0, sat_pos, held_kv=cache['satellite'])
                 injection = model.uav_satellite_injection
                 if injection is not None:
                     active_z = injection(active_z[None], sat)[0]

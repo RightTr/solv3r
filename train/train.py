@@ -125,10 +125,9 @@ class TrainingStep(torch.nn.Module):
         matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
                     if compute_loss and self.criterion.lambda_matching else None)
         qk = matching if matching is not None and self.criterion.matching_mode == 'qk_infonce' else None
-        matching_features = [] if matching is not None else None
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
                                               calls=calls, previous_view=previous_view,
-                                              matching=qk, matching_features=matching_features)
+                                              matching=qk)
         phi, view = model.alignment_head(satellite, positions, mask)
         if not compute_loss:
             return None, None, view
@@ -140,7 +139,7 @@ class TrainingStep(torch.nn.Module):
             labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i]}
             if labels is not None:
-                geo['matching'] = {**labels, 'uav_tokens': matching_features[0][i, :, model.patch_start_idx:],
+                geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
                 if self.criterion.matching_mode == 'output_infonce' and labels['labels'] is not None:
                     geo['matching']['output_logits'] = model.matching_head(
@@ -236,7 +235,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False,
-                        satellite_trainable=None, train_injection_only=False, train_all_except_dino=False):
+                        satellite_trainable=None, train_all_except_dino=False):
     """Train satellite QKV and SAH; optionally train the prior or matching head."""
     model.requires_grad_(False)
     if train_all_except_dino:
@@ -244,9 +243,6 @@ def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_ali
         model.encoder.requires_grad_(False)
         model.satellite_encoder.backbone.requires_grad_(False)
         model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
-        return
-    if train_injection_only:
-        model.uav_satellite_injection.requires_grad_(True)
         return
     model.ray_head.requires_grad_(not freeze_uav)
     model.depth_head.requires_grad_(not freeze_uav)
@@ -285,7 +281,6 @@ def make_args():
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--freeze-uav', action='store_true')
     parser.add_argument('--use-alignment-prior', action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument('--train-injection-only', action='store_true')
     parser.add_argument('--train-all-except-dino', action='store_true')
     parser.add_argument('--injection-lr', type=float, default=2e-5)
     parser.add_argument('--solver-calls', type=int)
@@ -366,12 +361,11 @@ def main():
         if injection_init is not None:
             injection.load_state_dict(injection_init)
     configure_alignment(model, args.freeze_uav, config['loss'].get('matching_mode', 'cosine'),
-                        args.use_alignment_prior, config.get('satellite_trainable'), args.train_injection_only,
-                        args.train_all_except_dino)
+                        args.use_alignment_prior, config.get('satellite_trainable'), args.train_all_except_dino)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
-                   'monitor_geometry': args.freeze_uav and not (args.train_injection_only or args.train_all_except_dino)}
+                   'monitor_geometry': args.freeze_uav and not args.train_all_except_dino}
     criterion = Terra3RLoss(**loss_config).to(device)
     feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
