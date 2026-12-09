@@ -54,7 +54,12 @@
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,
-    "matching_negative_margin_patches": 3
+    "matching_negative_margin_patches": 3,
+    "geometry_weights": {
+      "scale_consistency_mode": "canonical",
+      "view_scale_weight": 1.0,
+      "geometry_scale_weight": 1.0
+    }
   },
   "canonical": {
     "min_scale": 0.0001

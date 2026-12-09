@@ -5,6 +5,7 @@ from torch import nn
 from .satellite import satellite_loss
 from .matching import matching_loss
 from .solv3r_loss import solv3r_loss
+from ..network.cameras import canonicalize_geometry
 
 
 class Terra3RLoss(nn.Module):
@@ -27,13 +28,16 @@ class Terra3RLoss(nn.Module):
         self.canonical_options = canonical_options
 
     def forward(self, outputs, targets):
+        canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(self.canonical_options or {}))
         alignment = satellite_loss(outputs, targets, self.alignment_weights,
-                                   canonical_options=self.canonical_options)
+                                   canonical_options=self.canonical_options, canonical=canonical)
         if self.monitor_geometry:
             with torch.no_grad():
-                geometry = solv3r_loss(outputs, targets, **self.geometry_weights)
+                geometry = solv3r_loss(outputs, targets, canonical=canonical,
+                                       canonical_options=self.canonical_options, **self.geometry_weights)
         else:
-            geometry = solv3r_loss(outputs, targets, **self.geometry_weights)
+            geometry = solv3r_loss(outputs, targets, canonical=canonical,
+                                   canonical_options=self.canonical_options, **self.geometry_weights)
         total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
         matching = outputs['geo_state'].get('matching')
         metrics = {}

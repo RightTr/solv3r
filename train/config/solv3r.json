@@ -8,13 +8,16 @@
     "steps": 5000,
     "frames": 8,
     "stride": 8,
-    "image_size": [252, 448],
+    "image_size": [
+      252,
+      448
+    ],
     "batch_size": 2,
     "solver_calls": 16,
     "random_pre_min": 16,
     "random_pre_max": 40,
     "random_grad_calls": 8,
-    "lr": 0.00002,
+    "lr": 2e-05,
     "gate_lr": 0.0002,
     "weight_decay": 0.01,
     "warmup": 200,
@@ -29,15 +32,22 @@
     "camera_weight": 1.0,
     "log_depth_weight": 0.5,
     "depth_gradient_weight": 0.0,
-    "view_scale_weight": 1.5,
-    "geometry_scale_weight": 1.5
+    "view_scale_weight": 1.0,
+    "geometry_scale_weight": 1.0,
+    "scale_consistency_mode": "canonical"
   },
   "validation": {
     "validate_at_start": true,
     "validate_every": 500,
     "val_stride": 24,
     "val_max_windows": 36,
-    "solver_calls": [4, 8, 16, 32, 64],
+    "solver_calls": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
     "streaming_sequences": 3,
     "streaming_preset": "L8"
   }

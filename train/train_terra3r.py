@@ -180,7 +180,10 @@ def alignment_metrics(pred, sample, canonical_options=None):
         return {}
     error = (predicted[mask] - truth[mask]).norm(dim=-1) * (bounds[2:] - bounds[:2]).max()
     result = {'camera_xy_error_m': float(error.mean())}
-    result.update(raw_uav_scale=float(canonical['scale']),
+    result.update(raw_uav_scale=float(canonical['raw_scale']),
+                  canonical_scale_valid=bool(canonical['scale_valid']),
+                  canonical_valid_points=int(canonical['valid_points']),
+                  canonical_sampled_points=canonical['sampled_points'],
                   canonical_scale=float(canonicalize_geometry(canonical['points'],
                       torch.cat((canonical['cameras'], pred['pose_enc'].detach().float()[:, 3:]), -1), **(canonical_options or {}))['scale']),
                   sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()), effective_raw_scale=float(phi[5].exp() / canonical['scale']))
@@ -484,7 +487,7 @@ def main():
             if measure:
                 events[2].record()
         loss_sums = {key: value.detach() for key, value in losses.items()}
-        torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
+        grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
         if measure:
@@ -501,7 +504,7 @@ def main():
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
-                   'lr': float(optimizer.param_groups[0]['lr']),
+                   'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
             if model.uav_satellite_injection is not None:
