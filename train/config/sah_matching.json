@@ -60,7 +60,6 @@
       "point_3d": 0.2
     },
     "lambda_matching": 0.05,
-    "matching_mode": "output_infonce",
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,

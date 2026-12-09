@@ -7,21 +7,10 @@
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
   },
-  "satellite_trainable": {
-    "position_projection": true,
-    "output_projection": true,
-    "view_token": true,
-    "frame_attention": true,
-    "input_injection": true,
-    "gates": true,
-    "cross_output_projection": true,
-    "cross_mlp": true,
-    "cross_gates": true
-  },
   "train": {
     "steps": 15000,
     "batch_size": 1,
-    "freeze_uav": true,
+    "freeze_uav": false,
     "use_alignment_prior": false,
     "frames": 8,
     "stride": 8,
@@ -39,12 +28,14 @@
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 8,
-    "output": "experiments/terra3r_satellite_frame_finetune",
+    "output": "experiments/terra3r_finetune_frozen_dino_decoder",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "solver_lr": 1e-06,
-    "geometry_head_lr": 3e-06
+    "geometry_head_lr": 3e-06,
+    "train_all_except_dino": true,
+    "freeze_decoder": true
   },
   "validation": {
     "validate_every": 1000,
@@ -60,8 +51,6 @@
       "point_3d": 0.2
     },
     "lambda_matching": 0.05,
-    "matching_mode": "output_infonce",
-    "matching_heads": 4,
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,

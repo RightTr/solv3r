@@ -188,7 +188,7 @@ class SatelliteMatchingBlock(nn.Module):
         return {'k': k, 'v': v}
 
     def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, modulation=None,
-                matching=None, held_kv=None):
+                held_kv=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
@@ -213,17 +213,6 @@ class SatelliteMatchingBlock(nn.Module):
         if held_kv is not None:
             k = torch.cat((held_kv['k'], k.to(v.dtype)), dim=2)
             v = torch.cat((held_kv['v'], v), dim=2)
-        if matching is not None:
-            for i, item in enumerate(matching):
-                labels = item['labels']
-                if labels is None:
-                    continue
-                count = item['heads']
-                if not 1 <= count <= heads:
-                    raise ValueError(f'matching_heads must be between 1 and {heads}')
-                indices = labels['sat_indices'][:128]
-                item['q_sat'] = q[i, :count][:, indices + 1]
-                item['k_uav'] = k[i, :count][:, labels['uav_indices']]
         h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
         h = self.cross_projection(h.transpose(1, 2).reshape(batch, -1, dim))
         sat = sat + self.cross_gates[0] * global_block.ls1(h)

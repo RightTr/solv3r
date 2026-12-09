@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
 from .cache import FeatureCache
-from .validation import WrongSatellite
+from .validation import WrongSatellite, trajectory_metrics
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -24,7 +24,6 @@ from tqdm.auto import tqdm
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.satellite import target_points
-from terra3r.loss.relative_pose import trajectory_metrics
 from terra3r.loss.matching import matching_labels
 from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry
@@ -87,7 +86,7 @@ def prepare_matching(model, sample, criterion):
                              overlap_threshold=criterion.matching_overlap_threshold,
                              min_valid_fraction=criterion.matching_min_valid_fraction,
                              negative_margin_patches=criterion.matching_negative_margin_patches)
-    return {'labels': labels, 'mode': criterion.matching_mode, 'heads': criterion.matching_heads}
+    return {'labels': labels}
 
 
 class TrainingStep(torch.nn.Module):
@@ -124,10 +123,8 @@ class TrainingStep(torch.nn.Module):
         mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
         matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
                     if compute_loss and self.criterion.lambda_matching else None)
-        qk = matching if matching is not None and self.criterion.matching_mode == 'qk_infonce' else None
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
-                                              calls=calls, previous_view=previous_view,
-                                              matching=qk)
+                                              calls=calls, previous_view=previous_view)
         phi, view = model.alignment_head(satellite, positions, mask)
         if not compute_loss:
             return None, None, view
@@ -141,7 +138,7 @@ class TrainingStep(torch.nn.Module):
             if labels is not None:
                 geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
-                if self.criterion.matching_mode == 'output_infonce' and labels['labels'] is not None:
+                if labels['labels'] is not None:
                     geo['matching']['output_logits'] = model.matching_head(
                         geo['matching']['uav_tokens'], geo['matching']['satellite_tokens'], labels['labels'])
             pred = {key: value[i] for key, value in decoded.items()}
@@ -234,8 +231,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     scheduler.load_state_dict(state['scheduler'])
 
 
-def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_alignment_prior=False,
-                        satellite_trainable=None, train_all_except_dino=False):
+def configure_alignment(model, freeze_uav=False, use_alignment_prior=False,
+                        satellite_trainable=None, train_all_except_dino=False, freeze_decoder=False):
     """Train satellite QKV and SAH; optionally train the prior or matching head."""
     model.requires_grad_(False)
     if train_all_except_dino:
@@ -243,14 +240,18 @@ def configure_alignment(model, freeze_uav=False, matching_mode='cosine', use_ali
         model.encoder.requires_grad_(False)
         model.satellite_encoder.backbone.requires_grad_(False)
         model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
+        if freeze_decoder:
+            model.ray_head.requires_grad_(False)
+            model.depth_head.requires_grad_(False)
+            model.camera_head.requires_grad_(False)
         return
-    model.ray_head.requires_grad_(not freeze_uav)
-    model.depth_head.requires_grad_(not freeze_uav)
-    model.camera_head.requires_grad_(not freeze_uav)
+    model.ray_head.requires_grad_(not (freeze_uav or freeze_decoder))
+    model.depth_head.requires_grad_(not (freeze_uav or freeze_decoder))
+    model.camera_head.requires_grad_(not (freeze_uav or freeze_decoder))
     model.alignment_head.requires_grad_(True)
     model.refiner.qkv.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
-    model.matching_head.requires_grad_(matching_mode == 'output_infonce')
+    model.matching_head.requires_grad_(True)
     modules = {
         'position_projection': model.satellite_encoder.position_projection,
         'output_projection': model.satellite_encoder.output_projection,
@@ -282,6 +283,7 @@ def make_args():
     parser.add_argument('--freeze-uav', action='store_true')
     parser.add_argument('--use-alignment-prior', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--train-all-except-dino', action='store_true')
+    parser.add_argument('--freeze-decoder', action='store_true')
     parser.add_argument('--injection-lr', type=float, default=2e-5)
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
@@ -360,8 +362,8 @@ def main():
         model.load_state_dict(state['model'], strict=True)
         if injection_init is not None:
             injection.load_state_dict(injection_init)
-    configure_alignment(model, args.freeze_uav, config['loss'].get('matching_mode', 'cosine'),
-                        args.use_alignment_prior, config.get('satellite_trainable'), args.train_all_except_dino)
+    configure_alignment(model, args.freeze_uav, args.use_alignment_prior,
+                        config.get('satellite_trainable'), args.train_all_except_dino, args.freeze_decoder)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),

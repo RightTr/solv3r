@@ -128,9 +128,8 @@ class Terra3RNetwork(nn.Module):
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        qk = [matching] if matching is not None and matching.get('mode') == 'qk_infonce' else None
         z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls, previous_view=previous_view,
-                                       matching=qk, initial_z=initial_z, satellite0=sat0)
+                                       initial_z=initial_z, satellite0=sat0)
         phi, view = self.alignment_head(sat, sat_pos)
         geo = {'phi': phi[0], 'alignment_view': view[0]}
         if return_satellite_state:
@@ -138,7 +137,7 @@ class Terra3RNetwork(nn.Module):
         if matching is not None:
             geo['matching'] = {**matching, 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
-            if matching.get('mode') == 'output_infonce' and matching['labels'] is not None:
+            if matching['labels'] is not None:
                 geo['matching']['output_logits'] = self.matching_head(
                     geo['matching']['uav_tokens'], geo['matching']['satellite_tokens'], matching['labels'])
         return z, geo
@@ -148,7 +147,7 @@ class Terra3RNetwork(nn.Module):
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         previous_view=None, matching=None, initial_z=None,
+                         previous_view=None, initial_z=None,
                          satellite0=None):
         block = self.block
         modulation = None if previous_view is None else self.refiner.prior_encoder(previous_view.reshape(-1, self.embed_dim))
@@ -165,9 +164,8 @@ class Terra3RNetwork(nn.Module):
             uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
             if satellite is not None:
-                selected = matching if step == calls - 1 else None
                 satellite = self.refiner(block, z, satellite, satellite0, satellite_pos, satellite_mask,
-                                         modulation, selected)
+                                         modulation)
                 if self.uav_satellite_injection is not None:
                     z = self.uav_satellite_injection(z, satellite, satellite_mask)
         return (z[0] if single else z), satellite

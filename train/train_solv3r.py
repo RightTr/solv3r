@@ -1,7 +1,6 @@
 """Fine-tune only the original Solv3R solver on MovingDrone geometry.
 
 Run with: python -m train.train_solv3r --config train/config/solv3r.json
-Use --rollout-mode random --output ... for the second, independent experiment.
 """
 import argparse
 import json
@@ -21,7 +20,7 @@ from dataloader.movingdrone import MovingDroneDataset
 from solv3r.model import Solv3R, _CHECKPOINT_KEYS
 from solv3r.network.cameras import pose_enc_to_extri_intri
 from solv3r.streaming import run_stream, PRESETS
-from terra3r.loss.geometry import geometry_loss
+from terra3r.loss.solv3r_loss import solv3r_loss
 
 
 class GeometryDataset(MovingDroneDataset):
@@ -72,8 +71,12 @@ def geometry_metrics(pred, sample):
         metrics['depth_abs_rel'] = float(((depth[valid] - gt_depth[valid]).abs() / gt_depth[valid]).mean())
         depth_scale = (depth[valid] / gt_depth[valid]).median()
         metrics['depth_scale_ratio'] = float(depth_scale)
+        aligned_scale = (gt_depth[valid] / depth[valid].clamp_min(1e-6)).median()
+        metrics['depth_abs_rel_aligned'] = float(((depth[valid] * aligned_scale - gt_depth[valid]).abs() / gt_depth[valid]).mean())
     pose = pose_enc_to_extri_intri(pred['pose_enc'].float())[0]
     gt = sample['poses'].float()
+    ray_origin = pred['rays'].float()[..., 3:].mean(dim=(1, 2))
+    metrics['camera_ray_origin_error'] = float((pose[:, :3, 3] - ray_origin).norm(dim=-1).mean())
     if len(pose) >= 2:
         pr, gr = pose[:, :3, :3], gt[:, :3, :3]
         rel = pr[:-1].transpose(-1, -2) @ pr[1:]
@@ -147,7 +150,7 @@ def validate_streaming(model, paths, image_size, preset):
 
 
 @torch.no_grad()
-def validate(model, dataset, calls, device, amp):
+def validate(model, dataset, calls, device, amp, loss_weights):
     results = {n: [] for n in calls}
     model.eval()
     for sample in dataset:
@@ -159,7 +162,7 @@ def validate(model, dataset, calls, device, amp):
                 z = model.net.block(z, ctx.x0, ctx.pos)
                 if step in results:
                     pred = model.net.decode(z, ctx.H, ctx.W, ctx.pos)
-                    losses = geometry_loss(pred, sample)
+                    losses = solv3r_loss(pred, sample, **loss_weights)
                     next_z = model.net.block(z, ctx.x0, ctx.pos)
                     residual = (next_z.float() - z.float()).norm() / z.float().norm().clamp_min(1e-9)
                     values = {k: float(v) for k, v in losses.items()}
@@ -186,17 +189,17 @@ def main():
     parser.add_argument('--checkpoint')
     parser.add_argument('--split')
     parser.add_argument('--output')
-    parser.add_argument('--rollout-mode', choices=('fixed', 'random'))
     parser.add_argument('--steps', type=int)
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--resume')
     args = parser.parse_args()
     config = json.loads(Path(args.config).read_text())
     paths, train, validation = config['paths'], config['train'], config['validation']
+    loss_weights = config.get('geometry_weights', {})
     for key in ('checkpoint', 'split', 'output'):
         if getattr(args, key) is not None:
             paths[key] = getattr(args, key)
-    for key in ('rollout_mode', 'steps'):
+    for key in ('steps',):
         if getattr(args, key) is not None:
             train[key] = getattr(args, key)
     output = Path(paths['output'])
@@ -241,7 +244,7 @@ def main():
     calls = sorted(set(validation['solver_calls']))
     stream_paths = split['val'][:validation.get('streaming_sequences', 0)]
     if start == 0 and validation['validate_at_start']:
-        baseline = validate(model, val, calls, device, amp)
+        baseline = validate(model, val, calls, device, amp, loss_weights)
         (output / 'baseline.json').write_text(json.dumps(baseline, indent=2) + '\n')
         append_json(output / 'validation.jsonl', {'step': 0, 'results': baseline})
         if stream_paths:
@@ -261,17 +264,11 @@ def main():
             sample = move(sample, device)
             ctx = model.encode(sample['rgb'])
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                z = ctx.x0.clone()
-                if train['rollout_mode'] == 'random':
-                    with torch.no_grad():
-                        z = rollout(model, ctx, random.randint(train['random_pre_min'], train['random_pre_max']))
-                    z = z.detach()
-                    n = train['random_grad_calls']
-                else:
-                    n = train['solver_calls']
-                z = rollout(model, ctx, n, train['gradient_checkpointing'], z)
+                with torch.no_grad():
+                    z = rollout(model, ctx, random.randint(train['random_pre_min'], train['random_pre_max']))
+                z = rollout(model, ctx, train['random_grad_calls'], train['gradient_checkpointing'], z.detach())
                 pred = model.net.decode(z, ctx.H, ctx.W, ctx.pos)
-                losses = geometry_loss(pred, sample)
+                losses = solv3r_loss(pred, sample, **loss_weights)
                 (losses['geo_total'] / len(samples)).backward()
             for key, value in losses.items():
                 sums[key] = sums.get(key, 0.) + float(value.detach()) / len(samples)
@@ -280,7 +277,7 @@ def main():
         scheduler.step()
         append_json(output / 'train.jsonl', {'step': step + 1, **sums, 'lr': optimizer.param_groups[0]['lr']})
         if (step + 1) % validation['validate_every'] == 0 or step + 1 == train['steps']:
-            scores = validate(model, val, calls, device, amp)
+            scores = validate(model, val, calls, device, amp, loss_weights)
             append_json(output / 'validation.jsonl', {'step': step + 1, 'results': scores})
             score = scores[str(train['solver_calls'])]['geo_total']
             improved = score < best

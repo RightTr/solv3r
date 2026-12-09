@@ -1,5 +1,4 @@
-"""GT-projected satellite/UAV patch pairs and final-token cosine matching."""
-import math
+"""GT-projected patch pairs and final Matching Head supervision."""
 import torch
 import torch.nn.functional as F
 
@@ -56,102 +55,18 @@ def matching_labels(targets, patch_size, satellite_grid, patch_start, max_querie
     return {'uav_indices': uav_indices, 'uav_spatial_indices': queries, 'sat_indices': sat_indices,
             'positive': positive[:, sat_indices].T, 'negative': negative, 'sat_grid': (sh, sw)}
 
-
 def matching_loss(matching, phi):
-    """Balance positive and negative cosine-BCE pairs from the final solver state."""
+    """Multi-positive InfoNCE on Matching Head scores, excluding ambiguous pairs."""
     zero = phi.sum() * 0
-    metrics = {key: zero.detach() for key in ('match_recall1', 'match_recall3', 'match_queries',
-                                               'match_sat2uav_recall1', 'match_sat2uav_recall3', 'match_sat2uav_queries',
-                                               'match_positive_cosine', 'match_negative_cosine',
-                                               'match_positive_loss', 'match_negative_loss', 'match_pairs')}
-    metrics['match_loss'] = zero
-    if matching is None or matching['labels'] is None:
-        return metrics
-    labels = matching['labels']
-    uav = F.normalize(matching['uav_tokens'].reshape(-1, matching['uav_tokens'].shape[-1])[labels['uav_spatial_indices']].float(), dim=-1)
-    satellite = F.normalize(matching['satellite_tokens'].reshape(-1, matching['satellite_tokens'].shape[-1]).float(), dim=-1)
-    similarity = uav @ satellite.T
-    negative = labels['negative']
-    positive = torch.zeros_like(negative)
-    positive[:, labels['sat_indices']] = labels['positive'].T
-    positive_rows, positive_cols = positive.nonzero(as_tuple=True)
-    # Draw one valid negative for each positive pair, with replacement if necessary.
-    draws = torch.multinomial(negative.float(), int(positive.sum(1).max()), replacement=True)
-    offsets = torch.cat((positive_rows.new_zeros(1), positive.sum(1).cumsum(0)[:-1]))
-    negative_cols = draws[positive_rows, torch.arange(len(positive_rows), device=positive_rows.device) - offsets[positive_rows]]
-    pos_sim = similarity[positive_rows, positive_cols]
-    neg_sim = similarity[positive_rows, negative_cols]
-    pos_loss = F.softplus(-pos_sim).mean()
-    neg_loss = F.softplus(neg_sim).mean()
-    ranking = similarity.topk(min(3, similarity.shape[1]), dim=1).indices
-    hits = positive.gather(1, ranking)
-    sat_positive = labels['positive'][:128]
-    sat_similarity = similarity[:, labels['sat_indices'][:128]].T
-    sat_ranking = sat_similarity.topk(min(3, sat_similarity.shape[1]), dim=1).indices
-    sat_hits = sat_positive.gather(1, sat_ranking)
-    metrics.update(match_loss=pos_loss + neg_loss,
-                   match_positive_loss=pos_loss.detach(), match_negative_loss=neg_loss.detach(),
-                   match_positive_cosine=pos_sim.mean().detach(), match_negative_cosine=neg_sim.mean().detach(),
-                   match_recall1=hits[:, :1].any(1).float().mean().detach(),
-                   match_recall3=hits.any(1).float().mean().detach(),
-                   match_sat2uav_recall1=sat_hits[:, :1].any(1).float().mean().detach(),
-                   match_sat2uav_recall3=sat_hits.any(1).float().mean().detach(),
-                   match_sat2uav_queries=zero.new_tensor(len(sat_positive)).detach(),
-                   match_queries=zero.new_tensor(len(labels['uav_spatial_indices'])).detach(),
-                   match_pairs=zero.new_tensor(len(positive_rows)).detach())
-    return metrics
-
-
-def qk_matching_loss(matching, phi):
-    """Multi-positive InfoNCE on the final call's actual satellite Q and UAV K."""
-    with torch.no_grad():
-        metrics = matching_loss(matching, phi)
-    zero = phi.sum() * 0
-    metrics.update(match_qk_loss=zero.detach(), match_qk_recall1=zero.detach(),
-                   match_qk_recall3=zero.detach(), match_qk_queries=zero.detach())
-    if matching is None or matching['labels'] is None:
-        metrics['match_loss'] = zero
-        return metrics
-    positive = matching['labels']['positive'][:128]
-    keep = positive.any(dim=1)
-    if not keep.any():
-        metrics['match_loss'] = zero
-        return metrics
-    q = matching['q_sat'][:, keep]
-    k = matching['k_uav']
-    positive = positive[keep]
-    with torch.autocast(device_type=q.device.type, enabled=False):
-        logits = q.float() @ k.float().transpose(-1, -2) / math.sqrt(q.shape[-1])
-        loss = (torch.logsumexp(logits, -1) -
-                torch.logsumexp(logits.masked_fill(~positive[None], -torch.inf), -1)).mean()
-        ranking = logits.mean(0).topk(min(3, logits.shape[-1]), dim=-1).indices
-        hits = positive.gather(1, ranking)
-    metrics.update(match_loss=loss, match_qk_loss=loss.detach(),
-                   match_qk_recall1=hits[:, :1].any(1).float().mean().detach(),
-                   match_qk_recall3=hits.any(1).float().mean().detach(),
-                   match_qk_queries=zero.new_tensor(len(positive)).detach())
-    return metrics
-
-
-def output_matching_loss(matching, phi):
-    """Multi-positive output matching with ambiguous pairs excluded."""
-    with torch.no_grad():
-        metrics = matching_loss(matching, phi)
-    zero = phi.sum() * 0
-    metrics.update(match_output_loss=zero.detach(), match_output_recall1=zero.detach(),
-                   match_output_recall3=zero.detach(), match_output_queries=zero.detach())
-    if matching is None or matching['labels'] is None:
-        metrics['match_loss'] = zero
+    metrics = {'match_loss': zero, 'match_output_loss': zero.detach(),
+               'match_output_recall1': zero.detach(), 'match_output_recall3': zero.detach(),
+               'match_output_queries': zero.detach()}
+    if matching['labels'] is None:
         return metrics
     labels = matching['labels']
     positive = labels['positive'][:128]
     valid = positive | labels['negative'][:, labels['sat_indices'][:128]].T
-    keep = positive.any(dim=1)
-    if not keep.any():
-        metrics['match_loss'] = zero
-        return metrics
-    positive, valid = positive[keep], valid[keep]
-    logits = matching['output_logits'][keep].float().masked_fill(~valid, -torch.inf)
+    logits = matching['output_logits'].float().masked_fill(~valid, -torch.inf)
     loss = (torch.logsumexp(logits, -1) -
             torch.logsumexp(logits.masked_fill(~positive, -torch.inf), -1)).mean()
     ranking = logits.topk(min(3, logits.shape[-1]), dim=-1).indices
