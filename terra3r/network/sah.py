@@ -16,7 +16,7 @@ def activate_phi(raw):
 
 class SatelliteAlignmentHead(nn.Module):
     """Refine all satellite tokens, then read the view token."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates):
+    def __init__(self, embed_dim, satellite_frame, satellite_gates, mode="single", steps=4, depth=2, heads=12):
         super().__init__()
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
@@ -24,6 +24,11 @@ class SatelliteAlignmentHead(nn.Module):
         self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
         nn.init.zeros_(self.readout[-1].bias)
+        self.mode, self.steps = mode, steps
+        if mode == 'refine4':
+            self.refiner = SAHRefiner(embed_dim, heads, depth)
+        elif mode != 'single':
+            raise ValueError(f'Unknown SAH mode: {mode}')
         self.register_buffer('phi0', torch.tensor((0., 0., 1., 1., 0., math.log(256.), 0., 0.)))
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
@@ -37,11 +42,43 @@ class SatelliteAlignmentHead(nn.Module):
         with torch.no_grad():
             self.final_gates.copy_(satellite_gates)
 
-    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None):
+    def forward(self, satellite_tokens, satellite_pos, satellite_mask=None, camera_tokens=None,
+                satellite_hw=None, return_steps=False):
         mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
-        phi = activate_phi(self.phi0 + self.readout(self.norm(view)).float())
-        return phi, view
+        steps = []
+        if self.mode == 'refine4':
+            hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
+            raw = self.phi0.expand(view.shape[0], -1).clone()
+            raw[:, 6:8] = hw.flip(-1) / 2.
+            for _ in range(self.steps):
+                raw = raw + self.refiner(view, camera_tokens, activate_phi(raw))
+                steps.append(activate_phi(raw))
+        else:
+            raw = self.phi0 + self.readout(self.norm(view)).float()
+            steps.append(activate_phi(raw))
+        phi_steps = torch.stack(steps, dim=1)
+        return (phi_steps[:, -1], view, phi_steps) if return_steps else (phi_steps[:, -1], view)
+
+
+class SAHRefiner(nn.Module):
+    """Shared low-token transformer for iterative alignment updates."""
+    def __init__(self, dim, heads, depth):
+        super().__init__()
+        self.condition = nn.Sequential(nn.Linear(8, dim), nn.GELU(), nn.Linear(dim, dim))
+        self.layers = nn.ModuleList(nn.TransformerEncoderLayer(dim, heads, 4 * dim, dropout=0.,
+                                                              batch_first=True, norm_first=True)
+                                    for _ in range(depth))
+        self.delta = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 8))
+        nn.init.normal_(self.delta[-1].weight, std=1e-5)
+        nn.init.zeros_(self.delta[-1].bias)
+
+    def forward(self, view, camera_tokens, phi):
+        condition = torch.cat((phi[..., :5], phi[..., 5:6] - math.log(256.), phi[..., 6:8] / 512.), -1)
+        tokens = torch.cat((view[:, None], camera_tokens), dim=1) + self.condition(condition)[:, None]
+        for layer in self.layers:
+            tokens = layer(tokens)
+        return self.delta(tokens[:, 0]).float()
 
 
 def satellite_axes(phi):

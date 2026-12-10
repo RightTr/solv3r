@@ -65,7 +65,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
-                 uav_satellite_injection=False):
+                 uav_satellite_injection=False, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -96,7 +96,8 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(
             patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
-                                                     self.refiner.satellite_gates)
+                                                     self.refiner.satellite_gates, sah_mode,
+                                                     sah_refine_steps, sah_refine_depth, num_heads)
         self.matching_head = SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
 
     # ------------------------------------------------------------------ inputs
@@ -130,8 +131,10 @@ class Terra3RNetwork(nn.Module):
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls, previous_view=previous_view,
                                        initial_z=initial_z, satellite0=sat0)
-        phi, view = self.alignment_head(sat, sat_pos)
-        geo = {'phi': phi[0], 'alignment_view': view[0]}
+        phi, view, phi_steps = self.alignment_head(sat, sat_pos, camera_tokens=z[:, 0][None],
+                                                    satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
+                                                    return_steps=True)
+        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0]}
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
         if matching is not None:

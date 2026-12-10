@@ -169,7 +169,8 @@ class TerraStreamingAlignment:
                 if injection is not None:
                     active_z = injection(active_z[None], sat)[0]
             z = torch.cat((z[:count], active_z), dim=0)
-            phi, _ = model.alignment_head(sat, sat_pos)
+            phi, _ = model.alignment_head(sat, sat_pos, camera_tokens=z[:, 0][None],
+                                          satellite_hw=self.satellite_image.shape[-2:])
             spatial, phi = sat[:, 1:], phi[0]
         for j, frame_id in enumerate(new_ids):
             state.x0[frame_id], state.pos[frame_id] = x0_new[j].detach(), pos_new[j].detach()

@@ -1,0 +1,84 @@
+{
+  "model": {
+    "matching_dim": 256,
+    "matching_temperature": 0.1,
+    "sah_mode": "refine4",
+    "sah_refine_steps": 4,
+    "sah_refine_depth": 2
+  },
+  "paths": {
+    "split": "train/config/movingdrone_tiles_split.json",
+    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
+  },
+  "satellite_trainable": {
+    "position_projection": true,
+    "output_projection": true,
+    "view_token": true,
+    "frame_attention": true,
+    "input_injection": true,
+    "gates": true,
+    "cross_output_projection": true,
+    "cross_mlp": true,
+    "cross_gates": true
+  },
+  "train": {
+    "steps": 15000,
+    "batch_size": 1,
+    "freeze_uav": true,
+    "use_alignment_prior": false,
+    "frames": 8,
+    "stride": 8,
+    "image_size": [
+      252,
+      448
+    ],
+    "crop_max_side": 1036,
+    "warmup": 500,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "seed": 42,
+    "num_workers": 4,
+    "log_every": 25,
+    "feature_cache": "experiments/feature_cache",
+    "solver_calls": 16,
+    "crop_jitter_patches": 8,
+    "output": "experiments/terra3r_sah_refine4_15k",
+    "satellite_lr": 2e-05,
+    "qkv_lr": 0.0001,
+    "alignment_lr": 0.0001,
+    "solver_lr": 1e-06,
+    "geometry_head_lr": 3e-06,
+    "satellite_resize_range": [
+      1.0,
+      1.0
+    ]
+  },
+  "validation": {
+    "validate_every": 1000,
+    "val_stride": 24,
+    "val_max_windows": 36
+  },
+  "loss": {
+    "lambda_geometry": 0.0,
+    "lambda_alignment": 0.2,
+    "alignment_weights": {
+      "camera_xy": 1.0,
+      "point_xy": 0.25
+    },
+    "lambda_matching": 0.05,
+    "matching_queries": 128,
+    "matching_overlap_threshold": 0.1,
+    "matching_min_valid_fraction": 0.5,
+    "matching_negative_margin_patches": 3,
+    "geometry_weights": {
+      "scale_consistency_mode": "canonical",
+      "view_scale_weight": 1.0,
+      "geometry_scale_weight": 1.0
+    },
+    "sah_supervision": "all",
+    "sah_refine_decay": 0.6
+  },
+  "canonical": {
+    "min_scale": 0.0001
+  }
+}

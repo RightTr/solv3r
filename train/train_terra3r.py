@@ -124,7 +124,10 @@ class TrainingStep(torch.nn.Module):
                     if compute_loss and self.criterion.lambda_matching else None)
         z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
                                               calls=calls, previous_view=previous_view)
-        phi, view = model.alignment_head(satellite, positions, mask)
+        phi, view, phi_steps = model.alignment_head(satellite, positions, mask,
+                                                    camera_tokens=z[:, :, 0],
+                                                    satellite_hw=[sample['satellite'].shape[-2:] for sample in samples],
+                                                    return_steps=True)
         if not compute_loss:
             return None, None, view
         batch, views = z.shape[:2]
@@ -133,7 +136,7 @@ class TrainingStep(torch.nn.Module):
         losses = []
         for i, sample in enumerate(samples):
             labels = matching[i] if matching is not None else None
-            geo = {'phi': phi[i]}
+            geo = {'phi': phi[i], 'phi_steps': phi_steps[i]}
             if labels is not None:
                 geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
@@ -199,6 +202,18 @@ def alignment_metrics(pred, sample, canonical_options=None):
         gt_span = (t.max(0).values - t.min(0).values).norm()
         if gt_span > 1e-8:
             result['pixel_scale_ratio'] = float(pred_span / gt_span)
+    for index, step_phi in enumerate(pred['geo_state'].get('phi_steps', []) if len(pred['geo_state'].get('phi_steps', [])) > 1 else []):
+        step_phi = step_phi.detach().float()
+        step_camera = project_to_satellite(canonical['cameras'], step_phi)
+        step_points = project_to_satellite(canonical['points'][mask_points], step_phi)
+        prefix = f'sah_step{index + 1}'
+        result[f'{prefix}_camera_error_px'] = float((step_camera[mask] - truth[mask]).norm(dim=-1).mean())
+        if mask_points.any():
+            result[f'{prefix}_point_error_px'] = float((step_points - truth_points[mask_points]).norm(dim=-1).mean())
+        result[f'{prefix}_scale'] = float(step_phi[5].exp())
+        result[f'{prefix}_yaw'] = float(torch.atan2(step_phi[4], step_phi[3]))
+        result[f'{prefix}_translation_u'] = float(step_phi[6])
+        result[f'{prefix}_translation_v'] = float(step_phi[7])
     return result
 
 
@@ -212,7 +227,9 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
                  architecture='terra_satellite_cross_v3', sah_parameterization='pixel_v1',
-                 rank_rng=rank_rng, best_score=best_score)
+                 rank_rng=rank_rng, best_score=best_score,
+                 sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
+                 sah_refine_initialization='crop_center_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -228,6 +245,11 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires a satellite cross-attention checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Old SAH uses normalized coordinates; use --init-checkpoint to reinitialize its pixel readout')
+    if state.get('sah_mode', 'single') != model.alignment_head.mode or (
+            model.alignment_head.mode == 'refine4' and state.get('sah_refine_steps') != model.alignment_head.steps):
+        raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
+    if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
+        raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
@@ -248,6 +270,9 @@ def configure_alignment(model, freeze_uav=False, use_alignment_prior=False,
         model.encoder.requires_grad_(False)
         model.satellite_encoder.backbone.requires_grad_(False)
         model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
+        if model.alignment_head.mode == 'refine4':
+            model.alignment_head.norm.requires_grad_(False)
+            model.alignment_head.readout.requires_grad_(False)
         if freeze_decoder:
             model.ray_head.requires_grad_(False)
             model.depth_head.requires_grad_(False)
@@ -257,6 +282,9 @@ def configure_alignment(model, freeze_uav=False, use_alignment_prior=False,
     model.depth_head.requires_grad_(not (freeze_uav or freeze_decoder))
     model.camera_head.requires_grad_(not (freeze_uav or freeze_decoder))
     model.alignment_head.requires_grad_(True)
+    if model.alignment_head.mode == 'refine4':
+        model.alignment_head.norm.requires_grad_(False)
+        model.alignment_head.readout.requires_grad_(False)
     model.refiner.qkv.requires_grad_(True)
     model.refiner.prior_encoder.requires_grad_(use_alignment_prior)
     model.matching_head.requires_grad_(True)
@@ -371,7 +399,11 @@ def main():
         injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
                           if injection is not None and not any(
                               key.startswith('uav_satellite_injection.') for key in state['model']) else None)
-        model.load_state_dict(state['model'], strict=True)
+        missing, unexpected = model.load_state_dict(state['model'], strict=False)
+        allowed = 'alignment_head.refiner.'
+        expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
+        if unexpected or (missing and set(missing) != expected_refiner):
+            raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={unexpected}')
         if fresh_sah is not None:
             model.alignment_head.load_state_dict(fresh_sah, strict=False)
             if rank == 0:
