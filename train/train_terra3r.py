@@ -177,9 +177,12 @@ def alignment_metrics(pred, sample, canonical_options=None):
     coverage = {'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean())}
     if not mask.any():
         return coverage
-    error = (predicted[mask] - truth[mask]).norm(dim=-1)
+    pixel_delta = predicted[mask] - truth[mask]
+    error = pixel_delta.norm(dim=-1)
     result = {**coverage, 'camera_xy_error_px': float(error.mean()),
-              'camera_pixel_error_px': float(error.mean())}
+              'camera_pixel_error_px': float(error.mean()),
+              'camera_trajectory_satellite_xy_rmse_m': float(
+                  pixel_delta.square().sum(-1).mean().sqrt() * sample['satellite_gsd'])}
     ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
