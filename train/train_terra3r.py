@@ -180,6 +180,12 @@ def alignment_metrics(pred, sample, canonical_options=None):
         return {}
     error = (predicted[mask] - truth[mask]).norm(dim=-1)
     result = {'camera_xy_error_px': float(error.mean()), 'camera_pixel_error_px': float(error.mean())}
+    ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
+    ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
+    result['camera_ray_center_gap_canonical'] = float(
+        (ray_centers - canonical['cameras']).norm(dim=-1).mean())
+    result['camera_ray_center_gap_px'] = float(
+        (project_to_satellite(ray_centers, phi) - predicted).norm(dim=-1).mean())
     result.update(raw_uav_scale=float(canonical['raw_scale']),
                   canonical_scale_valid=bool(canonical['scale_valid']),
                   canonical_valid_points=int(canonical['valid_points']),
