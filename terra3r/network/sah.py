@@ -46,16 +46,15 @@ class SatelliteAlignmentHead(nn.Module):
                 satellite_hw=None, return_steps=False):
         mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
+        hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
         steps = []
         if self.mode == 'refine4':
-            hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
             raw = self.phi0.expand(view.shape[0], -1).clone()
             raw[:, 6:8] = hw.flip(-1) / 2.
             for _ in range(self.steps):
                 raw = raw + self.refiner(view, camera_tokens, activate_phi(raw))
                 steps.append(activate_phi(raw))
         else:
-            hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
             raw = self.phi0 + self.readout(self.norm(view)).float()
             raw = torch.cat((raw[:, :6], raw[:, 6:8] + hw.flip(-1) / 2.), dim=-1)
             steps.append(activate_phi(raw))

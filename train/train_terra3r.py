@@ -180,7 +180,6 @@ def alignment_metrics(pred, sample, canonical_options=None):
     pixel_delta = predicted[mask] - truth[mask]
     error = pixel_delta.norm(dim=-1)
     result = {**coverage, 'camera_xy_error_px': float(error.mean()),
-              'camera_pixel_error_px': float(error.mean()),
               'camera_trajectory_satellite_xy_rmse_m': float(
                   pixel_delta.square().sum(-1).mean().sqrt() * sample['satellite_gsd'])}
     ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
@@ -193,8 +192,6 @@ def alignment_metrics(pred, sample, canonical_options=None):
                   canonical_scale_valid=bool(canonical['scale_valid']),
                   canonical_valid_points=int(canonical['valid_points']),
                   canonical_sampled_points=canonical['sampled_points'],
-                  canonical_scale=float(canonicalize_geometry(canonical['points'],
-                      torch.cat((canonical['cameras'], pred['pose_enc'].detach().float()[:, 3:]), -1), **(canonical_options or {}))['scale']),
                   sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()),
                   pixel_scale=float(phi[5].exp() / canonical['scale']))
     mask_points = sample['satellite_point_mask'].bool()
