@@ -42,6 +42,7 @@ class Terra3RLoss(nn.Module):
                 alignments.append(result)
                 step_metrics.update({f'sah_step{i + 1}_camera': result['sat_camera_xy'].detach(),
                                      f'sah_step{i + 1}_point': result['sat_point_xy'].detach(),
+                                     f'sah_step{i + 1}_point_3d': result['sat_point_3d'].detach(),
                                      f'sah_step{i + 1}_scale': phi[5].detach().exp()})
             weights = phi_steps.new_tensor([self.sah_refine_decay ** (len(phi_steps) - 1 - i)
                                             for i in range(len(phi_steps))])

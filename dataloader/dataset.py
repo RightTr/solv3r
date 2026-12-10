@@ -63,6 +63,7 @@ class TerraDataset(Dataset):
         points, valid = target_points(sample)
         sample['satellite_point_pixels'] = world_xy_to_pixels(
             points[..., :2], origin, gsd)
+        sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / gsd.mean()
         sample['satellite_point_mask'] = valid
         sample['satellite_camera_pixels'] = world_xy_to_pixels(
             sample['absolute_poses'][:, :2, 3], origin, gsd)
