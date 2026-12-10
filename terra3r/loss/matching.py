@@ -2,7 +2,6 @@
 import torch
 import torch.nn.functional as F
 
-from .satellite import target_points
 
 
 def matching_labels(targets, patch_size, satellite_grid, patch_start, max_queries=128,
@@ -10,7 +9,7 @@ def matching_labels(targets, patch_size, satellite_grid, patch_start, max_querie
                     negative_margin_patches=3):
     """Build multi-positive UAV-to-satellite labels from projected patch pixels."""
     depth = targets['depth'].float()
-    points, valid = target_points(targets)
+    valid = targets['satellite_point_mask'].bool()
     views, height, width = depth.shape
     ph, pw = height // patch_size, width // patch_size
     valid = valid & torch.isfinite(depth) & (depth > 0)
@@ -21,9 +20,9 @@ def matching_labels(targets, patch_size, satellite_grid, patch_start, max_querie
     mean = depths.sum(1) / count
     variance = (depths.square().sum(1) / count - mean.square()).clamp_min(0)
     eligible = (mask.sum(1) >= min_valid_fraction * pixels_per_patch) & (variance.sqrt() <= max_depth_cv * mean)
-    bounds = torch.as_tensor(targets['satellite_bounds'], device=depth.device, dtype=depth.dtype)
-    uv = (points[..., :2] - bounds[:2]) / (bounds[2:] - bounds[:2])
-    uv = torch.stack((uv[..., 0], 1 - uv[..., 1]), dim=-1)
+    h, w = targets['satellite'].shape[-2:]
+    uv = targets['satellite_point_pixels'].float()
+    uv = uv / uv.new_tensor((w, h))
     inside = valid & torch.isfinite(uv).all(-1) & ((uv >= 0) & (uv < 1)).all(-1)
     coords = F.unfold(torch.nan_to_num(uv).permute(0, 3, 1, 2), patch_size, stride=patch_size)
     coords = coords.reshape(views, 2, pixels_per_patch, ph * pw).permute(0, 3, 2, 1).reshape(-1, pixels_per_patch, 2)

@@ -25,7 +25,9 @@ class TerraStreamingState:
     cache_key: tuple | None
     satellite_features: torch.Tensor
     satellite_spatial: torch.Tensor
-    satellite_bounds: torch.Tensor
+    satellite_gsd: torch.Tensor
+    satellite_origin_xy: torch.Tensor
+    satellite_hw: tuple
     global_phi: torch.Tensor
     canonical_origin: torch.Tensor
     canonical_scale: torch.Tensor
@@ -43,13 +45,14 @@ class TerraStreamingAlignment:
     Refresh is opt-in and refuses a changed anchor gauge rather than silently
     mixing already archived geometry with a different reference.
     """
-    def __init__(self, model, satellite_image, satellite_bounds, anchors=6, recent=6, memory=16,
+    def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), anchors=6, recent=6, memory=16,
                  memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=False,
                  refresh_check=4, refresh_tau=.02, canonical_options=None, use_state_offset=True):
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
         self.model, self.satellite_image = model, satellite_image.detach().clone()
-        self.bounds = torch.as_tensor(satellite_bounds, device=satellite_image.device, dtype=torch.float32).clone()
+        self.gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
+        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32).clone()
         self.anchors, self.recent_limit, self.memory_limit = anchors, recent, memory
         self.memory_stride, self.bootstrap_calls, self.calls = memory_stride, bootstrap_calls, calls
         self.enable_refresh, self.refresh_check, self.refresh_tau = enable_refresh, refresh_check, refresh_tau
@@ -92,7 +95,8 @@ class TerraStreamingAlignment:
         self.state = TerraStreamingState(
             ids, [], [], {i: x0[i].detach().clone() for i in ids}, {i: z[i].detach().clone() for i in ids},
             {i: pos[i].detach().clone() for i in ids}, None, None, features.detach(),
-            geo['satellite_spatial'].detach(), self.bounds, geo['phi'].detach(), canonical['origin'].detach(),
+            geo['satellite_spatial'].detach(), self.gsd, self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]),
+            geo['phi'].detach(), canonical['origin'].detach(),
             canonical['scale'].detach(), pose.detach())
         self.last_id = ids[-1]
         return {'frame_ids': ids, 'output': output, 'state': self.state, 'refresh': False}

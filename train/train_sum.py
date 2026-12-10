@@ -70,15 +70,14 @@ def main():
         plot_line(axes[1, 0], train, 'sat_total', '#218c74', 'train satellite', smooth=True)
         plot_line(axes[1, 1], val, 'sat_total', '#218c74', 'satellite total', marker='o')
         plot_line(axes[1, 1], val, 'sat_camera_xy', '#d35400', 'sat camera XY loss', style='--', marker='o')
-        plot_line(axes[1, 1], val, 'sat_point_xy', '#7d3c98', 'sat point XY loss', style=':', marker='o')
-        plot_line(axes[1, 1], val, 'camera_xy_error_m', '#222222', 'camera XY error (m)', style='-.', marker='o')
+        plot_line(axes[1, 1], val, 'camera_xy_error_px', '#222222', 'camera XY error (px)', style='-.', marker='o')
         for condition, style in (('correct', '-'), ('wrong', '--')):
-            xy = [(row['step'], row['ablation'][condition]['camera_xy_error_m']) for row in val
-                  if condition in row['ablation'] and 'camera_xy_error_m' in row['ablation'][condition]]
+            xy = [(row['step'], row['ablation'][condition]['camera_xy_error_px']) for row in val
+                  if condition in row['ablation'] and 'camera_xy_error_px' in row['ablation'][condition]]
             if xy:
                 x, y = np.array(xy, dtype=float).T
-                axes[0, 1].plot(x, y, style, marker='o', label=f'{condition} satellite XY (m)')
-        axes[1, 1].set_ylabel('Loss / metres')
+                axes[0, 1].plot(x, y, style, marker='o', label=f'{condition} satellite XY (px)')
+        axes[1, 1].set_ylabel('Loss / pixels')
         for ax in axes.flat:
             handles, _ = ax.get_legend_handles_labels()
             if handles:

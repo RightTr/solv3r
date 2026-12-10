@@ -19,7 +19,9 @@ class TerraIncrementalState:
     pos: torch.Tensor
     satellite_features: torch.Tensor
     satellite_spatial: torch.Tensor
-    satellite_bounds: torch.Tensor
+    satellite_gsd: torch.Tensor
+    satellite_origin_xy: torch.Tensor
+    satellite_hw: tuple
     canonical_origin: torch.Tensor
     canonical_scale: torch.Tensor
     global_phi: torch.Tensor
@@ -31,17 +33,17 @@ class TerraIncrementalAlignment:
     """Infer with six initial frames and up to three additional frames per step.
 
     Images must be preprocessed like offline inputs and placed on the model's
-    device. One satellite crop and its metre bounds are fixed for the session.
+    device. One satellite crop, effective GSD and origin are fixed for the session.
     All historical UAV tokens remain in the solver, so memory grows with length.
     """
 
-    def __init__(self, model, satellite_image, satellite_bounds, bootstrap_calls=16,
+    def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), bootstrap_calls=16,
                  incremental_calls=8, canonical_options=None,
                  persist_satellite=True):
         self.model = model
         self.satellite_image = satellite_image.detach().clone()
-        self.satellite_bounds = torch.as_tensor(satellite_bounds, device=satellite_image.device,
-                                                dtype=torch.float32).detach().clone()
+        self.satellite_gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
+        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32).clone()
         self.bootstrap_calls = bootstrap_calls
         self.incremental_calls = incremental_calls
         self.canonical_options = canonical_options or {}
@@ -81,7 +83,8 @@ class TerraIncrementalAlignment:
         self.state = TerraIncrementalState(
             x0=x0.detach(), z=z.detach(), pos=pos.detach(),
             satellite_features=sat_features.detach(), satellite_spatial=geo['satellite_spatial'].detach(),
-            satellite_bounds=self.satellite_bounds, canonical_origin=canonical['origin'].detach(),
+            satellite_gsd=self.satellite_gsd, satellite_origin_xy=self.satellite_origin_xy,
+            satellite_hw=tuple(self.satellite_image.shape[-2:]), canonical_origin=canonical['origin'].detach(),
             canonical_scale=canonical['scale'].detach(), global_phi=geo['phi'].detach(),
             frame_ids=ids, image_size=(height, width),
         )
@@ -129,7 +132,7 @@ class TerraIncrementalAlignment:
     def _global_output(self, output):
         state = self.state
         return {'frame_ids': list(state.frame_ids), **global_alignment(
-            output, state.canonical_origin, state.canonical_scale, state.global_phi, state.satellite_bounds)}
+            output, state.canonical_origin, state.canonical_scale, state.global_phi, state.satellite_gsd, state.satellite_origin_xy)}
 
     def get_state(self):
         return self.state
@@ -198,11 +201,14 @@ def animation_cli(label):
     parser.add_argument('--history', required=True)
     parser.add_argument('--gt-csv')
     parser.add_argument('--satellite', required=True)
-    parser.add_argument('--bounds', type=float, nargs=4, required=True)
+    parser.add_argument('--gsd', type=float, nargs='+', required=True, help='source image metres per pixel: one value or x y')
+    parser.add_argument('--origin', type=float, nargs=2, default=(0., 0.), metavar=('X_LEFT', 'Y_TOP'))
     parser.add_argument('--start', type=int, default=0)
     parser.add_argument('--stride', type=int, default=5)
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
+    if len(args.gsd) not in (1, 2) or any(value <= 0 for value in args.gsd):
+        parser.error('--gsd requires one or two positive values')
     history = json.loads(Path(args.history).read_text())
     gt = None
     if args.gt_csv:
@@ -210,7 +216,10 @@ def animation_cli(label):
             poses = {int(row['frame_id']): (float(row['x']), float(row['y'])) for row in csv.DictReader(file)}
         gt = np.array([poses[args.start + i * args.stride] for i in range(history[-1]['frames'])])
     with Image.open(args.satellite) as image:
-        animate_history(history, image.convert('RGB'), args.bounds, args.out, gt, label, args.stride, args.start)
+        gx, gy = args.gsd if len(args.gsd) == 2 else args.gsd * 2
+        x, y = args.origin
+        bounds = (x, y - image.height * gy, x + image.width * gx, y)
+        animate_history(history, image.convert('RGB'), bounds, args.out, gt, label, args.stride, args.start)
     print(args.out)
 
 

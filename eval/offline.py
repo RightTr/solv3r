@@ -17,17 +17,19 @@ class TerraOfflineState:
     canonical_origin: torch.Tensor
     canonical_scale: torch.Tensor
     global_phi: torch.Tensor
-    satellite_bounds: torch.Tensor
+    satellite_gsd: torch.Tensor
+    satellite_origin_xy: torch.Tensor
+    satellite_hw: tuple
 
 
 class TerraOfflineAlignment:
     """Solve all frames together using one fixed satellite crop and alignment."""
 
-    def __init__(self, model, satellite_image, satellite_bounds, calls=16, canonical_options=None):
+    def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), calls=16, canonical_options=None):
         self.model = model
         self.satellite_image = satellite_image
-        self.satellite_bounds = torch.as_tensor(satellite_bounds, device=satellite_image.device,
-                                                dtype=torch.float32)
+        self.satellite_gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2)
+        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32)
         self.calls = calls
         self.canonical_options = canonical_options or {}
         self.state = None
@@ -44,8 +46,9 @@ class TerraOfflineAlignment:
         z, geo = model.solve(x0, pos, satellite, calls=self.calls)
         output = model.decode(z, height, width, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
-        self.state = TerraOfflineState(canonical['origin'], canonical['scale'], geo['phi'], self.satellite_bounds)
-        return global_alignment(output, canonical['origin'], canonical['scale'], geo['phi'], self.satellite_bounds)
+        self.state = TerraOfflineState(canonical['origin'], canonical['scale'], geo['phi'], self.satellite_gsd,
+                                       self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]))
+        return global_alignment(output, canonical['origin'], canonical['scale'], geo['phi'], self.satellite_gsd, self.satellite_origin_xy)
 
 
 if __name__ == '__main__':

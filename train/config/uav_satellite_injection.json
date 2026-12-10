@@ -36,7 +36,11 @@
     "solver_lr": 1e-06,
     "geometry_head_lr": 3e-06,
     "train_all_except_dino": true,
-    "injection_lr": 2e-05
+    "injection_lr": 2e-05,
+    "satellite_resize_range": [
+      0.5,
+      1.0
+    ]
   },
   "validation": {
     "validate_every": 1000,
@@ -48,8 +52,7 @@
     "lambda_alignment": 0.2,
     "alignment_weights": {
       "camera_xy": 1.0,
-      "point_xy": 1.0,
-      "point_3d": 0.2
+      "scale": 1.0
     },
     "lambda_matching": 0.05,
     "matching_queries": 128,

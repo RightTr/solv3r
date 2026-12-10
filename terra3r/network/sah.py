@@ -1,6 +1,7 @@
 """Scene-level alignment readout and satellite coordinate projection."""
 import torch
 import torch.nn.functional as F
+import math
 from torch import nn
 from copy import deepcopy
 
@@ -23,7 +24,7 @@ class SatelliteAlignmentHead(nn.Module):
         self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
         nn.init.zeros_(self.readout[-1].bias)
-        self.register_buffer('phi0', torch.tensor((0., 0., 1., 1., 0., 0., .5, .5)))
+        self.register_buffer('phi0', torch.tensor((0., 0., 1., 1., 0., math.log(256.), 0., 0.)))
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         for key in list(state_dict):
@@ -55,12 +56,27 @@ def satellite_axes(phi):
 
 
 def project_to_satellite(points, phi):
+    """Project canonical points to image pixels (u right, v down)."""
     phi, _, x_axis, y_axis = satellite_axes(phi)
     xy = torch.stack(((points.float() * x_axis).sum(-1), (points.float() * y_axis).sum(-1)), dim=-1)
     return phi[5].exp() * xy + phi[6:8]
 
 
-def satellite_xy_to_uv(xy, bounds):
-    bounds = torch.as_tensor(bounds, device=xy.device, dtype=xy.dtype)
-    low, high = bounds[:2], bounds[2:]
-    return (xy - (low + high) / 2) / (high - low).max() * xy.new_tensor((1., -1.)) + .5
+def world_xy_to_pixels(xy, origin, gsd):
+    origin = torch.as_tensor(origin, device=xy.device, dtype=xy.dtype)
+    gsd = torch.as_tensor(gsd, device=xy.device, dtype=xy.dtype)
+    return (xy - origin) / gsd * xy.new_tensor((1., -1.))
+
+
+def pixels_to_world_xy(pixels, origin, gsd):
+    origin = torch.as_tensor(origin, device=pixels.device, dtype=pixels.dtype)
+    gsd = torch.as_tensor(gsd, device=pixels.device, dtype=pixels.dtype)
+    return origin + pixels * gsd * pixels.new_tensor((1., -1.))
+
+
+def resize_gsd(gsd, original_hw, input_hw):
+    """Convert source pixel spacing (x,y) to the resized image spacing."""
+    gsd = torch.as_tensor(gsd, dtype=torch.float32)
+    old_h, old_w = original_hw
+    new_h, new_w = input_hw
+    return gsd * gsd.new_tensor((old_w / new_w, old_h / new_h))

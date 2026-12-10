@@ -23,11 +23,10 @@ from tqdm.auto import tqdm
 
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
-from terra3r.loss.satellite import target_points
 from terra3r.loss.matching import matching_labels
 from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry
-from terra3r.network.sah import project_to_satellite, satellite_xy_to_uv
+from terra3r.network.sah import project_to_satellite
 
 
 def keep_frozen_eval(model):
@@ -166,30 +165,29 @@ def geometry_metrics(pred, sample):
 
 
 def alignment_metrics(pred, sample, canonical_options=None):
-    """Camera XY error in metres in the satellite crop coordinate frame."""
+    """Camera and point alignment metrics in satellite pixels."""
     phi = pred['geo_state']['phi'].detach().float()
-    target = sample['absolute_poses'].float()[:, :2, 3]
-    bounds = sample['satellite_bounds'].to(device=phi.device, dtype=phi.dtype)
     canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
     predicted = project_to_satellite(canonical['cameras'], phi)
-    truth = satellite_xy_to_uv(target, bounds)
+    truth = sample['satellite_camera_pixels'].float()
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
     if 'camera_mask' in sample:
         mask = mask & sample['camera_mask'].bool()
     if not mask.any():
         return {}
-    error = (predicted[mask] - truth[mask]).norm(dim=-1) * (bounds[2:] - bounds[:2]).max()
-    result = {'camera_xy_error_m': float(error.mean())}
+    error = (predicted[mask] - truth[mask]).norm(dim=-1)
+    result = {'camera_xy_error_px': float(error.mean())}
     result.update(raw_uav_scale=float(canonical['raw_scale']),
                   canonical_scale_valid=bool(canonical['scale_valid']),
                   canonical_valid_points=int(canonical['valid_points']),
                   canonical_sampled_points=canonical['sampled_points'],
                   canonical_scale=float(canonicalize_geometry(canonical['points'],
                       torch.cat((canonical['cameras'], pred['pose_enc'].detach().float()[:, 3:]), -1), **(canonical_options or {}))['scale']),
-                  sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()), effective_raw_scale=float(phi[5].exp() / canonical['scale']))
-    gt, mask_points = target_points(sample)
+                  sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()),
+                  pixel_scale=float(phi[5].exp() / canonical['scale']))
+    mask_points = sample['satellite_point_mask'].bool()
     predicted_points = project_to_satellite(canonical['points'], phi)
-    truth_points = satellite_xy_to_uv(gt[..., :2], bounds)
+    truth_points = sample['satellite_point_pixels'].float()
     mask_points = mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
     if mask_points.any():
         p, t = predicted_points[mask_points], truth_points[mask_points]
@@ -209,7 +207,8 @@ def average_metrics(rows):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_satellite_cross_v3', rank_rng=rank_rng, best_score=best_score)
+                 architecture='terra_satellite_cross_v3', sah_parameterization='pixel_v1',
+                 rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -223,6 +222,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
     if state.get('architecture') != 'terra_satellite_cross_v3':
         raise ValueError('Resume requires a satellite cross-attention checkpoint')
+    if state.get('sah_parameterization') != 'pixel_v1':
+        raise ValueError('Old SAH uses normalized coordinates; use --init-checkpoint to reinitialize its pixel readout')
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
@@ -309,6 +310,7 @@ def make_args():
     parser.add_argument('--image-size', type=int, nargs=2)
     parser.add_argument('--crop-max-side', type=int)
     parser.add_argument('--crop-jitter-patches', type=int, default=0)
+    parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
     parser.add_argument('--val-stride', type=int)
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
@@ -358,11 +360,18 @@ def main():
     load_base(model, args.checkpoint)
     if args.init_checkpoint:
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
+        old_sah = state.get('sah_parameterization') != 'pixel_v1'
+        fresh_sah = ({key: value.clone() for key, value in model.alignment_head.state_dict().items()
+                      if key == 'phi0' or key.startswith('readout.') } if old_sah else None)
         injection = model.uav_satellite_injection
         injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
                           if injection is not None and not any(
                               key.startswith('uav_satellite_injection.') for key in state['model']) else None)
         model.load_state_dict(state['model'], strict=True)
+        if fresh_sah is not None:
+            model.alignment_head.load_state_dict(fresh_sah, strict=False)
+            if rank == 0:
+                print('Initialized new pixel-scale SAH readout; retained the remaining checkpoint weights.', flush=True)
         if injection_init is not None:
             injection.load_state_dict(injection_init)
     configure_alignment(model, args.freeze_uav, args.use_alignment_prior,
@@ -417,7 +426,8 @@ def main():
     feature_cache.bind(model)
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
-                           crop_jitter_patches=args.crop_jitter_patches)
+                           crop_jitter_patches=args.crop_jitter_patches,
+                           satellite_resize_range=args.satellite_resize_range)
     if args.use_alignment_prior:
         dataset = AdjacentWindows(dataset, args.stride)
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
@@ -459,8 +469,6 @@ def main():
                     feature_paths = {'uav_features': feature_cache.key(sample, 'uav'),
                                      'satellite_features': feature_cache.key(sample, 'satellite')}
                     sample = move(sample, device)
-                    if index == len(pair) - 1:
-                        sample['world_points'], sample['point_mask'] = target_points(sample)
                     for key, path in feature_paths.items():
                         cached = feature_cache.get(path, device)
                         cache_lookups += 1
@@ -532,7 +540,6 @@ def main():
             with torch.no_grad():
                 for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
                     val = move(val, device)
-                    val['world_points'], val['point_mask'] = target_points(val)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         val_calls = args.solver_calls
                         labels = prepare_matching(model, val, criterion) if criterion.lambda_matching else None
