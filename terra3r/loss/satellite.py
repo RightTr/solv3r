@@ -12,7 +12,7 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     phi = activate_phi(outputs['geo_state']['phi'])
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
-    norm = float(max(targets['satellite'].shape[-2:]))
+    norm = 512.
     cameras = canonical['cameras']
     gt_camera = targets['satellite_camera_pixels'].float()
     camera_valid = torch.isfinite(cameras).all(-1) & torch.isfinite(gt_camera).all(-1)

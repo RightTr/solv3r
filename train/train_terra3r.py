@@ -230,7 +230,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
                  rank_rng=rank_rng, best_score=best_score,
                  sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
                  sah_refine_initialization='crop_center_v1',
-                 sah_single_initialization='crop_relative_v1')
+                 sah_single_initialization='fixed_pixel_scale_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -251,7 +251,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
     if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
         raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
-    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'crop_relative_v1':
+    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'fixed_pixel_scale_v1':
         raise ValueError('Single SAH initialization changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
@@ -397,7 +397,7 @@ def main():
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
         old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
                    (model.alignment_head.mode == 'single' and
-                    state.get('sah_single_initialization') != 'crop_relative_v1'))
+                    state.get('sah_single_initialization') != 'fixed_pixel_scale_v1'))
         fresh_sah = ({key: value.clone() for key, value in model.alignment_head.state_dict().items()
                       if key == 'phi0' or key.startswith('readout.') } if old_sah else None)
         injection = model.uav_satellite_injection
