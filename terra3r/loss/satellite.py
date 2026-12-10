@@ -7,7 +7,7 @@ from ..network.cameras import canonicalize_geometry
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """Align sampled predicted canonical points with satellite pixel labels."""
+    """Align all valid predicted canonical points with satellite pixel labels."""
     weights = {'camera_xy': 0., 'point_xy': 1., **(weights or {})}
     phi = activate_phi(outputs['geo_state']['phi'])
     if canonical is None:
@@ -28,22 +28,10 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     valid = (targets['satellite_point_mask'].bool() & torch.isfinite(points).all(-1)
              & torch.isfinite(gt).all(-1) & (gt[..., 0] >= 0) & (gt[..., 0] < w)
              & (gt[..., 1] >= 0) & (gt[..., 1] < h))
-    coords = valid.nonzero()
-    if coords.numel() == 0:
-        loss = phi.sum() * 0
+    if valid.any():
+        predicted = project_to_satellite(points[valid], phi)
+        loss = F.smooth_l1_loss(predicted / 512., gt[valid] / 512., beta=delta)
     else:
-        # Randomly select one point per image-space cell, then cap the window sample.
-        views, height, width = valid.shape
-        bins = coords[:, 0] * 64 + (coords[:, 1] * 8 // height) * 8 + coords[:, 2] * 8 // width
-        order = torch.randperm(len(coords), device=coords.device)
-        bins = bins[order]
-        first = torch.full((views * 64,), len(order), dtype=torch.long, device=coords.device)
-        first.scatter_reduce_(0, bins, torch.arange(len(order), device=coords.device), reduce='amin', include_self=True)
-        selected = order[first[first < len(order)]]
-        if len(selected) > 256:
-            selected = selected[torch.randperm(len(selected), device=coords.device)[:256]]
-        v, y, x = coords[selected].unbind(-1)
-        predicted = project_to_satellite(points[v, y, x], phi)
-        loss = F.smooth_l1_loss(predicted / 512., gt[v, y, x] / 512., beta=delta)
+        loss = phi.sum() * 0
     total = weights['camera_xy'] * camera_loss + weights['point_xy'] * loss
     return {'sat_total': total, 'sat_camera_xy': camera_loss, 'sat_point_xy': loss}
