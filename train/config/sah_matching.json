@@ -39,7 +39,7 @@
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 8,
-    "output": "experiments/terra3r_point_pixel_15k",
+    "output": "experiments/terra3r_camera_point_pixel_15k",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
@@ -59,7 +59,8 @@
     "lambda_geometry": 0.0,
     "lambda_alignment": 0.2,
     "alignment_weights": {
-      "point_xy": 1.0
+      "camera_xy": 1.0,
+      "point_xy": 0.25
     },
     "lambda_matching": 0.05,
     "matching_queries": 128,
