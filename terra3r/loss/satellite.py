@@ -1,27 +1,38 @@
-"""Satellite camera-position supervision."""
+"""Satellite point-pixel supervision."""
 import torch
 import torch.nn.functional as F
 
 from ..network.sah import activate_phi, project_to_satellite
 from ..network.cameras import canonicalize_geometry
 
-def masked_mean(values, mask):
-    mask = mask.bool() & torch.isfinite(values)
-    return torch.where(mask, values, torch.zeros_like(values)).sum() / mask.sum().clamp_min(1)
-
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """Supervise camera positions in satellite pixels."""
-    weights = {'camera_xy': 1., **(weights or {})}
+    """Align sampled predicted canonical points with satellite pixel labels."""
+    weight = (weights or {}).get('point_xy', 1.)
     phi = activate_phi(outputs['geo_state']['phi'])
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
-    size = max(targets['satellite'].shape[-2:])
-    camera_xy = project_to_satellite(canonical['cameras'], phi)
-    gt_camera = targets['satellite_camera_pixels'].float()
-    valid_camera = torch.isfinite(gt_camera).all(-1) & torch.isfinite(camera_xy).all(-1)
-    if 'camera_mask' in targets:
-        valid_camera &= targets['camera_mask'].bool()
-    camera_loss = masked_mean(F.smooth_l1_loss(camera_xy / size, torch.nan_to_num(gt_camera) / size,
-                                                reduction='none', beta=delta).mean(-1), valid_camera)
-    return {'sat_total': weights['camera_xy'] * camera_loss, 'sat_camera_xy': camera_loss}
+    points = canonical['points']
+    gt = targets['satellite_point_pixels'].float()
+    h, w = targets['satellite'].shape[-2:]
+    valid = (targets['satellite_point_mask'].bool() & torch.isfinite(points).all(-1)
+             & torch.isfinite(gt).all(-1) & (gt[..., 0] >= 0) & (gt[..., 0] < w)
+             & (gt[..., 1] >= 0) & (gt[..., 1] < h))
+    coords = valid.nonzero()
+    if coords.numel() == 0:
+        loss = phi.sum() * 0
+    else:
+        # Randomly select one point per image-space cell, then cap the window sample.
+        views, height, width = valid.shape
+        bins = coords[:, 0] * 64 + (coords[:, 1] * 8 // height) * 8 + coords[:, 2] * 8 // width
+        order = torch.randperm(len(coords), device=coords.device)
+        bins = bins[order]
+        first = torch.full((views * 64,), len(order), dtype=torch.long, device=coords.device)
+        first.scatter_reduce_(0, bins, torch.arange(len(order), device=coords.device), reduce='amin', include_self=True)
+        selected = order[first[first < len(order)]]
+        if len(selected) > 256:
+            selected = selected[torch.randperm(len(selected), device=coords.device)[:256]]
+        v, y, x = coords[selected].unbind(-1)
+        predicted = project_to_satellite(points[v, y, x], phi)
+        loss = F.smooth_l1_loss(predicted / 512., gt[v, y, x] / 512., beta=delta)
+    return {'sat_total': weight * loss, 'sat_point_xy': loss}

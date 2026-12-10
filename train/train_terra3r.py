@@ -176,7 +176,7 @@ def alignment_metrics(pred, sample, canonical_options=None):
     if not mask.any():
         return {}
     error = (predicted[mask] - truth[mask]).norm(dim=-1)
-    result = {'camera_xy_error_px': float(error.mean())}
+    result = {'camera_xy_error_px': float(error.mean()), 'camera_pixel_error_px': float(error.mean())}
     result.update(raw_uav_scale=float(canonical['raw_scale']),
                   canonical_scale_valid=bool(canonical['scale_valid']),
                   canonical_valid_points=int(canonical['valid_points']),
@@ -188,13 +188,17 @@ def alignment_metrics(pred, sample, canonical_options=None):
     mask_points = sample['satellite_point_mask'].bool()
     predicted_points = project_to_satellite(canonical['points'], phi)
     truth_points = sample['satellite_point_pixels'].float()
-    mask_points = mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
+    h, w = sample['satellite'].shape[-2:]
+    mask_points = (mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
+                   & (truth_points[..., 0] >= 0) & (truth_points[..., 0] < w)
+                   & (truth_points[..., 1] >= 0) & (truth_points[..., 1] < h))
     if mask_points.any():
         p, t = predicted_points[mask_points], truth_points[mask_points]
+        result['point_pixel_error_px'] = float((p - t).norm(dim=-1).mean())
         pred_span = (p.max(0).values - p.min(0).values).norm()
         gt_span = (t.max(0).values - t.min(0).values).norm()
         if gt_span > 1e-8:
-            result['sat_span_ratio'] = float(pred_span / gt_span)
+            result['pixel_scale_ratio'] = float(pred_span / gt_span)
     return result
 
 
