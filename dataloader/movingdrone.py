@@ -223,14 +223,24 @@ class MovingDroneDataset(BaseSequenceDataset):
         pixel_x = (xy[:, 0] - xmin) * ((width - 1) / (xmax - xmin))
         pixel_y = (ymax - xy[:, 1]) * ((height - 1) / (ymax - ymin))
         coords = torch.stack((pixel_x, pixel_y), dim=-1)
+        camera_xy = poses[:, :2, 3]
+        camera_coords = torch.stack(((camera_xy[:, 0] - xmin) * ((width - 1) / (xmax - xmin)),
+                                     (ymax - camera_xy[:, 1]) * ((height - 1) / (ymax - ymin))), dim=-1)
+        camera_low, camera_high = camera_coords.amin(0), camera_coords.amax(0)
         low = torch.quantile(coords, .02, dim=0)
         high = torch.quantile(coords, .98, dim=0)
-        center = ((low + high) / 2).tolist()
-        span = ((high - low) * 1.2).tolist()
+        coverage_low = torch.minimum(low, camera_low)
+        coverage_high = torch.maximum(high, camera_high)
+        center = ((coverage_low + coverage_high) / 2).tolist()
+        span = ((coverage_high - coverage_low) * 1.2).tolist()
         max_side = max(14, self.satellite_crop_max_side // 14 * 14)
         sizes = [min(full // 14 * 14, max(min(518, max_side),
                                         min(max_side, int(extent + 13) // 14 * 14)))
                  for full, extent in zip((width, height), span)]
+        if self.satellite_crop_jitter_patches:
+            extra = torch.randint(self.satellite_crop_jitter_patches + 1, (2,)).tolist()
+            sizes = [min(full // 14 * 14, max_side, size + 14 * patches)
+                     for size, patches, full in zip(sizes, extra, (width, height))]
         origins = []
         for middle, size, full in zip(center, sizes, (width, height)):
             origin = round((middle - size / 2) / 14) * 14
@@ -242,8 +252,18 @@ class MovingDroneDataset(BaseSequenceDataset):
                 # Keep the 2–98% projected footprint within the crop when feasible.
                 minimum = max(0, math.ceil(float(high[i]) - size + 1))
                 maximum = min(full - size, math.floor(float(low[i])))
+                shifted = origins[i] + offset * 14
                 if minimum <= maximum:
-                    origins[i] = max(minimum, min(origins[i] + offset * 14, maximum))
+                    shifted = max(minimum, min(shifted, maximum))
+                origins[i] = max(0, min(shifted, full - size))
+        for i, (size, full) in enumerate(zip(sizes, (width, height))):
+            minimum = max(0, math.ceil(float(camera_high[i]) - size + 1))
+            maximum = min(full - size, math.floor(float(camera_low[i])))
+            if minimum <= maximum:
+                origins[i] = max(minimum, min(origins[i], maximum))
+            else:
+                middle = float((camera_low[i] + camera_high[i]) / 2)
+                origins[i] = max(0, min(round((middle - size / 2) / 14) * 14, full - size))
         left, top = origins
         crop_box = torch.tensor((left, top, left + sizes[0], top + sizes[1]),
                                 dtype=torch.long)
@@ -251,6 +271,8 @@ class MovingDroneDataset(BaseSequenceDataset):
             return crop_box
         inside = ((coords[:, 0] >= crop_box[0]) & (coords[:, 0] < crop_box[2]) &
                   (coords[:, 1] >= crop_box[1]) & (coords[:, 1] < crop_box[3]))
+        camera_inside = ((camera_coords[:, 0] >= crop_box[0]) & (camera_coords[:, 0] < crop_box[2]) &
+                         (camera_coords[:, 1] >= crop_box[1]) & (camera_coords[:, 1] < crop_box[3]))
         crop_size = torch.tensor(sizes, dtype=torch.float32)
         metrics = {
             "gt_coverage_box_xyxy": torch.stack((low[0], low[1], high[0], high[1])),
@@ -260,6 +282,7 @@ class MovingDroneDataset(BaseSequenceDataset):
             "crop_to_dop_ratio_xy": crop_size / torch.tensor((width, height)),
             "crop_to_dop_area_ratio": crop_size.prod() / (width * height),
             "gt_visible_fraction_inside_crop": inside.float().mean(),
+            "gt_camera_fraction_inside_crop": camera_inside.float().mean(),
             "gt_depth_sample_count": torch.tensor(depth_sample_count),
         }
         return crop_box, metrics

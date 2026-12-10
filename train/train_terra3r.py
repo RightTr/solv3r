@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
 from .cache import FeatureCache
-from .validation import WrongSatellite, trajectory_metrics
+from .validation import WrongSatellite, se3_xy_trajectory_error, trajectory_metrics
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -173,13 +173,13 @@ def alignment_metrics(pred, sample, canonical_options=None):
     canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
     predicted = project_to_satellite(canonical['cameras'], phi)
     truth = sample['satellite_camera_pixels'].float()
-    mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
-    if 'camera_mask' in sample:
-        mask = mask & sample['camera_mask'].bool()
+    mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1) & sample['camera_mask'].bool()
+    coverage = {'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean())}
     if not mask.any():
-        return {}
+        return coverage
     error = (predicted[mask] - truth[mask]).norm(dim=-1)
-    result = {'camera_xy_error_px': float(error.mean()), 'camera_pixel_error_px': float(error.mean())}
+    result = {**coverage, 'camera_xy_error_px': float(error.mean()),
+              'camera_pixel_error_px': float(error.mean())}
     ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
@@ -562,6 +562,7 @@ def main():
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
+            log.update(se3_xy_trajectory_error(pred, sample))
             if model.uav_satellite_injection is not None:
                 log['injection_gate'] = float(model.uav_satellite_injection.gate.tanh().detach())
             with (output / 'train.log').open('a', encoding='utf-8') as handle:

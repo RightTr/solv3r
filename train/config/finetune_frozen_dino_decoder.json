@@ -18,7 +18,7 @@
       252,
       448
     ],
-    "crop_max_side": 1036,
+    "crop_max_side": 1536,
     "warmup": 500,
     "weight_decay": 0.01,
     "grad_clip": 1.0,
@@ -27,7 +27,7 @@
     "log_every": 25,
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
-    "crop_jitter_patches": 8,
+    "crop_jitter_patches": 16,
     "output": "experiments/terra3r_finetune_frozen_dino_decoder",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,

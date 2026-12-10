@@ -107,16 +107,37 @@ def _pairs(pred, gt, mask, pred_scale, gt_scale):
 @torch.no_grad()
 @torch.autocast(device_type='cuda', enabled=False)
 @torch.autocast(device_type='cpu', enabled=False)
+def se3_xy_trajectory_error(outputs, targets):
+    """Rigidly align camera centers in 3D, then report horizontal RMSE in meters."""
+    predicted = pose_enc_to_extri_intri(outputs['pose_enc'].detach().float())[0][:, :3, 3]
+    truth = targets['absolute_poses'].float()[:, :3, 3]
+    valid = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
+    p, q = predicted[valid], truth[valid]
+    if len(p) < 3:
+        return {}
+    p0, q0 = p - p.mean(0), q - q.mean(0)
+    u, _, vh = torch.linalg.svd(p0.T @ q0)
+    sign = torch.ones(3, device=p.device)
+    sign[-1] = torch.det(u @ vh).sign()
+    aligned = p0 @ (u @ torch.diag(sign) @ vh) + q.mean(0)
+    error = (aligned[:, :2] - q[:, :2]).square().sum(-1).mean().sqrt()
+    return {'camera_trajectory_se3_xy_rmse_m': float(error)}
+
+
+@torch.no_grad()
+@torch.autocast(device_type='cuda', enabled=False)
+@torch.autocast(device_type='cpu', enabled=False)
 def trajectory_metrics(outputs, targets, canonical_options=None):
     """Independent RPE and similarity-aligned camera-center ATE for evaluation."""
+    se3_error = se3_xy_trajectory_error(outputs, targets)
     prepared = _poses_and_scales(outputs, targets, canonical_options)
     if prepared is None:
-        return {}
+        return se3_error
     pred, gt, valid, _, _ = prepared
     angle, delta, pairs = _pairs(*prepared)
     index = torch.arange(len(valid), device=valid.device)
     adjacent = pairs & ((index[:, None] - index[None, :]).abs() == 1)
-    metrics = {'rpe_rot_deg': float(angle[pairs].mean() * (180. / math.pi)),
+    metrics = {**se3_error, 'rpe_rot_deg': float(angle[pairs].mean() * (180. / math.pi)),
                'rpe_trans_normalized': float(delta[pairs].norm(dim=-1).mean())}
     if adjacent.any():
         metrics.update(rpe_rot_adjacent_deg=float(angle[adjacent].mean() * (180. / math.pi)),

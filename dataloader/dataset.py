@@ -1,11 +1,12 @@
 """MovingDrone windows and their satellite crops for Terra3R."""
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
 from .movingdrone import MovingDroneDataset
-from terra3r.network.sah import resize_gsd, world_xy_to_pixels
+from terra3r.network.sah import world_xy_to_pixels
 
 
 def target_points(targets):
@@ -46,27 +47,39 @@ class TerraDataset(Dataset):
         left, top, right, bottom = sample['satellite_crop_box'].tolist()
         with Image.open(sample['satellite_dop_path']) as image:
             crop_image = image.crop((left, top, right, bottom)).convert('RGB')
-            source_hw = (crop_image.height, crop_image.width)
-            low, high = self.satellite_resize_range
-            if low != 1. or high != 1.:
-                factor = low + (high - low) * torch.rand(()).item()
-                width = max(14, round(crop_image.width * factor / 14) * 14)
-                height = max(14, round(crop_image.height * factor / 14) * 14)
-                crop_image = crop_image.resize((width, height), Image.Resampling.BILINEAR)
-            crop = np.array(crop_image, copy=True)
-        sample['satellite'] = torch.from_numpy(crop).permute(2, 0, 1).float() / 255
-        xmin, ymin, xmax, ymax = sample['satellite_dop_bounds']
-        h, w = sample['satellite_dop_size_hw']
+            source_h, source_w = crop_image.height, crop_image.width
+            source = torch.from_numpy(np.array(crop_image, copy=True)).permute(2, 0, 1).float() / 255
+        xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
+        h, w = sample['satellite_dop_size_hw'].tolist()
         dx, dy = (xmax - xmin) / (w - 1), (ymax - ymin) / (h - 1)
-        gsd = resize_gsd(torch.stack((dx, dy)).float(), source_hw, sample['satellite'].shape[-2:])
-        origin = torch.stack((xmin + (left - .5) * dx, ymax - (top - .5) * dy))
+        low, high = self.satellite_resize_range
+        factor = low + (high - low) * torch.rand(()).item() if low != high else low
+        gsd = ((dx + dy) / 2) / factor
+        max_pixels = self.dataset.satellite_crop_max_side // 14 * 14
+        sat_w = min(max_pixels, max(14, int(source_w * dx / gsd) // 14 * 14))
+        sat_h = min(max_pixels, max(14, int(source_h * dy / gsd) // 14 * 14))
+        offset_x = (source_w - sat_w * gsd / dx) / 2
+        offset_y = (source_h - sat_h * gsd / dy) / 2
+        xs = 2 * (offset_x + (torch.arange(sat_w) + .5) * gsd / dx) / source_w - 1
+        ys = 2 * (offset_y + (torch.arange(sat_h) + .5) * gsd / dy) / source_h - 1
+        yy, xx = torch.meshgrid(ys, xs, indexing='ij')
+        sample['satellite'] = F.grid_sample(source[None], torch.stack((xx, yy), -1)[None],
+                                             mode='bilinear', align_corners=False)[0]
+        origin = torch.tensor((xmin + (left - .5 + offset_x) * dx,
+                               ymax - (top - .5 + offset_y) * dy), dtype=torch.float32)
         points, valid = target_points(sample)
-        sample['satellite_point_pixels'] = world_xy_to_pixels(
-            points[..., :2], origin, gsd)
-        sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / gsd.mean()
-        sample['satellite_point_mask'] = valid
+        point_pixels = world_xy_to_pixels(points[..., :2], origin, gsd)
+        sample['satellite_point_pixels'] = point_pixels
+        sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / gsd
+        sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
+                                          & (point_pixels[..., 0] >= 0) & (point_pixels[..., 0] < sat_w)
+                                          & (point_pixels[..., 1] >= 0) & (point_pixels[..., 1] < sat_h))
         sample['satellite_camera_pixels'] = world_xy_to_pixels(
             sample['absolute_poses'][:, :2, 3], origin, gsd)
+        camera_pixels = sample['satellite_camera_pixels']
+        sample['camera_mask'] = (torch.isfinite(camera_pixels).all(-1)
+                                 & (camera_pixels[:, 0] >= 0) & (camera_pixels[:, 0] < sat_w)
+                                 & (camera_pixels[:, 1] >= 0) & (camera_pixels[:, 1] < sat_h))
         return sample
 
 
