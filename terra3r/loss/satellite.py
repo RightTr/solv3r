@@ -11,7 +11,7 @@ def masked_mean(values, mask):
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """Supervise pixel reprojection and scale from pixel correspondences."""
+    """Supervise camera position and pairwise pixel scale."""
     weights = {'camera_xy': 1., 'scale': 1., **(weights or {})}
     phi = activate_phi(outputs['geo_state']['phi'])
     if canonical is None:
@@ -24,7 +24,6 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
         valid_camera &= targets['camera_mask'].bool()
     camera_loss = masked_mean(F.smooth_l1_loss(camera_xy / size, torch.nan_to_num(gt_camera) / size,
                                                 reduction='none', beta=delta).mean(-1), valid_camera)
-    pred_xy = project_to_satellite(torch.nan_to_num(canonical['points']), phi)
     gt_xy = targets['satellite_point_pixels'].float()
     h, w = targets['satellite'].shape[-2:]
     valid = (targets['satellite_point_mask'].bool() & torch.isfinite(gt_xy).all(-1)
@@ -33,7 +32,8 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
              & (gt_xy[..., 1] >= 0) & (gt_xy[..., 1] < h))
     indices = valid.flatten().nonzero().flatten()
     indices = indices[torch.randperm(indices.numel(), device=indices.device)[:256]]
-    predicted = pred_xy.reshape(-1, 2)[indices]
+    points = canonical['points'].reshape(-1, 3)[indices]
+    predicted = project_to_satellite(points, phi)
     truth = gt_xy.reshape(-1, 2)[indices]
     offset = max(1, len(indices) // 2)
     pred_distance = (predicted - predicted.roll(offset, 0)).norm(dim=-1)
