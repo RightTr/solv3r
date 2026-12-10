@@ -48,8 +48,7 @@
     "lambda_geometry": 1.0,
     "lambda_alignment": 0.2,
     "alignment_weights": {
-      "camera_xy": 1.0,
-      "scale": 1.0
+      "camera_xy": 1.0
     },
     "lambda_matching": 0.05,
     "matching_queries": 128,

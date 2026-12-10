@@ -1,4 +1,4 @@
-"""Satellite pixel correspondence and scale supervision."""
+"""Satellite camera-position supervision."""
 import torch
 import torch.nn.functional as F
 
@@ -11,8 +11,8 @@ def masked_mean(values, mask):
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """Supervise camera position and pairwise pixel scale."""
-    weights = {'camera_xy': 1., 'scale': 1., **(weights or {})}
+    """Supervise camera positions in satellite pixels."""
+    weights = {'camera_xy': 1., **(weights or {})}
     phi = activate_phi(outputs['geo_state']['phi'])
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
@@ -24,21 +24,4 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
         valid_camera &= targets['camera_mask'].bool()
     camera_loss = masked_mean(F.smooth_l1_loss(camera_xy / size, torch.nan_to_num(gt_camera) / size,
                                                 reduction='none', beta=delta).mean(-1), valid_camera)
-    gt_xy = targets['satellite_point_pixels'].float()
-    h, w = targets['satellite'].shape[-2:]
-    valid = (targets['satellite_point_mask'].bool() & torch.isfinite(gt_xy).all(-1)
-             & torch.isfinite(outputs['world_points']).all(-1)
-             & (gt_xy[..., 0] >= 0) & (gt_xy[..., 0] < w)
-             & (gt_xy[..., 1] >= 0) & (gt_xy[..., 1] < h))
-    indices = valid.flatten().nonzero().flatten()
-    indices = indices[torch.randperm(indices.numel(), device=indices.device)[:256]]
-    points = canonical['points'].reshape(-1, 3)[indices]
-    predicted = project_to_satellite(points, phi)
-    truth = gt_xy.reshape(-1, 2)[indices]
-    offset = max(1, len(indices) // 2)
-    pred_distance = (predicted - predicted.roll(offset, 0)).norm(dim=-1)
-    gt_distance = (truth - truth.roll(offset, 0)).norm(dim=-1)
-    scale_loss = masked_mean((pred_distance.clamp_min(1e-6).log() - gt_distance.clamp_min(1e-6).log()).abs(),
-                             gt_distance >= 4.)
-    total = weights['camera_xy'] * camera_loss + weights['scale'] * scale_loss
-    return {'sat_total': total, 'sat_camera_xy': camera_loss, 'sat_scale': scale_loss}
+    return {'sat_total': weights['camera_xy'] * camera_loss, 'sat_camera_xy': camera_loss}
