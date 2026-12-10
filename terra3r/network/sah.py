@@ -55,7 +55,10 @@ class SatelliteAlignmentHead(nn.Module):
                 raw = raw + self.refiner(view, camera_tokens, activate_phi(raw))
                 steps.append(activate_phi(raw))
         else:
+            hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
             raw = self.phi0 + self.readout(self.norm(view)).float()
+            raw = torch.cat((raw[:, :5], raw[:, 5:6] - math.log(256.) + hw.max(-1, keepdim=True).values.log(),
+                             raw[:, 6:8] + hw.flip(-1) / 2.), dim=-1)
             steps.append(activate_phi(raw))
         phi_steps = torch.stack(steps, dim=1)
         return (phi_steps[:, -1], view, phi_steps) if return_steps else (phi_steps[:, -1], view)

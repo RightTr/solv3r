@@ -229,7 +229,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
                  architecture='terra_satellite_cross_v3', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
                  sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
-                 sah_refine_initialization='crop_center_v1')
+                 sah_refine_initialization='crop_center_v1',
+                 sah_single_initialization='crop_relative_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -250,6 +251,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
     if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
         raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
+    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'crop_relative_v1':
+        raise ValueError('Single SAH initialization changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
@@ -392,7 +395,9 @@ def main():
     load_base(model, args.checkpoint)
     if args.init_checkpoint:
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
-        old_sah = state.get('sah_parameterization') != 'pixel_v1'
+        old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
+                   (model.alignment_head.mode == 'single' and
+                    state.get('sah_single_initialization') != 'crop_relative_v1'))
         fresh_sah = ({key: value.clone() for key, value in model.alignment_head.state_dict().items()
                       if key == 'phi0' or key.startswith('readout.') } if old_sah else None)
         injection = model.uav_satellite_injection
