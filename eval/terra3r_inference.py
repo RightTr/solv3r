@@ -177,7 +177,7 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
             model, satellite.to(device), gsd, origin, anchors=args.anchors, recent=args.recent, memory=args.memory,
             memory_stride=args.memory_stride, bootstrap_calls=args.bootstrap_calls, calls=args.calls,
             enable_refresh=args.enable_refresh, refresh_check=args.refresh_check, refresh_tau=args.refresh_tau,
-            canonical_options=options, use_state_offset=not args.no_state_offset)
+            canonical_options=options)
         first = load_images(paths[:args.anchors], size).to(device)
         result = solver.bootstrap(first)
         archive_window(archive, result['frame_ids'], result['output'], first, solver.state)
@@ -289,7 +289,6 @@ def main():
     parser.add_argument('--enable-refresh', action='store_true')
     parser.add_argument('--refresh-check', type=int, default=4)
     parser.add_argument('--refresh-tau', type=float, default=.02)
-    parser.add_argument('--no-state-offset', action='store_true')
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride

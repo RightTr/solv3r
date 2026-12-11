@@ -47,7 +47,7 @@ class TerraStreamingAlignment:
     """
     def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), anchors=6, recent=6, memory=16,
                  memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=False,
-                 refresh_check=4, refresh_tau=.02, canonical_options=None, use_state_offset=True):
+                 refresh_check=4, refresh_tau=.02, canonical_options=None):
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
         self.model, self.satellite_image = model, satellite_image.detach().clone()
@@ -56,7 +56,7 @@ class TerraStreamingAlignment:
         self.anchors, self.recent_limit, self.memory_limit = anchors, recent, memory
         self.memory_stride, self.bootstrap_calls, self.calls = memory_stride, bootstrap_calls, calls
         self.enable_refresh, self.refresh_check, self.refresh_tau = enable_refresh, refresh_check, refresh_tau
-        self.canonical_options, self.use_state_offset = canonical_options or {}, use_state_offset
+        self.canonical_options = canonical_options or {}
         self.state = None
         self.last_id = None
 
@@ -127,13 +127,12 @@ class TerraStreamingAlignment:
         start = perf_counter()
         x0_new, pos_new = self._encode(images)
         new_ids = list(range(self.last_id + 1, self.last_id + len(images) + 1))
-        offset = state.z[self.last_id] - state.x0[self.last_id] if self.use_state_offset else 0
         held = state.anchor_ids + state.memory_ids
         active = state.recent_ids + new_ids
         ids = held + active
         previous = held + state.recent_ids
         x = torch.cat((torch.stack([state.x0[i] for i in previous]), x0_new), dim=0)
-        z = torch.cat((torch.stack([state.z[i] for i in previous]), x0_new + offset), dim=0)
+        z = torch.cat((torch.stack([state.z[i] for i in previous]), x0_new), dim=0)
         pos = torch.cat((torch.stack([state.pos[i] for i in previous]), pos_new), dim=0)
         count = len(held)
         refresh = False
