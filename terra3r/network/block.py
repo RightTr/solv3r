@@ -11,24 +11,6 @@ from copy import deepcopy
 from .layers import Attention, LayerScale, Mlp
 
 
-class AlignmentPriorEncoder(nn.Module):
-    def __init__(self, dim, hidden=256):
-        super().__init__()
-        self.prior_proj = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden))
-        self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, 2 * dim))
-        nn.init.zeros_(self.modulation[-1].weight)
-        nn.init.zeros_(self.modulation[-1].bias)
-
-    def forward(self, previous_view):
-        return self.modulation(self.prior_proj(previous_view.float())).chunk(2, dim=-1)
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        if not any(key.startswith(prefix) for key in state_dict):
-            for key, value in self.state_dict().items():
-                state_dict[prefix + key] = value
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-
 class GatedAttentionBlock(nn.Module):
     """Pre-norm attention + MLP with constant gates (3, C): attention residual, MLP residual, output carry."""
 
@@ -168,7 +150,6 @@ class SatelliteMatchingBlock(nn.Module):
         self.cross_projection = deepcopy(block.global_attn.attn.proj)
         self.cross_mlp = deepcopy(block.global_attn.mlp)
         self.cross_gates = nn.Parameter(block.g_global.detach().clone())
-        self.prior_encoder = AlignmentPriorEncoder(block.inj.in_features)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
@@ -187,17 +168,12 @@ class SatelliteMatchingBlock(nn.Module):
         k, v = _attn_kv(self.qkv, attn.k_norm, norm, attn.num_heads)
         return {'k': k, 'v': v}
 
-    def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, modulation=None,
-                held_kv=None):
+    def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, held_kv=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         sat_input = satellite + self.satellite_inj(block.inj_norm(satellite0))
-        if modulation is not None:
-            scale, shift = modulation
-            view = sat_input[:, :1] * (1 + scale[:, None].to(sat_input.dtype)) + shift[:, None].to(sat_input.dtype)
-            sat_input = torch.cat((view, sat_input[:, 1:]), dim=1)
         sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
         global_block = block.global_attn
         attn = global_block.attn

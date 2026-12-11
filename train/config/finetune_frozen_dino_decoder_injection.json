@@ -12,7 +12,6 @@
     "steps": 15000,
     "batch_size": 1,
     "freeze_uav": false,
-    "use_alignment_prior": false,
     "frames": 8,
     "stride": 8,
     "image_size": [

@@ -31,6 +31,9 @@ class Terra3RNetwork(nn.Module):
     """
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        for key in list(state_dict):
+            if key.startswith(prefix + 'refiner.prior_encoder.'):
+                del state_dict[key]
         if self.uav_satellite_injection is not None:
             target = prefix + 'uav_satellite_injection.'
             if not any(key.startswith(target) for key in state_dict):
@@ -121,7 +124,7 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, matching=None, previous_view=None,
+    def solve(self, x0, pos, satellite, calls=16, matching=None,
               initial_z=None, satellite_spatial=None, return_satellite_state=False):
         """Update UAV and satellite states together on each solver call."""
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
@@ -129,7 +132,7 @@ class Terra3RNetwork(nn.Module):
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls, previous_view=previous_view,
+        z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls,
                                        initial_z=initial_z, satellite0=sat0)
         phi, view, phi_steps = self.alignment_head(sat, sat_pos, camera_tokens=z[:, 0][None],
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
@@ -150,10 +153,9 @@ class Terra3RNetwork(nn.Module):
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         previous_view=None, initial_z=None,
+                         initial_z=None,
                          satellite0=None):
         block = self.block
-        modulation = None if previous_view is None else self.refiner.prior_encoder(previous_view.reshape(-1, self.embed_dim))
         z = x0.clone() if initial_z is None else initial_z.clone()
         single = z.ndim == 3
         if single:
@@ -167,8 +169,7 @@ class Terra3RNetwork(nn.Module):
             uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
             if satellite is not None:
-                satellite = self.refiner(block, z, satellite, satellite0, satellite_pos, satellite_mask,
-                                         modulation)
+                satellite = self.refiner(block, z, satellite, satellite0, satellite_pos, satellite_mask)
                 if self.uav_satellite_injection is not None:
                     z = self.uav_satellite_injection(z, satellite, satellite_mask)
         return (z[0] if single else z), satellite
