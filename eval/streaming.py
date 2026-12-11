@@ -11,6 +11,24 @@ from time import perf_counter
 import torch
 
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
+from terra3r.network.sah import satellite_axes
+
+
+def rotate_alignment(phi, rotation):
+    """Express an SAH projection in coordinates transformed by rotation."""
+    phi, gravity, x_axis, _ = satellite_axes(phi.float())
+    gravity = rotation @ gravity
+    x_axis = rotation @ x_axis
+    ex, ey = gravity.new_tensor((1., 0., 0.)), gravity.new_tensor((0., 1., 0.))
+    reference = torch.where(gravity[0].abs() < .9, ex, ey)
+    a = torch.nn.functional.normalize(reference - (reference * gravity).sum() * gravity, dim=-1)
+    b = torch.cross(gravity, a, dim=-1)
+    return torch.cat((gravity, torch.stack((x_axis @ a, x_axis @ b)), phi[5:]))
+
+
+def refresh_due(previous_frames, new_frames, interval):
+    """Check once when an incoming batch crosses a frame-count boundary."""
+    return previous_frames // interval != (previous_frames + new_frames) // interval
 
 
 @dataclass
@@ -32,6 +50,10 @@ class TerraStreamingState:
     canonical_origin: torch.Tensor
     canonical_scale: torch.Tensor
     anchor_pose: torch.Tensor
+    output_origin: torch.Tensor
+    output_scale: torch.Tensor
+    output_rotation: torch.Tensor
+    refresh_checks: list
     refresh_count: int = 0
     cache_rebuild_count: int = 0
     steps: int = 0
@@ -42,11 +64,10 @@ class TerraStreamingAlignment:
 
     Input images and satellite crop must already be on the model device. The
     controller keeps only held/recent states; callers archive decoded geometry.
-    Refresh is opt-in and refuses a changed anchor gauge rather than silently
-    mixing already archived geometry with a different reference.
+    Refresh updates held states while output geometry stays in the bootstrap gauge.
     """
     def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), anchors=6, recent=6, memory=16,
-                 memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=False,
+                 memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=True,
                  refresh_check=4, refresh_tau=.02, canonical_options=None):
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
@@ -90,14 +111,19 @@ class TerraStreamingAlignment:
         z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls, return_satellite_state=True)
         output = self.model.decode(z, *self.hw, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
+        if not bool(canonical['scale_valid']) or not bool(torch.isfinite(canonical['scale'])):
+            raise ValueError('Bootstrap anchor geometry has an invalid canonical scale')
         pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0][0].clone()
+        if not bool(torch.isfinite(pose).all()):
+            raise ValueError('Bootstrap anchor pose is not finite')
         ids = list(range(self.anchors))
         self.state = TerraStreamingState(
             ids, [], [], {i: x0[i].detach().clone() for i in ids}, {i: z[i].detach().clone() for i in ids},
             {i: pos[i].detach().clone() for i in ids}, None, None, features.detach(),
             geo['satellite_spatial'].detach(), self.gsd, self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]),
             geo['phi'].detach(), canonical['origin'].detach(),
-            canonical['scale'].detach(), pose.detach())
+            canonical['scale'].detach(), pose.detach(), canonical['origin'].detach(),
+            canonical['scale'].detach(), torch.eye(3, device=pose.device, dtype=pose.dtype), [])
         self.last_id = ids[-1]
         return {'frame_ids': ids, 'output': output, 'state': self.state, 'refresh': False}
 
@@ -137,12 +163,20 @@ class TerraStreamingAlignment:
         count = len(held)
         refresh = False
         next_step = state.steps + 1
-        if self.enable_refresh and next_step % self.refresh_check == 0:
+        residual = None
+        check_start = perf_counter()
+        previous_frames = self.last_id + 1 - self.anchors
+        checked = self.enable_refresh and refresh_due(previous_frames, len(images), self.refresh_check)
+        if checked:
             frame = model.block._frame(z, x, pos)
             candidate = model.block.global_attn(frame.reshape(1, -1, frame.shape[-1]), model.block.g_global)
             candidate = model.block._rescale(candidate).reshape_as(z)
-            refresh = bool((candidate[:count] - z[:count]).float().norm() /
-                           z[:count].float().norm().clamp_min(1e-12) > self.refresh_tau)
+            residual = float((candidate[:count] - z[:count]).float().norm() /
+                             z[:count].float().norm().clamp_min(1e-12))
+            refresh = residual > self.refresh_tau
+        check_ms = (perf_counter() - check_start) * 1000
+        anchor_translation_change = anchor_rotation_change = anchor_scale_ratio = sah_change = None
+        old_phi = state.global_phi.clone()
         sat0, sat, sat_pos = self._satellite(state.satellite_features, state.satellite_spatial)
         if refresh:
             satellite = model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
@@ -152,9 +186,18 @@ class TerraStreamingAlignment:
             current_pose = pose_enc_to_extri_intri(anchor_output['pose_enc'].float())[0][0]
             canonical = canonicalize_geometry(anchor_output['world_points'], anchor_output['pose_enc'],
                                                **self.canonical_options)
-            if (not torch.allclose(current_pose, state.anchor_pose, rtol=1e-4, atol=1e-4) or
-                    not torch.allclose(canonical['scale'], state.canonical_scale, rtol=1e-4, atol=1e-4)):
-                raise RuntimeError('Refresh changed the anchor gauge; archived geometry cannot be mixed safely')
+            if (not bool(canonical['scale_valid']) or not bool(torch.isfinite(canonical['scale'])) or
+                    not bool(torch.isfinite(current_pose).all())):
+                raise ValueError('Refresh anchor geometry or pose is invalid; cannot align the output gauge')
+            previous_rotation = state.output_rotation.T @ state.anchor_pose[:3, :3]
+            anchor_translation_change = float((canonical['origin'] - state.output_origin).norm())
+            relative_rotation = current_pose[:3, :3] @ previous_rotation.T
+            cosine = ((torch.trace(relative_rotation) - 1) / 2).clamp(-1, 1)
+            anchor_rotation_change = float(torch.rad2deg(torch.acos(cosine)))
+            anchor_scale_ratio = float(canonical['scale'] / state.output_scale)
+            state.output_origin = canonical['origin'].detach()
+            state.output_scale = canonical['scale'].detach()
+            state.output_rotation = (state.anchor_pose[:3, :3] @ current_pose[:3, :3].T).detach()
             state.refresh_count += 1
             state.cache_key = None
             spatial, phi = geo['satellite_spatial'], geo['phi']
@@ -177,7 +220,10 @@ class TerraStreamingAlignment:
         state.steps = next_step
         for i, frame_id in enumerate(ids):
             state.z[frame_id] = z[i].detach().clone()
-        state.satellite_spatial, state.global_phi = spatial.detach(), phi.detach()
+        state.satellite_spatial = spatial.detach()
+        state.global_phi = rotate_alignment(phi, state.output_rotation).detach()
+        if refresh:
+            sah_change = float((state.global_phi - old_phi).norm())
         output = model.decode(z, *self.hw, pos)
         state.recent_ids.extend(new_ids)
         while len(state.recent_ids) > self.recent_limit:
@@ -194,8 +240,18 @@ class TerraStreamingAlignment:
             self._cache(state.anchor_ids + state.memory_ids)
         if images.device.type == 'cuda':
             torch.cuda.synchronize(images.device)
+        latency_ms = (perf_counter() - start) * 1000
+        check = {'frame_id': new_ids[-1], 'residual': residual, 'threshold': self.refresh_tau,
+                 'refresh': refresh, 'check_ms': check_ms, 'latency_ms': latency_ms,
+                 'anchor_translation_change': anchor_translation_change,
+                 'anchor_rotation_change_deg': anchor_rotation_change,
+                 'anchor_scale_ratio': anchor_scale_ratio, 'sah_change': sah_change,
+                 'cache_rebuild_count': state.cache_rebuild_count}
+        if checked:
+            state.refresh_checks.append(check)
         return {'frame_ids': ids, 'output': output, 'state': state, 'refresh': refresh,
-                'latency_ms': (perf_counter() - start) * 1000, 'new_frames': len(new_ids)}
+                'refresh_check': check if checked else None,
+                'latency_ms': latency_ms, 'new_frames': len(new_ids)}
 
     def sequence(self, images, new_frames=3):
         """Consume an iterable lazily, solving anchors and then one to three frames."""

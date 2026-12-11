@@ -48,12 +48,16 @@ def archive_window(directory, ids, output, images, state):
     """Write all finite points in the fixed bootstrap canonical frame."""
     poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
     points = output['world_points'].float()
+    origin = getattr(state, 'output_origin', state.canonical_origin)
+    scale = getattr(state, 'output_scale', state.canonical_scale)
+    rotation = getattr(state, 'output_rotation', torch.eye(3, device=points.device))
     for i, frame_id in enumerate(ids):
-        xyz = (points[i].reshape(-1, 3) - state.canonical_origin) / state.canonical_scale
+        xyz = ((points[i].reshape(-1, 3) - origin) / scale) @ rotation.T
         color = images[i].permute(1, 2, 0).reshape(-1, 3).to(xyz.device)
         valid = torch.isfinite(xyz).all(-1)
         pose = poses[i].clone()
-        pose[:3, 3] = (pose[:3, 3] - state.canonical_origin) / state.canonical_scale
+        pose[:3, :3] = rotation @ pose[:3, :3]
+        pose[:3, 3] = rotation @ ((pose[:3, 3] - origin) / scale)
         np.savez_compressed(directory / f'{int(frame_id):08d}.npz',
                             points=xyz[valid].cpu().numpy(),
                             rgb=(color[valid].clamp(0, 1) * 255).byte().cpu().numpy(),
@@ -196,6 +200,7 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
                 history.append(archived_cameras(archive, solver.state, device))
         (out / 'cache_metrics.json').write_text(json.dumps({
             'refresh_count': solver.state.refresh_count, 'cache_rebuild_count': solver.state.cache_rebuild_count,
+            'refresh_checks': solver.state.refresh_checks,
             'held_frames': len(solver.state.anchor_ids) + len(solver.state.memory_ids),
             'active_frames': len(solver.state.recent_ids),
             'latency_ms_per_frame': float(sum(timings) / new_count) if new_count else None,
@@ -286,7 +291,10 @@ def main():
     parser.add_argument('--memory', type=int, default=16)
     parser.add_argument('--memory-stride', type=int, default=16)
     parser.add_argument('--new-frames', type=int, choices=(1, 2, 3), default=3)
-    parser.add_argument('--enable-refresh', action='store_true')
+    refresh_group = parser.add_mutually_exclusive_group()
+    refresh_group.add_argument('--enable-refresh', dest='enable_refresh', action='store_true')
+    refresh_group.add_argument('--no-refresh', dest='enable_refresh', action='store_false')
+    parser.set_defaults(enable_refresh=True)
     parser.add_argument('--refresh-check', type=int, default=4)
     parser.add_argument('--refresh-tau', type=float, default=.02)
     args = parser.parse_args()
