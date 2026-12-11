@@ -98,6 +98,9 @@ class TrainingStep(torch.nn.Module):
         pred, losses, _ = self.run_windows(samples, calls)
         return pred, losses
 
+    def solve_states(self, x0, pos, tokens, positions, mask, calls):
+        return self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=calls)
+
     def run_windows(self, samples, calls):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
@@ -116,8 +119,7 @@ class TrainingStep(torch.nn.Module):
         mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
         matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
                     if self.criterion.lambda_matching else None)
-        z, satellite = model.solve_iterations(torch.stack(x0), torch.stack(pos), tokens, positions, mask,
-                                              calls=calls)
+        z, satellite = self.solve_states(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls)
         phi, view, phi_steps = model.alignment_head(satellite, positions, mask,
                                                     camera_tokens=z[:, :, 0],
                                                     satellite_hw=[sample['satellite'].shape[-2:] for sample in samples],
@@ -254,6 +256,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
+    if old_args.get('solver_dynamics') != args.solver_dynamics:
+        raise ValueError('Resume requires the same solver dynamics settings; use --init-checkpoint')
     if old_args.get('use_alignment_prior', False):
         raise ValueError('Cannot resume training with the removed alignment prior; use --init-checkpoint')
     model.load_state_dict(state['model'], strict=True)
@@ -303,9 +307,9 @@ def configure_alignment(model, freeze_uav=False,
 
 
 
-def make_args():
+def make_args(default_config=None):
     seed_parser = argparse.ArgumentParser(add_help=False)
-    seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'default.json'))
+    seed_parser.add_argument('--config', default=default_config or str(Path(__file__).parent / 'config' / 'default.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
     if config.get('train', {}).get('use_alignment_prior', False):
@@ -348,11 +352,14 @@ def make_args():
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
+    args.solver_dynamics = config.get('solver_dynamics')
     return args, config
 
 
-def main():
-    args, config = make_args()
+def main(default_config=None, training_step_factory=None, configure_extra=None, require_init=False):
+    args, config = make_args(default_config)
+    if require_init and not (args.init_checkpoint or args.resume):
+        raise ValueError('Supply --init-checkpoint with a joint Terra3R checkpoint, or --resume')
     if args.resume and args.init_checkpoint:
         raise ValueError('Use either --resume or --init-checkpoint')
     output = Path(args.output)
@@ -413,6 +420,8 @@ def main():
             injection.load_state_dict(injection_init)
     configure_alignment(model, args.freeze_uav,
                         config.get('satellite_trainable'), args.train_all_except_dino, args.freeze_decoder)
+    if configure_extra is not None:
+        configure_extra(model, config)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
@@ -457,7 +466,9 @@ def main():
         torch.set_rng_state(rng['torch'].cpu())
         random.setstate(rng['python'])
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
-    training_step = DistributedDataParallel(TrainingStep(model, criterion), device_ids=[local_rank],
+    step_module = (training_step_factory(model, criterion, config) if training_step_factory
+                   else TrainingStep(model, criterion))
+    training_step = DistributedDataParallel(step_module, device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
     feature_cache.bind(model)
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
@@ -540,6 +551,7 @@ def main():
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
+                   **getattr(step_module, 'rollout_info', {}),
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
