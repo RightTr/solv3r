@@ -48,7 +48,7 @@ def _attn_with_cache(attn, x, k_cache, v_cache):
 
 
 class UAVSatelliteInjection(nn.Module):
-    """Gated update of all UAV tokens from satellite spatial tokens."""
+    """Gated update of all UAV tokens from satellite view and spatial tokens."""
     def __init__(self, dim, heads=12):
         super().__init__()
         hidden = dim
@@ -82,11 +82,11 @@ class UAVSatelliteInjection(nn.Module):
     def forward(self, z, satellite, satellite_mask=None):
         batch, views, patches, dim = z.shape
         q = self.query(self.query_norm(z)).reshape(batch, -1, self.heads, self.query.out_features // self.heads)
-        kv = self.key_value(self.satellite_norm(satellite[:, 1:]))
+        kv = self.key_value(self.satellite_norm(satellite))
         kv = kv.reshape(batch, -1, 2, self.heads, self.query.out_features // self.heads)
         q = q.transpose(1, 2)
         k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
-        mask = satellite_mask[:, None, None, 1:] if satellite_mask is not None else None
+        mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
         h = h.transpose(1, 2).reshape(batch, views, patches, -1)
         delta = self.output_norm(self.projection(h))
