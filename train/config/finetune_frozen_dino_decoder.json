@@ -85,7 +85,9 @@
     "input_injection": true,
     "gates": true,
     "cross_output_projection": true,
-    "cross_gate": true
+    "cross_gate": true,
+    "position_projection": true,
+    "output_projection": true
   },
   "rdd": {
     "train_calls": [
