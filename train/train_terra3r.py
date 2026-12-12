@@ -189,6 +189,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    **getattr(step_module, 'rollout_info', {}),
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
+                   'frame_sampling_metrics': [item.get('frame_sampling_metrics', {}) for item in samples],
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}

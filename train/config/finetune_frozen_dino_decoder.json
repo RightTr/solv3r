@@ -79,6 +79,7 @@
       "translation_weight": 1.0,
       "rotation_weight": 1.0,
       "normal_weight": 0.1,
+      "canonical_weight": 1.0,
       "normal_depth_threshold": 0.05
     },
     "geometry_loss_mode": "relative"

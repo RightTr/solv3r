@@ -68,8 +68,8 @@ class BaseSequenceDataset(Dataset):
             sequence, frame_ids = self.index[index]
         sampling = {}
         if self.frame_sampler is not None:
-            frame_ids, mode = self.frame_sampler(sequence, frame_ids[0], len(frame_ids))
-            sampling['frame_sampling'] = mode
+            frame_ids, metrics = self.frame_sampler(sequence, frame_ids[0], len(frame_ids))
+            sampling = {'frame_sampling': metrics['actual_mode'], 'frame_sampling_metrics': metrics}
         fps = self.sequence_fps[sequence]
 
         sample = {

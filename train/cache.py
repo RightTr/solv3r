@@ -21,7 +21,7 @@ class FeatureCache:
             digest.update(source.read_bytes())
         for name in ('dataloader/base.py', 'dataloader/movingdrone.py', 'dataloader/dataset.py'):
             digest.update((root / name).read_bytes())
-        self.version = f'feature-cache-v1:{torch.__version__}:{precision}:{digest.hexdigest()}'
+        self.version = f'feature-cache-v2:{torch.__version__}:{precision}:{digest.hexdigest()}'
 
     def key(self, sample, kind='uav'):
         sequence = Path(sample['sequence'])
@@ -32,7 +32,9 @@ class FeatureCache:
         if kind == 'uav':
             metadata.update(frames=sample['frame_ids'].tolist(), shape=list(sample['rgb'].shape))
         else:
-            metadata.update(crop=sample['satellite_crop_box'].tolist(), shape=list(sample['satellite'].shape))
+            metadata.update(crop=sample['satellite_crop_box'].tolist(), shape=list(sample['satellite'].shape),
+                            gsd=float(sample['satellite_gsd']), origin=sample['satellite_origin_xy'].tolist(),
+                            resize_factor=float(sample['satellite_resize_factor']))
         key = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
         return self.directory / f'{kind}-{key}.pt'
 

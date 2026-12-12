@@ -57,6 +57,7 @@ class TerraDataset(Dataset):
         dx, dy = (xmax - xmin) / (w - 1), (ymax - ymin) / (h - 1)
         low, high = self.satellite_resize_range
         factor = low + (high - low) * torch.rand(()).item() if low != high else low
+        sample['satellite_resize_factor'] = torch.tensor(factor, dtype=torch.float64)
         gsd = ((dx + dy) / 2) / factor
         sample['satellite_gsd'] = torch.tensor(gsd, dtype=torch.float32)
         max_pixels = self.dataset.satellite_crop_max_side // 14 * 14
@@ -69,8 +70,10 @@ class TerraDataset(Dataset):
         yy, xx = torch.meshgrid(ys, xs, indexing='ij')
         sample['satellite'] = F.grid_sample(source[None], torch.stack((xx, yy), -1)[None],
                                              mode='bilinear', align_corners=False)[0]
-        origin = torch.tensor((xmin + (left - .5 + offset_x) * dx,
-                               ymax - (top - .5 + offset_y) * dy), dtype=torch.float32)
+        # Pixel (0, 0) is the first output pixel's center, not the crop edge.
+        origin = torch.tensor((xmin + (left - .5 + offset_x) * dx + .5 * gsd,
+                               ymax - (top - .5 + offset_y) * dy - .5 * gsd), dtype=torch.float32)
+        sample['satellite_origin_xy'] = origin
         points, valid = target_points(sample)
         point_pixels = world_xy_to_pixels(points[..., :2], origin, gsd)
         if self.dsm is not None:

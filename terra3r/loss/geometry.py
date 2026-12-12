@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from ..network.cameras import pose_enc_to_extri_intri
+from ..network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 
 
 def _mean(values, mask):
@@ -81,12 +81,46 @@ def _normal_loss(predicted, target, mask, depth, depth_threshold):
     return _mean(angles, reliable[None].expand_as(angles))
 
 
+def _canonical_loss(outputs, gt_points, gt_pose, pred_pose, depth, valid, canonical, options):
+    """Supervise raw UAV outputs in one first-camera gauge, independently of SAH."""
+    if not valid[0].any():
+        # A GT first-camera scale cannot be defined without its surface points.
+        zero = outputs['world_points'].sum() * 0
+        return {**dict.fromkeys(('geo_canonical', 'geo_canonical_point', 'geo_canonical_camera',
+                                'geo_canonical_origin', 'geo_canonical_depth', 'geo_canonical_valid'), zero),
+                'geo_depth_scale_ratio': zero + 1}
+    gt_world = torch.einsum('nij,nhwj->nhwi', gt_pose[:, :3, :3], gt_points) + gt_pose[:, None, None, :3, 3]
+    gt_encoding = torch.zeros_like(outputs['pose_enc'].float())
+    gt_encoding[:, :3] = gt_pose[:, :3, 3]
+    gt_encoding[:, 6] = 1.
+    gt = canonicalize_geometry(torch.where(valid[..., None], gt_world, float('nan')),
+                               gt_encoding, **options)
+    pred_rotation, gt_rotation = pred_pose[0, :3, :3], gt_pose[0, :3, :3]
+    pred_points = torch.where(valid[..., None], canonical['points'], 0.) @ pred_rotation
+    target_points = torch.where(valid[..., None], gt['points'], 0.) @ gt_rotation
+    point = _point_error(pred_points, target_points, valid)
+    cameras = canonical['cameras'] @ pred_rotation
+    gt_cameras = gt['cameras'] @ gt_rotation
+    camera = _mean((_log_norm(cameras) - _log_norm(gt_cameras)).norm(dim=-1), valid.flatten(1).any(1))
+    origins = ((outputs['rays'][..., 3:].float() - canonical['origin']) / canonical['scale']) @ pred_rotation
+    origin = _point_error(origins, gt_cameras[:, None, None].expand_as(origins), valid)
+    predicted_depth = outputs['depth'].float().squeeze(-1).clamp_min(1e-6)
+    log_ratio = ((predicted_depth.log() - canonical['scale'].log()) -
+                 (depth.clamp_min(1e-6).log() - gt['scale'].log()))
+    depth_loss = _mean(log_ratio.abs(), valid)
+    total = point + camera + origin + depth_loss
+    return {'geo_canonical': total, 'geo_canonical_point': point, 'geo_canonical_camera': camera,
+            'geo_canonical_origin': origin, 'geo_canonical_depth': depth_loss,
+            'geo_depth_scale_ratio': _mean(log_ratio, valid).detach().exp(),
+            'geo_canonical_valid': total.new_tensor(1.)}
+
+
 @torch.autocast(device_type='cuda', enabled=False)
 @torch.autocast(device_type='cpu', enabled=False)
 def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=10., ray_weight=1.,
                            translation_weight=1., rotation_weight=1., normal_weight=.1,
-                           normal_depth_threshold=.05):
-    """Six geometry terms with independent mean-distance normalization and detached scale.
+                           normal_depth_threshold=.05, canonical_weight=1., canonical=None, canonical_options=None):
+    """Six relative terms plus direct supervision in the shared canonical UAV gauge.
 
     World pointmaps are transformed by each predicted C2W pose before local
     supervision. Pose translations share their pointmap's normalization factor.
@@ -112,6 +146,10 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     safe_encoding = torch.cat((encoding[:, :3], torch.where(quat_norm[:, None] > 1e-8,
                                                             encoding[:, 3:7], identity), encoding[:, 7:]), -1)
     pose, intrinsics = pose_enc_to_extri_intri(safe_encoding, (height, width))
+    if canonical is None:
+        canonical = canonicalize_geometry(world, safe_encoding, **(canonical_options or {}))
+    canonical_metrics = _canonical_loss(outputs, gt_points, targets['poses'].float(), pose,
+                                         clean_depth, valid, canonical, canonical_options or {})
     local = torch.einsum('nhwi,nij->nhwj', world - pose[:, None, None, :3, 3], pose[:, :3, :3])
     local = torch.where(valid[..., None], local, 0.)
     pred_norm = _mean(local.norm(dim=-1), valid).clamp_min(1e-6)
@@ -151,7 +189,8 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     normal = _normal_loss(local, gt_points, valid, clean_depth, normal_depth_threshold)
     quaternion = .1 * F.relu(1. - quat_norm).square().mean()
     total = (point_weight * point + relative_weight * relative + ray_weight * ray +
-             translation_weight * translation + rotation_weight * (rotation + quaternion) + normal_weight * normal)
+             translation_weight * translation + rotation_weight * (rotation + quaternion) + normal_weight * normal +
+             canonical_weight * canonical_metrics['geo_canonical'])
     return {'geo_total': total, 'geo_point': point, 'geo_relative': relative, 'geo_ray': ray,
             'geo_translation': translation, 'geo_rotation': rotation, 'geo_normal': normal,
-            'geo_quaternion': quaternion, 'geo_alignment_scale': scale}
+            'geo_quaternion': quaternion, 'geo_alignment_scale': scale, **canonical_metrics}

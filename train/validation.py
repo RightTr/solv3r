@@ -51,7 +51,12 @@ def alignment_metrics(pred, sample, canonical_options=None):
     predicted = project_to_satellite(canonical['cameras'], phi)
     truth = sample['satellite_camera_pixels'].float()
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1) & sample['camera_mask'].bool()
-    coverage = {'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean())}
+    depth_valid = torch.isfinite(sample['depth']) & (sample['depth'] > 0)
+    if 'depth_mask' in sample:
+        depth_valid &= sample['depth_mask'].bool()
+    coverage = {'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean()),
+                'point_inside_dop_fraction': float((sample['satellite_point_mask'].bool() & depth_valid).sum() /
+                                                   depth_valid.sum().clamp_min(1))}
     if not mask.any():
         return coverage
     pixel_delta = predicted[mask] - truth[mask]

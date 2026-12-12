@@ -81,16 +81,27 @@ class MixedFrameSampler:
             positions += [i for i in range(len(ids)) if i != start and i not in positions][:count - 1 - len(positions)]
         return [ids[start]] + [ids[i] for i in positions]
 
+    @staticmethod
+    def _result(frames, requested, overlaps=()):
+        actual = requested
+        if requested == 'covisible':
+            actual = ('covisible' if len(overlaps) >= min(2, len(frames) - 1)
+                      else 'mixed' if overlaps else 'interval')
+        return frames, {'requested_mode': requested, 'actual_mode': actual,
+                        'num_covisible_frames': len(overlaps),
+                        'mean_overlap': sum(overlaps) / len(overlaps) if overlaps else 0.,
+                        'temporal_span': max(frames) - min(frames)}
+
     def __call__(self, sequence, anchor, count):
         ids = self.dataset.sequence_frame_ids[sequence]
         start = bisect_left(ids, anchor)
         mode = torch.multinomial(self.weights, 1).item()
         if mode == 0:
-            return self._temporal(ids, start, count, 1), 'consecutive'
+            return self._result(self._temporal(ids, start, count, 1), 'consecutive')
         step = torch.randint(self.stride_range[0], self.stride_range[1] + 1, ()).item()
         temporal = self._temporal(ids, start, count, step)
         if mode == 1:
-            return temporal, 'interval'
+            return self._result(temporal, 'interval')
         centers, _, _ = self._sequence(sequence)
         distance = (centers - centers[start]).square().sum(-1)
         distant = (torch.tensor(ids) - anchor).abs() >= max(self.min_gap, (count - 1) * self.stride_range[1])
@@ -100,13 +111,15 @@ class MixedFrameSampler:
         pool = pool[torch.randperm(len(pool))[:self.candidates]]
         reference = self._geometry(sequence, anchor)
         selected = [anchor]
+        overlaps = []
         for index in pool.tolist():
             frame = ids[index]
             geometry = self._geometry(sequence, frame)
-            if min(overlap(reference, geometry), overlap(geometry, reference)) >= self.min_overlap:
+            score = min(overlap(reference, geometry), overlap(geometry, reference))
+            if score >= self.min_overlap:
                 selected.append(frame)
+                overlaps.append(score)
             if len(selected) == count:
                 break
-        found = len(selected) > 1
         selected += [frame for frame in temporal if frame not in selected][:count - len(selected)]
-        return selected, 'covisible' if found else 'interval'
+        return self._result(selected, 'covisible', overlaps)

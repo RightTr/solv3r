@@ -63,10 +63,9 @@ class Terra3RLoss(nn.Module):
         else:
             alignment = satellite_loss(outputs, targets, self.alignment_weights,
                                        canonical_options=self.canonical_options, canonical=canonical)
-        geometry_options = ({'canonical': canonical, 'canonical_options': self.canonical_options}
-                            if self.geometry_loss_mode == 'solv3r' else {})
         with torch.no_grad() if self.monitor_geometry else nullcontext():
-            geometry = self.geometry_loss(outputs, targets, **geometry_options, **self.geometry_weights)
+            geometry = self.geometry_loss(outputs, targets, canonical=canonical,
+                                          canonical_options=self.canonical_options, **self.geometry_weights)
         total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
         matching = outputs['geo_state'].get('matching')
         metrics = {}
