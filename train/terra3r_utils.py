@@ -146,6 +146,25 @@ class TrainingStep(torch.nn.Module):
         return pred, mean, view
 
 
+class RandomFrameBatchSampler:
+    """Sample one frame count per batch while retaining the first reference view."""
+    def __init__(self, sampler, batch_size, min_frames, max_frames, seed):
+        self.sampler = sampler
+        self.batches = torch.utils.data.BatchSampler(sampler, batch_size, drop_last=True)
+        self.min_frames = min_frames
+        self.max_frames = max_frames
+        self.seed = seed
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(self.seed + self.sampler.epoch)
+        for batch in self.batches:
+            count = torch.randint(self.min_frames, self.max_frames + 1, (), generator=generator).item()
+            yield [(index, count) for index in batch]
+
+    def __len__(self):
+        return len(self.batches)
+
+
 def window_batch(samples):
     return samples
 
@@ -266,6 +285,7 @@ def make_args(default_config=None):
     parser.add_argument('--injection-lr', type=float, default=2e-5)
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
+    parser.add_argument('--min-frames', type=int)
     parser.add_argument('--stride', type=int)
     parser.add_argument('--warmup', type=int)
     parser.add_argument('--validate-every', type=int)

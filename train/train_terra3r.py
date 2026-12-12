@@ -18,7 +18,7 @@ from .validation import (WrongSatellite, se3_xy_trajectory_error, trajectory_met
                          validation_rollout, calibrate_adaptive, geometry_metrics, alignment_metrics,
                          average_metrics, wrong_uav_dsm_metrics, DEFAULT_ADAPTIVE)
 from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs, predict, prepare_matching,
-                            TrainingStep, window_batch, move, save_state, load_training_state,
+                            TrainingStep, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
                             configure_alignment, make_args, initialize_checkpoint, build_optimizer)
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -109,8 +109,9 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                            crop_jitter_patches=args.crop_jitter_patches,
                            satellite_resize_range=args.satellite_resize_range, dsm=config.get('dsm'))
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
-    loader = DataLoader(dataset, batch_size=args.batch_size, sampler=sampler,
-                        collate_fn=window_batch, drop_last=True, **loader_options)
+    batch_sampler = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
+                                            args.frames, args.seed + rank)
+    loader = DataLoader(dataset, batch_sampler=batch_sampler, collate_fn=window_batch, **loader_options)
     epoch, offset = divmod(start, len(loader))
     sampler.set_epoch(epoch)
     iterator = iter(loader)
@@ -135,8 +136,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         measure = rank == 0 and ((step + 1) % args.log_every == 0 or
                                  (step + 1) % args.validate_every == 0 or step + 1 == args.steps)
         data_start = time.monotonic()
-        frames = args.frames
         samples = next_window()
+        frames = len(samples[0]['frame_ids'])
         data_time_ms = (time.monotonic() - data_start) * 1000
         with torch.autocast('cuda', dtype=torch.bfloat16):
             prepared = []

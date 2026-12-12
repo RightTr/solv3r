@@ -57,7 +57,12 @@ class BaseSequenceDataset(Dataset):
         return {"name": scene, "path": str(sequence), "variant": sequence.name}
 
     def __getitem__(self, index):
-        sequence, frame_ids = self.index[index]
+        if isinstance(index, tuple):
+            index, frame_count = index
+            sequence, frame_ids = self.index[index]
+            frame_ids = frame_ids[:frame_count]
+        else:
+            sequence, frame_ids = self.index[index]
         fps = self.sequence_fps[sequence]
 
         sample = {

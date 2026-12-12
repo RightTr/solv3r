@@ -11,7 +11,7 @@
     "steps": 15000,
     "batch_size": 1,
     "freeze_uav": false,
-    "frames": 8,
+    "frames": 6,
     "stride": 8,
     "image_size": [
       252,
@@ -39,7 +39,8 @@
       0.5,
       1.0
     ],
-    "train_solver": true
+    "train_solver": true,
+    "min_frames": 2
   },
   "validation": {
     "validate_every": 1000,

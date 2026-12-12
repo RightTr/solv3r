@@ -37,7 +37,7 @@ class MovingDroneDataset(BaseSequenceDataset):
 
     def __getitem__(self, index):
         sample = super().__getitem__(index)
-        sample["sequence"] = str(self.index[index][0])
+        sample["sequence"] = str(self.index[index[0] if isinstance(index, tuple) else index][0])
         return sample
 
     def load_poses(self, sequence):
