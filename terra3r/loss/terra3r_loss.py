@@ -12,9 +12,10 @@ from ..network.cameras import canonicalize_geometry
 
 
 class Terra3RLoss(nn.Module):
-    def __init__(self, lambda_alignment=.2, lambda_matching=.05, lambda_geometry=1.,
+    def __init__(self, lambda_alignment=.2, lambda_matching=.1, lambda_geometry=1.,
                  matching_queries=128, matching_overlap_threshold=.1, matching_min_valid_fraction=.5,
-                 matching_negative_margin_patches=3, alignment_weights=None,
+                 matching_negative_radius_m=10.,
+                 alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
                  geometry_weights=None, sah_supervision="final", sah_refine_decay=0.6,
                  lambda_dsm=0., lambda_dsm_gradient=0.5, lambda_dsm_centered=0., dsm_centered_beta=2.):
@@ -28,10 +29,10 @@ class Terra3RLoss(nn.Module):
         self.monitor_geometry = monitor_geometry
         self.geometry_weights = geometry_weights or {}
         self.lambda_matching = lambda_matching
+        self.matching_negative_radius_m = matching_negative_radius_m
         self.matching_queries = matching_queries
         self.matching_overlap_threshold = matching_overlap_threshold
         self.matching_min_valid_fraction = matching_min_valid_fraction
-        self.matching_negative_margin_patches = matching_negative_margin_patches
         self.alignment_weights = alignment_weights
         self.canonical_options = canonical_options
         self.sah_supervision = sah_supervision

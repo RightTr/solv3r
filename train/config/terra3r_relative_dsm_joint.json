@@ -1,7 +1,5 @@
 {
   "model": {
-    "matching_dim": 256,
-    "matching_temperature": 0.1,
     "dsm_enabled": true,
     "dsm_source": "dynamic"
   },
@@ -53,11 +51,10 @@
     "alignment_weights": {
       "point_xy": 1.0
     },
-    "lambda_matching": 0.05,
+    "lambda_matching": 0.1,
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,
-    "matching_negative_margin_patches": 3,
     "geometry_weights": {
       "scale_consistency_mode": "canonical",
       "view_scale_weight": 1.0,
@@ -81,7 +78,6 @@
     "input_injection": true,
     "gates": true,
     "cross_output_projection": true,
-    "cross_mlp": true,
-    "cross_gates": true
+    "cross_gate": true
   }
 }

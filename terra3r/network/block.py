@@ -79,7 +79,7 @@ class UAVSatelliteInjection(nn.Module):
     def initialize_from(self, global_block):
         self.load_state_dict(self.initial_state(global_block.state_dict()))
 
-    def forward(self, z, satellite, satellite_mask=None):
+    def forward(self, z, satellite, satellite_mask=None, metrics=None):
         batch, views, patches, dim = z.shape
         q = self.query(self.query_norm(z)).reshape(batch, -1, self.heads, self.query.out_features // self.heads)
         kv = self.key_value(self.satellite_norm(satellite))
@@ -90,7 +90,10 @@ class UAVSatelliteInjection(nn.Module):
         h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
         h = h.transpose(1, 2).reshape(batch, views, patches, -1)
         delta = self.output_norm(self.projection(h))
-        return z + self.gate.tanh().to(z.dtype) * delta
+        update = self.gate.tanh().to(z.dtype) * delta
+        if metrics is not None:
+            metrics['uav_cross_update_ratio'] = (update.float().norm() / z.float().norm().clamp_min(1e-8)).detach()
+        return z + update
 
 class SolverBlock(nn.Module):
     """z (S, P, C) states, x0 (S, P, C) encodings, pos (S, P, 2) RoPE positions -> the states after one call.
@@ -148,18 +151,15 @@ class SatelliteMatchingBlock(nn.Module):
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.qkv = deepcopy(block.global_attn.attn.qkv)
         self.cross_projection = deepcopy(block.global_attn.attn.proj)
-        self.cross_mlp = deepcopy(block.global_attn.mlp)
-        self.cross_gates = nn.Parameter(block.g_global.detach().clone())
+        self.cross_gate = nn.Parameter(torch.tensor(0.1))
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
         self.qkv.load_state_dict(block.global_attn.attn.qkv.state_dict())
         self.cross_projection.load_state_dict(block.global_attn.attn.proj.state_dict())
-        self.cross_mlp.load_state_dict(block.global_attn.mlp.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
-            self.cross_gates.copy_(block.g_global)
 
     def cache(self, block, z):
         dim = z.shape[-1]
@@ -168,7 +168,7 @@ class SatelliteMatchingBlock(nn.Module):
         k, v = _attn_kv(self.qkv, attn.k_norm, norm, attn.num_heads)
         return {'k': k, 'v': v}
 
-    def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, held_kv=None):
+    def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, held_kv=None, metrics=None):
         dim = z.shape[-1]
         batch = satellite.shape[0]
         uav = z.reshape(batch, -1, dim)
@@ -191,9 +191,12 @@ class SatelliteMatchingBlock(nn.Module):
             v = torch.cat((held_kv['v'], v), dim=2)
         h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
         h = self.cross_projection(h.transpose(1, 2).reshape(batch, -1, dim))
-        sat = sat + self.cross_gates[0] * global_block.ls1(h)
-        sat = sat + self.cross_gates[1] * global_block.ls2(self.cross_mlp(global_block.norm2(sat)))
-        sat = self.cross_gates[2] * sat
+        update = self.cross_gate.tanh().to(sat.dtype) * h
+        if metrics is not None:
+            valid = satellite_mask[..., None] if satellite_mask is not None else 1
+            metrics['sat_cross_update_ratio'] = ((update.float() * valid).norm() /
+                                                  (sat.float() * valid).norm().clamp_min(1e-8)).detach()
+        sat = sat + update
         if satellite_mask is None:
             return block._rescale(sat)
         rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)

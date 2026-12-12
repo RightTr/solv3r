@@ -1,5 +1,13 @@
-"""Select a deterministic satellite crop from another DOP for validation."""
+"""Terra3R validation metrics, convergence tracing and ablations."""
+import math
+
+import torch
 from torch.utils.data import Subset
+
+from .terra3r_utils import predict
+from terra3r.loss.dsm import centered_dsm_loss
+from terra3r.network.sah import project_to_satellite
+from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 
 
 class WrongSatellite:
@@ -28,12 +36,90 @@ class WrongSatellite:
         return None
 
 
-"""Camera trajectory metrics in per-window canonical units."""
-import math
-import torch
+def geometry_metrics(pred, sample):
+    depth = pred['depth'].detach().float().squeeze(-1)
+    target = sample['depth'].float()
+    mask = torch.isfinite(depth) & torch.isfinite(target) & (target > 0)
+    error = (depth - target).abs()
+    return {'depth_abs_rel': float((error[mask] / target[mask]).mean())} if mask.any() else {}
 
-from terra3r.network.cameras import pose_enc_to_extri_intri
-from terra3r.network.cameras import canonicalize_geometry
+
+def alignment_metrics(pred, sample, canonical_options=None):
+    """Camera and point alignment metrics in satellite pixels."""
+    phi = pred['geo_state']['phi'].detach().float()
+    canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
+    predicted = project_to_satellite(canonical['cameras'], phi)
+    truth = sample['satellite_camera_pixels'].float()
+    mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1) & sample['camera_mask'].bool()
+    coverage = {'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean())}
+    if not mask.any():
+        return coverage
+    pixel_delta = predicted[mask] - truth[mask]
+    error = pixel_delta.norm(dim=-1)
+    result = {**coverage, 'camera_xy_error_px': float(error.mean()),
+              'camera_trajectory_satellite_xy_rmse_m': float(
+                  pixel_delta.square().sum(-1).mean().sqrt() * sample['satellite_gsd'])}
+    ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
+    ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
+    result['camera_ray_center_gap_canonical'] = float(
+        (ray_centers - canonical['cameras']).norm(dim=-1).mean())
+    result['camera_ray_center_gap_px'] = float(
+        (project_to_satellite(ray_centers, phi) - predicted).norm(dim=-1).mean())
+    result.update(canonical_scale=float(canonical['scale']),
+                  raw_uav_scale=float(canonical['raw_scale']),
+                  canonical_scale_valid=bool(canonical['scale_valid']),
+                  canonical_valid_points=int(canonical['valid_points']),
+                  canonical_sampled_points=canonical['sampled_points'],
+                  sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()),
+                  pixel_scale=float(phi[5].exp() / canonical['scale']))
+    mask_points = sample['satellite_point_mask'].bool()
+    predicted_points = project_to_satellite(canonical['points'], phi)
+    truth_points = sample['satellite_point_pixels'].float()
+    h, w = sample['satellite'].shape[-2:]
+    mask_points = (mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
+                   & (truth_points[..., 0] >= 0) & (truth_points[..., 0] < w)
+                   & (truth_points[..., 1] >= 0) & (truth_points[..., 1] < h))
+    if mask_points.any():
+        p, t = predicted_points[mask_points], truth_points[mask_points]
+        result['point_pixel_error_px'] = float((p - t).norm(dim=-1).mean())
+        pred_span = (p.max(0).values - p.min(0).values).norm()
+        gt_span = (t.max(0).values - t.min(0).values).norm()
+        if gt_span > 1e-8:
+            result['pixel_scale_ratio'] = float(pred_span / gt_span)
+    phi_steps = pred['geo_state'].get('phi_steps', [])
+    for index, step_phi in enumerate(phi_steps if len(phi_steps) > 1 else []):
+        step_phi = step_phi.detach().float()
+        step_camera = project_to_satellite(canonical['cameras'], step_phi)
+        step_points = project_to_satellite(canonical['points'][mask_points], step_phi)
+        prefix = f'sah_step{index + 1}'
+        result[f'{prefix}_camera_error_px'] = float((step_camera[mask] - truth[mask]).norm(dim=-1).mean())
+        if mask_points.any():
+            result[f'{prefix}_point_error_px'] = float((step_points - truth_points[mask_points]).norm(dim=-1).mean())
+        result[f'{prefix}_scale'] = float(step_phi[5].exp())
+        result[f'{prefix}_yaw'] = float(torch.atan2(step_phi[4], step_phi[3]))
+        result[f'{prefix}_translation_u'] = float(step_phi[6])
+        result[f'{prefix}_translation_v'] = float(step_phi[7])
+    return result
+
+
+def average_metrics(rows):
+    keys = set().union(*(row.keys() for row in rows))
+    return {key: sum(row[key] for row in rows if key in row) / sum(key in row for row in rows)
+            for key in keys}
+
+
+def wrong_uav_dsm_metrics(model, sample, reference, donor_features, calls):
+    """Compare the same satellite crop with features from another UAV sequence."""
+    wrong = predict(model, {**sample, 'uav_features': donor_features,
+                            'satellite_features': reference['satellite_features'][None]}, calls)
+    original = reference['geo_state']['dsm_height'].float()
+    changed = wrong['geo_state']['dsm_height'].float()
+    original = original - original.mean()
+    changed = changed - changed.mean()
+    metrics = centered_dsm_loss(changed, sample['dsm_sample_pixels'],
+                                sample['dsm_sample_height_m'], sample['dsm_sample_mask'])
+    return {**{key: float(value) for key, value in metrics.items()},
+            'dsm_change_mae_m': float((changed - original).abs().mean())}
 
 
 def _poses_and_scales(outputs, targets, canonical_options=None):
@@ -73,9 +159,8 @@ def _poses_and_scales(outputs, targets, canonical_options=None):
     gt_encoding[:, :3] = gt[:1, :3, 3]
     gt_encoding[:, 6] = 1.
     try:
-        with torch.no_grad():
-            pred_scale = canonicalize_geometry(outputs['world_points'].detach(), safe_encoding.detach(), **(canonical_options or {}))['scale']
-            gt_scale = canonicalize_geometry(points[None], gt_encoding, **(canonical_options or {}))['scale']
+        pred_scale = canonicalize_geometry(outputs['world_points'].detach(), safe_encoding.detach(), **(canonical_options or {}))['scale']
+        gt_scale = canonicalize_geometry(points[None], gt_encoding, **(canonical_options or {}))['scale']
     except ValueError:
         return None
     return pred, gt, mask, pred_scale, gt_scale
@@ -157,3 +242,103 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
             aligned = scale * p0 @ rotation + q.mean(0)
             metrics['camera_trajectory_sim3_ate'] = float((aligned - q).square().sum(-1).mean().sqrt())
     return metrics
+
+
+def token_rms_delta(current, previous):
+    """Mean over tokens of channel-wise RMS changes, in float32."""
+    return (current.float() - previous.float()).square().mean(-1).sqrt().mean().item()
+
+
+DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_error_increase': .05}
+
+
+def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching, uav_inputs, baseline_call=16):
+    """Evaluate one window at fixed calls and record a full convergence trace."""
+    features, x0, pos, h, w = uav_inputs(model, sample)
+    sat_features = sample.get('satellite_features')
+    if sat_features is None:
+        encoder = model.satellite_encoder
+        sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+    encoded = model.encode_satellite(sample['satellite'][None], features=sat_features)
+    gh, gw = encoded['grid_size']
+    sat0 = torch.cat((model.satellite_encoder.view_token, encoded['features'][None]), dim=1)
+    sat = sat0
+    sat_pos = model.position_getter(1, gh, gw, x0.device) + 1
+    sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
+    required = set(fixed_calls) | {baseline_call} | set(range(adaptive['min_calls'], adaptive['max_calls'] + 1))
+    values, outputs, trace = {}, {}, []
+    z = None
+    for call in range(1, max(required) + 1):
+        previous_z, previous_sat = z, sat
+        cross = [] if call in (1, 4, 8, 12, 16) else None
+        z, sat = model.solve_iterations(x0, pos, sat, sat_pos, calls=1, initial_z=z, satellite0=sat0,
+                                        cross_metrics=cross)
+        entry = {'solver_call': call}
+        if previous_z is not None:
+            entry.update(sat_spatial_delta=token_rms_delta(sat[:, 1:], previous_sat[:, 1:]),
+                         sat_view_delta=token_rms_delta(sat[:, :1], previous_sat[:, :1]),
+                         uav_camera_delta=token_rms_delta(z[:, :1], previous_z[:, :1]),
+                         uav_spatial_delta=token_rms_delta(z[:, model.patch_start_idx:],
+                                                          previous_z[:, model.patch_start_idx:]))
+        if cross:
+            entry.update({key: float(value) for key, value in cross[0].items()})
+        trace.append(entry)
+        if call in required:
+            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), matching)
+            output = {**model.decode(z, h, w, pos), 'geo_state': geo,
+                      'uav_features': features, 'satellite_features': sat_features[0]}
+            values[call] = evaluate(output)
+            if cross:
+                values[call].update({key: float(value) for key, value in cross[0].items()})
+            if call == baseline_call:
+                outputs[call] = output
+    return values, trace, outputs
+
+
+def simulate_adaptive(trace, threshold, min_calls=4, max_calls=16, patience=2):
+    """Offline satellite-only stopping, using consecutive below-threshold calls."""
+    streak = 0
+    for entry in trace:
+        call = entry['solver_call']
+        if call < min_calls:
+            continue
+        if call > max_calls:
+            break
+        streak = streak + 1 if entry['sat_spatial_delta'] < threshold else 0
+        if streak >= patience:
+            return call
+    return max_calls
+
+
+def calibrate_adaptive(windows, options):
+    """Scan validation-derived thresholds; selection is in-sample, not a test estimate."""
+    min_calls, max_calls = options['min_calls'], options['max_calls']
+    patience = options['patience']
+    deltas = [entry['sat_spatial_delta'] for window in windows for entry in window['trace']
+              if min_calls <= entry['solver_call'] <= max_calls and math.isfinite(entry['sat_spatial_delta'])]
+    if not deltas:
+        return {'status': 'no_finite_deltas', 'candidates': []}
+    quantiles = torch.tensor(deltas).quantile(torch.tensor([.1, .25, .5, .75, .9])).unique().tolist()
+    comparable = [i for i, window in enumerate(windows) if all(
+        'camera_xy_error_px' in window['values'][call]
+        and math.isfinite(window['values'][call]['camera_xy_error_px'])
+        for call in range(min_calls, max_calls + 1))]
+    base_error = (sum(windows[i]['values'][max_calls]['camera_xy_error_px'] for i in comparable) / len(comparable)
+                  if comparable else None)
+    candidates = []
+    for threshold in quantiles:
+        stops = [simulate_adaptive(window['trace'], threshold, min_calls, max_calls, patience) for window in windows]
+        rows = [window['values'][call] for window, call in zip(windows, stops)]
+        metrics = average_metrics(rows)
+        error = (sum(windows[i]['values'][stops[i]]['camera_xy_error_px'] for i in comparable) / len(comparable)
+                 if comparable else None)
+        eligible = error is not None and error <= base_error * (1 + options['max_camera_error_increase'])
+        candidates.append({'threshold': threshold, 'mean_solver_calls': sum(stops) / len(stops),
+                           'stops': stops, 'within_error_limit': eligible, **metrics})
+    eligible = [row for row in candidates if row['within_error_limit']]
+    selected = min(eligible, key=lambda row: row['mean_solver_calls']) if eligible else None
+    return {'status': 'selected' if selected else 'no_candidate_within_error_limit',
+            'baseline_solver_calls': max_calls, 'baseline_camera_xy_error_px': base_error,
+            'camera_comparison_windows': len(comparable),
+            'selection_note': 'Threshold selected and evaluated on the same validation windows.',
+            'selected': selected, 'candidates': candidates}

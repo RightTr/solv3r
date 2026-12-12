@@ -13,7 +13,6 @@ from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
-from .matching_head import SatelliteMatchingHead
 from .dsm_head import SatelliteDSMHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
@@ -32,28 +31,6 @@ class Terra3RNetwork(nn.Module):
     """
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        for key in list(state_dict):
-            if key.startswith(prefix + 'refiner.prior_encoder.'):
-                del state_dict[key]
-        if self.uav_satellite_injection is not None:
-            target = prefix + 'uav_satellite_injection.'
-            if not any(key.startswith(target) for key in state_dict):
-                source = prefix + 'block.global_attn.'
-                global_state = {key[len(source):]: value for key, value in state_dict.items() if key.startswith(source)}
-                initial = (self.uav_satellite_injection.initial_state(global_state)
-                           if 'attn.qkv.weight' in global_state else self.uav_satellite_injection.state_dict())
-                for key, value in initial.items():
-                    state_dict[target + key] = value
-        for target_name, source_name in (('refiner.cross_projection.', 'block.global_attn.attn.proj.'),
-                                         ('refiner.cross_mlp.', 'block.global_attn.mlp.')):
-            target, source = prefix + target_name, prefix + source_name
-            if not any(key.startswith(target) for key in state_dict):
-                for key in list(state_dict):
-                    if key.startswith(source):
-                        state_dict[target + key[len(source):]] = state_dict[key]
-        target, source = prefix + 'refiner.cross_gates', prefix + 'block.g_global'
-        if target not in state_dict and source in state_dict:
-            state_dict[target] = state_dict[source]
         target = prefix + 'alignment_head.final_frame.'
         if not any(key.startswith(target) for key in state_dict):
             for key in self.alignment_head.final_frame.state_dict():
@@ -68,8 +45,8 @@ class Terra3RNetwork(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
-                 uav_satellite_injection=False, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2,
+                 head_heads=6, decode_chunk_size=8,
+                 uav_satellite_injection=True, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2,
                  dsm_enabled=False, dsm_source="dynamic"):
         super().__init__()
         if dsm_source not in ("static", "dynamic"):
@@ -87,7 +64,7 @@ class Terra3RNetwork(nn.Module):
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
         self.refiner = SatelliteMatchingBlock(self.block)
-        self.uav_satellite_injection = UAVSatelliteInjection(embed_dim) if uav_satellite_injection else None
+        self.uav_satellite_injection = UAVSatelliteInjection(embed_dim, heads=num_heads) if uav_satellite_injection else None
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -106,7 +83,6 @@ class Terra3RNetwork(nn.Module):
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates, sah_mode,
                                                      sah_refine_steps, sah_refine_depth, num_heads)
-        self.matching_head = SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
         self.dsm_head = SatelliteDSMHead(**head_kw) if dsm_enabled else None
 
     # ------------------------------------------------------------------ inputs
@@ -140,6 +116,13 @@ class Terra3RNetwork(nn.Module):
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls,
                                        initial_z=initial_z, satellite0=sat0)
+        geo = self.satellite_readout(z, sat, sat0, sat_pos, (grid_h, grid_w), matching,
+                                     return_satellite_state)
+        return z, geo
+
+    def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, matching=None, return_satellite_state=False):
+        """Read alignment and optional dense outputs from an existing solver state."""
+        grid_h, grid_w = grid_hw
         phi, view, phi_steps = self.alignment_head(sat, sat_pos, camera_tokens=z[:, 0][None],
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
                                                     return_steps=True)
@@ -152,10 +135,7 @@ class Terra3RNetwork(nn.Module):
         if matching is not None:
             geo['matching'] = {**matching, 'uav_tokens': z[:, self.patch_start_idx:],
                                'satellite_tokens': sat[:, 1:]}
-            if matching['labels'] is not None:
-                geo['matching']['output_logits'] = self.matching_head(
-                    geo['matching']['uav_tokens'], geo['matching']['satellite_tokens'], matching['labels'])
-        return z, geo
+        return geo
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""
@@ -163,7 +143,7 @@ class Terra3RNetwork(nn.Module):
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
                          initial_z=None,
-                         satellite0=None):
+                         satellite0=None, cross_metrics=None):
         block = self.block
         z = x0.clone() if initial_z is None else initial_z.clone()
         single = z.ndim == 3
@@ -178,9 +158,20 @@ class Terra3RNetwork(nn.Module):
             uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
             z = block._rescale(uav).reshape(batch, views, patches, dim)
             if satellite is not None:
-                satellite = self.refiner(block, z, satellite, satellite0, satellite_pos, satellite_mask)
+                metrics = {} if cross_metrics is not None else None
+                satellite = self.refiner(block, z, satellite, satellite0, satellite_pos, satellite_mask,
+                                         metrics=metrics)
                 if self.uav_satellite_injection is not None:
-                    z = self.uav_satellite_injection(z, satellite, satellite_mask)
+                    z = self.uav_satellite_injection(z, satellite, satellite_mask, metrics=metrics)
+                if metrics is not None:
+                    valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
+                    metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
+                                                      (valid.sum() * dim)).sqrt().detach()
+                    metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
+                    metrics['sat_cross_gate'] = self.refiner.cross_gate.tanh().detach()
+                    if self.uav_satellite_injection is not None:
+                        metrics['uav_cross_gate'] = self.uav_satellite_injection.gate.tanh().detach()
+                    cross_metrics.append(metrics)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs

@@ -1,7 +1,7 @@
 {
   "model": {
-    "matching_dim": 256,
-    "matching_temperature": 0.1
+    "uav_satellite_injection": true,
+    "dsm_enabled": false
   },
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
@@ -27,23 +27,37 @@
     "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 16,
-    "output": "experiments/terra3r_finetune_frozen_dino_decoder",
+    "output": "experiments/terra3r_bidirectional_rdd",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "solver_lr": 1e-06,
     "geometry_head_lr": 3e-06,
-    "train_all_except_dino": true,
+    "train_all_except_dino": false,
     "freeze_decoder": true,
     "satellite_resize_range": [
       0.5,
       1.0
-    ]
+    ],
+    "train_solver": true
   },
   "validation": {
     "validate_every": 1000,
     "val_stride": 24,
-    "val_max_windows": 36
+    "val_max_windows": 36,
+    "adaptive": {
+      "min_calls": 4,
+      "max_calls": 16,
+      "patience": 2,
+      "max_camera_error_increase": 0.05
+    },
+    "eval_solver_calls": [
+      4,
+      8,
+      12,
+      16,
+      20
+    ]
   },
   "loss": {
     "lambda_geometry": 1.0,
@@ -53,11 +67,10 @@
       "point_xy": 1.0,
       "point_3d": 0.2
     },
-    "lambda_matching": 0.05,
+    "lambda_matching": 0.1,
     "matching_queries": 128,
     "matching_overlap_threshold": 0.1,
     "matching_min_valid_fraction": 0.5,
-    "matching_negative_margin_patches": 3,
     "geometry_weights": {
       "scale_consistency_mode": "canonical",
       "view_scale_weight": 1.0,
@@ -66,5 +79,20 @@
   },
   "canonical": {
     "min_scale": 0.0001
+  },
+  "satellite_trainable": {
+    "frame_attention": true,
+    "input_injection": true,
+    "gates": true,
+    "cross_output_projection": true,
+    "cross_gate": true
+  },
+  "rdd": {
+    "train_calls": [
+      8,
+      12,
+      16
+    ],
+    "grad_calls": 1
   }
 }
