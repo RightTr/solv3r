@@ -10,6 +10,12 @@ class SatelliteDSMHead(nn.Module):
         self.patch_size = head_kwargs['patch_size']
         self.decoder = DecoderHead(out_dim=1, head_type='conv', **head_kwargs)
 
+    def initialize_from(self, depth_head):
+        state = depth_head.state_dict()
+        for key in ('output_block.2.weight', 'output_block.2.bias'):
+            state[key] = state[key][:1]
+        self.decoder.load_state_dict(state)
+
     def forward(self, satellite_spatial, grid_hw, pos):
         h, w = grid_hw
         output, _ = self.decoder(satellite_spatial, H=h * self.patch_size, W=w * self.patch_size,

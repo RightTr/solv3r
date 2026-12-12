@@ -46,6 +46,8 @@ def load_base(model, path):
     if missing or unexpected:
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
+    if model.dsm_head is not None:
+        model.dsm_head.initialize_from(model.depth_head)
     model.refiner.initialize_from(model.block)
     if model.uav_satellite_injection is not None:
         model.uav_satellite_injection.initialize_from(model.block.global_attn)
