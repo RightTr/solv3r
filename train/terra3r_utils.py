@@ -12,6 +12,7 @@ from safetensors.torch import load_file
 
 from solv3r.model import remap_checkpoint
 from terra3r.loss.matching import matching_labels
+from terra3r.loss.matching_direct import matching_labels as direct_matching_labels
 
 
 def keep_frozen_eval(model):
@@ -68,6 +69,13 @@ def predict(model, sample, steps=16, matching=None):
 
 def prepare_matching(model, sample, criterion):
     grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
+    if criterion.matching_mode == 'direct':
+        return {'labels': direct_matching_labels(
+            sample, model.patch_size, grid, model.patch_start_idx,
+            max_queries=criterion.matching_queries,
+            overlap_threshold=criterion.matching_overlap_threshold,
+            min_valid_fraction=criterion.matching_min_valid_fraction,
+            negative_margin_patches=criterion.matching_negative_margin_patches)}
     labels = matching_labels(sample, model.patch_size, grid,
                              max_queries=criterion.matching_queries,
                              overlap_threshold=criterion.matching_overlap_threshold,
@@ -137,8 +145,8 @@ class TrainingStep(torch.nn.Module):
                     (tokens if model.dsm_source == 'static' else satellite)[i:i + 1, 1:lengths[i]],
                     satellites[i]['grid_size'], positions[i:i + 1, 1:lengths[i]])
             if labels is not None:
-                geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
-                                   'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
+                geo['matching'] = model.matching_output(z[i, :, model.patch_start_idx:],
+                                                        satellite[i:i + 1, 1:lengths[i]], labels)
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
             losses.append(self.criterion(pred, sample))
@@ -177,7 +185,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_bidirectional_token_bce_v1', sah_parameterization='pixel_v1',
+                 architecture='terra_bidirectional_matching_v1', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
                  sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
                  sah_refine_initialization='crop_center_v1',
@@ -193,8 +201,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_bidirectional_token_bce_v1':
-        raise ValueError('Resume requires a token-BCE checkpoint; use --init-checkpoint')
+    if state.get('architecture') not in ('terra_bidirectional_token_bce_v1', 'terra_bidirectional_matching_v1'):
+        raise ValueError('Resume requires a compatible bidirectional checkpoint; use --init-checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Old SAH uses normalized coordinates; use --init-checkpoint to reinitialize its pixel readout')
     if state.get('sah_mode', 'single') != model.alignment_head.mode or (
@@ -205,6 +213,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'fixed_pixel_scale_v1':
         raise ValueError('Single SAH initialization changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
+    if old_args.get('matching_mode', 'bce') != args.matching_mode:
+        raise ValueError('Resume requires the same matching mode; use --init-checkpoint')
     if old_args.get('geometry_loss_mode', 'solv3r') != args.geometry_loss_mode:
         raise ValueError('Resume requires the same geometry loss; use --init-checkpoint')
     if old_args.get('canonical_options') != args.canonical_options:
@@ -242,6 +252,8 @@ def configure_alignment(model, freeze_uav=False,
     model.depth_head.requires_grad_(not (freeze_uav or freeze_decoder))
     model.camera_head.requires_grad_(not (freeze_uav or freeze_decoder))
     model.alignment_head.requires_grad_(True)
+    if model.matching_head is not None:
+        model.matching_head.requires_grad_(True)
     if model.alignment_head.mode == 'refine4':
         model.alignment_head.norm.requires_grad_(False)
         model.alignment_head.readout.requires_grad_(False)
@@ -288,6 +300,7 @@ def make_args(default_config=None):
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--min-frames', type=int)
+    parser.add_argument('--matching-mode', choices=('bce', 'direct'), default=config['loss'].get('matching_mode', 'bce'))
     parser.add_argument('--stride', type=int)
     parser.add_argument('--warmup', type=int)
     parser.add_argument('--validate-every', type=int)
@@ -313,6 +326,7 @@ def make_args(default_config=None):
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
+    config['loss']['matching_mode'] = args.matching_mode
     args.canonical_options = config.get('canonical', {})
     args.geometry_loss_mode = config['loss'].get('geometry_loss_mode', 'solv3r')
     args.frame_sampling = config.get('frame_sampling')
@@ -335,7 +349,8 @@ def initialize_checkpoint(model, args, rank):
                               key.startswith('uav_satellite_injection.') for key in state['model']) else None)
         checkpoint_model = dict(state['model'])
         ignored = [key for key in checkpoint_model
-                   if key == 'refiner.cross_gates' or key.startswith(('refiner.cross_mlp.', 'matching_head.'))]
+                   if key == 'refiner.cross_gates' or key.startswith('refiner.cross_mlp.')
+                   or (model.matching_head is None and key.startswith('matching_head.'))]
         for key in ignored:
             del checkpoint_model[key]
         old_cross = any(key == 'refiner.cross_gates' or key.startswith('refiner.cross_mlp.') for key in ignored)
@@ -366,6 +381,7 @@ def initialize_checkpoint(model, args, rank):
         allowed = 'alignment_head.refiner.'
         expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
         allowed_missing = expected_refiner | {key for key in model.state_dict() if key.startswith('dsm_head.')}
+        allowed_missing.update(key for key in model.state_dict() if key.startswith('matching_head.'))
         if 'refiner.cross_gate' not in checkpoint_model:
             allowed_missing.add('refiner.cross_gate')
         if injection_init is not None:
@@ -397,6 +413,8 @@ def build_optimizer(model, criterion, args):
     ]
     if model.dsm_head is not None:
         groups.append({'params': list(model.dsm_head.parameters()), 'lr': args.dsm_lr if args.dsm_lr is not None else args.satellite_lr, 'name': 'dsm_head'})
+    if model.matching_head is not None:
+        groups.append({'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'})
     if model.uav_satellite_injection is not None:
         groups.append({'params': [p for name, p in model.uav_satellite_injection.named_parameters() if name != 'gate'],
                        'lr': args.injection_lr, 'name': 'uav_satellite_injection'})

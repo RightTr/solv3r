@@ -14,6 +14,7 @@ from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
 from .dsm_head import SatelliteDSMHead
+from .matching_head import SatelliteMatchingHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -47,11 +48,13 @@ class Terra3RNetwork(nn.Module):
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8,
                  uav_satellite_injection=True, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2,
-                 dsm_enabled=False, dsm_source="dynamic"):
+                 dsm_enabled=False, dsm_source="dynamic", matching_mode="bce",
+                 matching_dim=256, matching_temperature=.1):
         super().__init__()
         if dsm_source not in ("static", "dynamic"):
             raise ValueError("dsm_source must be static or dynamic")
         self.dsm_source = dsm_source
+        self.matching_mode = matching_mode
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
@@ -84,6 +87,8 @@ class Terra3RNetwork(nn.Module):
                                                      self.refiner.satellite_gates, sah_mode,
                                                      sah_refine_steps, sah_refine_depth, num_heads)
         self.dsm_head = SatelliteDSMHead(**head_kw) if dsm_enabled else None
+        self.matching_head = (SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
+                              if matching_mode == 'direct' else None)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -133,9 +138,14 @@ class Terra3RNetwork(nn.Module):
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
         if matching is not None:
-            geo['matching'] = {**matching, 'uav_tokens': z[:, self.patch_start_idx:],
-                               'satellite_tokens': sat[:, 1:]}
+            geo['matching'] = self.matching_output(z[:, self.patch_start_idx:], sat[:, 1:], matching)
         return geo
+
+    def matching_output(self, uav_tokens, satellite_tokens, matching):
+        output = {**matching, 'uav_tokens': uav_tokens, 'satellite_tokens': satellite_tokens}
+        if self.matching_head is not None and matching['labels'] is not None:
+            output['output_logits'] = self.matching_head(uav_tokens, satellite_tokens, matching['labels'])
+        return output
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""

@@ -66,7 +66,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
     wrong_satellite = WrongSatellite(val_set) if rank == 0 else None
     model_config = config.get('model', {})
-    model = Terra3RNetwork(**model_config)
+    model = Terra3RNetwork(**{**model_config, 'matching_mode': args.matching_mode})
     load_base(model, args.checkpoint)
     initialize_checkpoint(model, args, rank)
     configure_alignment(model, args.freeze_uav,
@@ -189,6 +189,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    **getattr(step_module, 'rollout_info', {}),
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
+                   'matching_mode': args.matching_mode,
                    'frame_sampling_metrics': [item.get('frame_sampling_metrics', {}) for item in samples],
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
