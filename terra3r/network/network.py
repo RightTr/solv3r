@@ -14,6 +14,7 @@ from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
 from .matching_head import SatelliteMatchingHead
+from .dsm_head import SatelliteDSMHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -68,7 +69,8 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, matching_dim=256, matching_temperature=.1,
-                 uav_satellite_injection=False, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2):
+                 uav_satellite_injection=False, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2,
+                 dsm_enabled=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -102,6 +104,7 @@ class Terra3RNetwork(nn.Module):
                                                      self.refiner.satellite_gates, sah_mode,
                                                      sah_refine_steps, sah_refine_depth, num_heads)
         self.matching_head = SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
+        self.dsm_head = SatelliteDSMHead(embed_dim, patch_size=patch_size) if dsm_enabled else None
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -138,6 +141,8 @@ class Terra3RNetwork(nn.Module):
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
                                                     return_steps=True)
         geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0]}
+        if self.dsm_head is not None:
+            geo['dsm_height'], geo['dsm_logvar'] = self.dsm_head(sat[:, 1:], (grid_h, grid_w))
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
         if matching is not None:

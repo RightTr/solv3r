@@ -4,6 +4,7 @@ from torch import nn
 
 from .satellite import satellite_loss
 from .matching import matching_loss
+from .dsm import dsm_loss
 from .solv3r_loss import solv3r_loss
 from ..network.cameras import canonicalize_geometry
 
@@ -13,8 +14,11 @@ class Terra3RLoss(nn.Module):
                  matching_queries=128, matching_overlap_threshold=.1, matching_min_valid_fraction=.5,
                  matching_negative_margin_patches=3, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
-                 geometry_weights=None, sah_supervision="final", sah_refine_decay=0.6):
+                 geometry_weights=None, sah_supervision="final", sah_refine_decay=0.6,
+                 lambda_dsm=0., lambda_dsm_gradient=0.5):
         super().__init__()
+        self.lambda_dsm = lambda_dsm
+        self.lambda_dsm_gradient = lambda_dsm_gradient
         self.lambda_alignment = lambda_alignment
         self.lambda_geometry = lambda_geometry
         self.monitor_geometry = monitor_geometry
@@ -64,4 +68,8 @@ class Terra3RLoss(nn.Module):
         if matching is not None:
             metrics = matching_loss(matching, outputs['geo_state']['phi'])
             total = total + self.lambda_matching * metrics['match_loss']
+        if self.lambda_dsm:
+            dsm = dsm_loss(outputs['geo_state']['dsm_height'], targets['dsm_height'], targets['dsm_mask'])
+            total = total + self.lambda_dsm * dsm['dsm_height'] + self.lambda_dsm_gradient * dsm['dsm_gradient']
+            metrics.update(dsm)
         return {'total': total, **geometry, **alignment, **metrics, **step_metrics}

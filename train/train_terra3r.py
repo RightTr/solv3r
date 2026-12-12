@@ -131,6 +131,9 @@ class TrainingStep(torch.nn.Module):
         for i, sample in enumerate(samples):
             labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i]}
+            if model.dsm_head is not None:
+                geo['dsm_height'], geo['dsm_logvar'] = model.dsm_head(
+                    satellite[i:i + 1, 1:lengths[i]], satellites[i]['grid_size'])
             if labels is not None:
                 geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
@@ -322,6 +325,7 @@ def make_args(default_config=None):
     parser.add_argument('--steps', type=int)
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--freeze-uav', action='store_true')
+    parser.add_argument('--dsm-only', action='store_true', help='Freeze all parameters except the DSM head')
     parser.add_argument('--train-all-except-dino', action='store_true')
     parser.add_argument('--freeze-decoder', action='store_true')
     parser.add_argument('--injection-lr', type=float, default=2e-5)
@@ -410,7 +414,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         missing, unexpected = model.load_state_dict(state['model'], strict=False)
         allowed = 'alignment_head.refiner.'
         expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
-        if unexpected or (missing and set(missing) != expected_refiner):
+        allowed_missing = expected_refiner | {key for key in model.state_dict() if key.startswith('dsm_head.')}
+        if unexpected or (missing and not set(missing) <= allowed_missing):
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={unexpected}')
         if fresh_sah is not None:
             model.alignment_head.load_state_dict(fresh_sah, strict=False)
@@ -422,6 +427,11 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                         config.get('satellite_trainable'), args.train_all_except_dino, args.freeze_decoder)
     if configure_extra is not None:
         configure_extra(model, config)
+    if args.dsm_only:
+        if model.dsm_head is None:
+            raise ValueError('--dsm-only requires model.dsm_enabled')
+        model.requires_grad_(False)
+        model.dsm_head.requires_grad_(True)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
@@ -444,6 +454,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
         {'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'},
     ]
+    if model.dsm_head is not None:
+        groups.append({'params': list(model.dsm_head.parameters()), 'lr': args.satellite_lr, 'name': 'dsm_head'})
     if model.uav_satellite_injection is not None:
         groups.append({'params': list(model.uav_satellite_injection.parameters()), 'lr': args.injection_lr,
                        'name': 'uav_satellite_injection'})
