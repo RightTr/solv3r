@@ -1,10 +1,12 @@
 """Combine Solv3R geometry, satellite alignment and matching losses."""
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 
 from .satellite import satellite_loss
 from .matching import matching_loss
-from .dsm import dsm_loss
+from .dsm import dsm_loss, centered_dsm_loss
 from .solv3r_loss import solv3r_loss
 from ..network.cameras import canonicalize_geometry
 
@@ -15,8 +17,10 @@ class Terra3RLoss(nn.Module):
                  matching_negative_margin_patches=3, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
                  geometry_weights=None, sah_supervision="final", sah_refine_decay=0.6,
-                 lambda_dsm=0., lambda_dsm_gradient=0.5):
+                 lambda_dsm=0., lambda_dsm_gradient=0.5, lambda_dsm_centered=0., dsm_centered_beta=2.):
         super().__init__()
+        self.lambda_dsm_centered = lambda_dsm_centered
+        self.dsm_centered_beta = dsm_centered_beta
         self.lambda_dsm = lambda_dsm
         self.lambda_dsm_gradient = lambda_dsm_gradient
         self.lambda_alignment = lambda_alignment
@@ -55,11 +59,7 @@ class Terra3RLoss(nn.Module):
         else:
             alignment = satellite_loss(outputs, targets, self.alignment_weights,
                                        canonical_options=self.canonical_options, canonical=canonical)
-        if self.monitor_geometry:
-            with torch.no_grad():
-                geometry = solv3r_loss(outputs, targets, canonical=canonical,
-                                       canonical_options=self.canonical_options, **self.geometry_weights)
-        else:
+        with torch.no_grad() if self.monitor_geometry else nullcontext():
             geometry = solv3r_loss(outputs, targets, canonical=canonical,
                                    canonical_options=self.canonical_options, **self.geometry_weights)
         total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
@@ -72,4 +72,10 @@ class Terra3RLoss(nn.Module):
             dsm = dsm_loss(outputs['geo_state']['dsm_height'], targets['dsm_height'], targets['dsm_mask'])
             total = total + self.lambda_dsm * dsm['dsm_height'] + self.lambda_dsm_gradient * dsm['dsm_gradient']
             metrics.update(dsm)
+        if self.lambda_dsm_centered:
+            centered = centered_dsm_loss(outputs['geo_state']['dsm_height'], targets['dsm_sample_pixels'],
+                                         targets['dsm_sample_height_m'], targets['dsm_sample_mask'],
+                                         beta=self.dsm_centered_beta)
+            total = total + self.lambda_dsm_centered * centered['dsm_centered']
+            metrics.update(centered)
         return {'total': total, **geometry, **alignment, **metrics, **step_metrics}

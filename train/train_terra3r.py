@@ -24,6 +24,7 @@ from tqdm.auto import tqdm
 from solv3r.model import remap_checkpoint
 from terra3r.loss import Terra3RLoss
 from terra3r.loss.matching import matching_labels
+from terra3r.loss.dsm import centered_dsm_loss
 from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.sah import project_to_satellite
@@ -77,6 +78,20 @@ def predict(model, sample, steps=16, matching=None):
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
 
+
+
+def wrong_uav_dsm_metrics(model, sample, reference, donor_features, calls):
+    """Compare the same satellite crop with features from another UAV sequence."""
+    wrong = predict(model, {**sample, 'uav_features': donor_features,
+                            'satellite_features': reference['satellite_features'][None]}, calls)
+    original = reference['geo_state']['dsm_height'].float()
+    changed = wrong['geo_state']['dsm_height'].float()
+    original = original - original.mean()
+    changed = changed - changed.mean()
+    metrics = centered_dsm_loss(changed, sample['dsm_sample_pixels'],
+                                sample['dsm_sample_height_m'], sample['dsm_sample_mask'])
+    return {**{key: float(value) for key, value in metrics.items()},
+            'dsm_change_mae_m': float((changed - original).abs().mean())}
 
 def prepare_matching(model, sample, criterion):
     grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
@@ -132,8 +147,9 @@ class TrainingStep(torch.nn.Module):
             labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i]}
             if model.dsm_head is not None:
-                geo['dsm_height'], geo['dsm_logvar'] = model.dsm_head(
-                    satellite[i:i + 1, 1:lengths[i]], satellites[i]['grid_size'])
+                geo['dsm_height'] = model.dsm_head(
+                    (tokens if model.dsm_source == 'static' else satellite)[i:i + 1, 1:lengths[i]],
+                    satellites[i]['grid_size'], positions[i:i + 1, 1:lengths[i]])
             if labels is not None:
                 geo['matching'] = {**labels, 'uav_tokens': z[i, :, model.patch_start_idx:],
                                    'satellite_tokens': satellite[i:i + 1, 1:lengths[i]]}
@@ -294,6 +310,8 @@ def configure_alignment(model, freeze_uav=False,
         model.alignment_head.readout.requires_grad_(False)
     model.refiner.qkv.requires_grad_(True)
     model.matching_head.requires_grad_(True)
+    if model.dsm_head is not None:
+        model.dsm_head.requires_grad_(True)
     modules = {
         'position_projection': model.satellite_encoder.position_projection,
         'output_projection': model.satellite_encoder.output_projection,
@@ -337,6 +355,7 @@ def make_args(default_config=None):
     parser.add_argument('--resume')
     parser.add_argument('--init-checkpoint')
     parser.add_argument('--satellite-lr', type=float)
+    parser.add_argument('--dsm-lr', type=float)
     parser.add_argument('--qkv-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--solver-lr', type=float)
@@ -383,12 +402,13 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
-                                         'loss': config['loss'],
+                                         'loss': config['loss'], 'dsm': config.get('dsm'),
                                          'satellite_trainable': config.get('satellite_trainable', {})}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
-                           image_size=args.image_size, crop_max_side=args.crop_max_side)
+                           image_size=args.image_size, crop_max_side=args.crop_max_side,
+                           dsm=config.get('dsm'))
     if args.val_max_windows is not None:
         count = min(len(val_set), args.val_max_windows)
         indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
@@ -411,7 +431,18 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
                           if injection is not None and not any(
                               key.startswith('uav_satellite_injection.') for key in state['model']) else None)
-        missing, unexpected = model.load_state_dict(state['model'], strict=False)
+        checkpoint_model = state['model']
+        if model.dsm_head is not None and any(k.startswith('dsm_head.projection.') for k in checkpoint_model):
+            checkpoint_model = {k: v for k, v in checkpoint_model.items() if not k.startswith('dsm_head.')}
+            if rank == 0:
+                print('Reinitialized the DSM head because the checkpoint uses the previous decoder.', flush=True)
+        # Older geometry decoders predicted height and log variance; keep height.
+        output_weight = 'dsm_head.decoder.output_block.2.weight'
+        if model.dsm_head is not None and output_weight in checkpoint_model and checkpoint_model[output_weight].shape[0] == 2:
+            checkpoint_model = dict(checkpoint_model)
+            for key in (output_weight, 'dsm_head.decoder.output_block.2.bias'):
+                checkpoint_model[key] = checkpoint_model[key][:1]
+        missing, unexpected = model.load_state_dict(checkpoint_model, strict=False)
         allowed = 'alignment_head.refiner.'
         expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
         allowed_missing = expected_refiner | {key for key in model.state_dict() if key.startswith('dsm_head.')}
@@ -455,7 +486,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         {'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'},
     ]
     if model.dsm_head is not None:
-        groups.append({'params': list(model.dsm_head.parameters()), 'lr': args.satellite_lr, 'name': 'dsm_head'})
+        groups.append({'params': list(model.dsm_head.parameters()), 'lr': args.dsm_lr if args.dsm_lr is not None else args.satellite_lr, 'name': 'dsm_head'})
     if model.uav_satellite_injection is not None:
         groups.append({'params': list(model.uav_satellite_injection.parameters()), 'lr': args.injection_lr,
                        'name': 'uav_satellite_injection'})
@@ -486,7 +517,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches,
-                           satellite_resize_range=args.satellite_resize_range)
+                           satellite_resize_range=args.satellite_resize_range, dsm=config.get('dsm'))
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
     loader = DataLoader(dataset, batch_size=args.batch_size, sampler=sampler,
                         collate_fn=window_batch, drop_last=True, **loader_options)
@@ -587,6 +618,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
             model.eval()
             records = []
             ablation_records = {'correct': [], 'wrong': [], 'shuffle': []}
+            wrong_uav_records, donor_uav = [], None
             with torch.no_grad():
                 for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
                     val = move(val, device)
@@ -607,6 +639,12 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
                         ablation_records['correct'].append(values)
+                        if criterion.lambda_dsm_centered:
+                            if (donor_uav is not None and donor_uav[0] != val['sequence']
+                                    and donor_uav[1].shape == out['uav_features'].shape):
+                                wrong_uav_records.append(
+                                    wrong_uav_dsm_metrics(model, val, out, donor_uav[1], val_calls))
+                            donor_uav = (val['sequence'], out['uav_features'].detach())
                         shared_val = {**val, 'uav_features': out['uav_features']}
                         donor = wrong_satellite.image(val['satellite_dop_path'])
                         if donor is not None:
@@ -638,6 +676,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
             ablations = {}
             for name, condition_rows in ablation_records.items():
                 ablations[name] = {'windows': len(condition_rows), **average_metrics(condition_rows)}
+            if criterion.lambda_dsm_centered:
+                ablations['wrong_uav'] = {'windows': len(wrong_uav_records), **average_metrics(wrong_uav_records)}
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'validation_satellite_ablation', 'step': step + 1,
                                          'conditions': ablations}) + '\n')

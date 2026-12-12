@@ -1,43 +1,31 @@
-"""Dense satellite height prediction from a single spatial token grid."""
+"""Satellite height prediction using Solv3R's dense geometry decoder."""
 import torch
 from torch import nn
-import torch.nn.functional as F
-
-
-class _Refine(nn.Module):
-    def __init__(self, channels):
-        super().__init__()
-        self.block = nn.Sequential(nn.Conv2d(channels, channels, 3, padding=1), nn.ReLU(),
-                                   nn.Conv2d(channels, channels, 3, padding=1))
-
-    def forward(self, x):
-        return F.relu(x + self.block(x))
+from .heads import DecoderHead
 
 
 class SatelliteDSMHead(nn.Module):
-    """Predict height and uncalibrated log variance on the satellite image grid.
-
-    Height uses the datum and units of the training targets; no datum conversion is
-    performed here. The variance channel needs explicit uncertainty supervision.
-    """
-    def __init__(self, embed_dim=768, channels=128, patch_size=14):
+    def __init__(self, **head_kwargs):
         super().__init__()
-        self.patch_size = patch_size
-        self.projection = nn.Conv2d(embed_dim, channels, 1)
-        self.coarse = _Refine(channels)
-        self.fine = _Refine(channels)
-        self.prediction = nn.Sequential(nn.Conv2d(channels, channels // 2, 3, padding=1), nn.ReLU(),
-                                        nn.Conv2d(channels // 2, 2, 1))
+        self.patch_size = head_kwargs['patch_size']
+        self.decoder = DecoderHead(out_dim=1, head_type='conv', **head_kwargs)
 
-    def forward(self, satellite_spatial, grid_hw):
-        b, n, c = satellite_spatial.shape
+    def forward(self, satellite_spatial, grid_hw, pos):
         h, w = grid_hw
-        if n != h * w:
-            raise ValueError(f"Expected {h * w} satellite tokens, got {n}")
-        x = self.projection(satellite_spatial.transpose(1, 2).reshape(b, c, h, w))
-        coarse = self.coarse(F.avg_pool2d(x, 2, ceil_mode=True))
-        x = self.fine(x + F.interpolate(coarse, size=(h, w), mode='bilinear', align_corners=False))
-        x = F.interpolate(x, size=(h * self.patch_size, w * self.patch_size),
-                          mode='bilinear', align_corners=False)
-        output = self.prediction(x)
-        return output[:, :1], output[:, 1:2]
+        output, _ = self.decoder(satellite_spatial, H=h * self.patch_size, W=w * self.patch_size,
+                                 patch_start_idx=0, pos=pos)
+        return output
+
+
+def dsm_to_pointmap(height, gsd, center=True):
+    """Crop-local pointmap in meters; pixel coordinates use edge-based centers."""
+    b, _, h, w = height.shape
+    g = torch.as_tensor(gsd, device=height.device, dtype=torch.float32)
+    if g.numel() == 1:
+        g = g.expand(b)
+    z = height.float()
+    if center:
+        z = z - z.mean(dim=(-2, -1), keepdim=True)
+    y, x = torch.meshgrid(torch.arange(h, device=height.device, dtype=z.dtype) + .5,
+                          torch.arange(w, device=height.device, dtype=z.dtype) + .5, indexing='ij')
+    return torch.stack((g[:, None, None] * x, -g[:, None, None] * y, z[:, 0]), -1)

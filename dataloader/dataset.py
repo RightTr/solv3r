@@ -6,6 +6,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from .movingdrone import MovingDroneDataset
+from .dsm_targets import surface_samples
 from terra3r.network.sah import world_xy_to_pixels
 
 
@@ -32,12 +33,13 @@ def target_points(targets):
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
-                 satellite_resize_range=(1., 1.)):
+                 satellite_resize_range=(1., 1.), dsm=None):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
                                           satellite_crop_jitter_patches=crop_jitter_patches)
         self.satellite_resize_range = satellite_resize_range
+        self.dsm = dsm
 
     def __len__(self):
         return len(self.dataset)
@@ -70,6 +72,11 @@ class TerraDataset(Dataset):
                                ymax - (top - .5 + offset_y) * dy), dtype=torch.float32)
         points, valid = target_points(sample)
         point_pixels = world_xy_to_pixels(points[..., :2], origin, gsd)
+        if self.dsm is not None:
+            uv, z = surface_samples(point_pixels, points[..., 2], valid, (sat_h, sat_w), **self.dsm)
+            sample['dsm_sample_pixels'] = uv
+            sample['dsm_sample_height_m'] = z
+            sample['dsm_sample_mask'] = torch.ones_like(z, dtype=torch.bool)
         sample['satellite_point_pixels'] = point_pixels
         sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / gsd
         sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
