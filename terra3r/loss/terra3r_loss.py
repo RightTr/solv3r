@@ -1,4 +1,4 @@
-"""Combine Solv3R geometry, satellite alignment and matching losses."""
+"""Combine geometry, satellite alignment and matching losses."""
 from contextlib import nullcontext
 
 import torch
@@ -8,6 +8,7 @@ from .satellite import satellite_loss
 from .matching import matching_loss
 from .dsm import dsm_loss, centered_dsm_loss
 from .solv3r_loss import solv3r_loss
+from .geometry import relative_geometry_loss
 from ..network.cameras import canonicalize_geometry
 
 
@@ -17,7 +18,7 @@ class Terra3RLoss(nn.Module):
                  matching_negative_radius_m=10.,
                  alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
-                 geometry_weights=None, sah_supervision="final", sah_refine_decay=0.6,
+                 geometry_weights=None, geometry_loss_mode="solv3r", sah_supervision="final", sah_refine_decay=0.6,
                  lambda_dsm=0., lambda_dsm_gradient=0.5, lambda_dsm_centered=0., dsm_centered_beta=2.):
         super().__init__()
         self.lambda_dsm_centered = lambda_dsm_centered
@@ -28,6 +29,8 @@ class Terra3RLoss(nn.Module):
         self.lambda_geometry = lambda_geometry
         self.monitor_geometry = monitor_geometry
         self.geometry_weights = geometry_weights or {}
+        self.geometry_loss_mode = geometry_loss_mode
+        self.geometry_loss = {"solv3r": solv3r_loss, "relative": relative_geometry_loss}[geometry_loss_mode]
         self.lambda_matching = lambda_matching
         self.matching_negative_radius_m = matching_negative_radius_m
         self.matching_queries = matching_queries
@@ -60,9 +63,10 @@ class Terra3RLoss(nn.Module):
         else:
             alignment = satellite_loss(outputs, targets, self.alignment_weights,
                                        canonical_options=self.canonical_options, canonical=canonical)
+        geometry_options = ({'canonical': canonical, 'canonical_options': self.canonical_options}
+                            if self.geometry_loss_mode == 'solv3r' else {})
         with torch.no_grad() if self.monitor_geometry else nullcontext():
-            geometry = solv3r_loss(outputs, targets, canonical=canonical,
-                                   canonical_options=self.canonical_options, **self.geometry_weights)
+            geometry = self.geometry_loss(outputs, targets, **geometry_options, **self.geometry_weights)
         total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
         matching = outputs['geo_state'].get('matching')
         metrics = {}

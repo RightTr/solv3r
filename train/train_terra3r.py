@@ -107,7 +107,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches,
-                           satellite_resize_range=args.satellite_resize_range, dsm=config.get('dsm'))
+                           satellite_resize_range=args.satellite_resize_range, dsm=config.get('dsm'),
+                           frame_sampling=config.get('frame_sampling'))
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
     batch_sampler = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
                                             args.frames, args.seed + rank)
@@ -187,6 +188,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
                    **getattr(step_module, 'rollout_info', {}),
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
+                   'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}

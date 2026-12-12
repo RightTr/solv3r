@@ -205,6 +205,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'fixed_pixel_scale_v1':
         raise ValueError('Single SAH initialization changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
+    if old_args.get('geometry_loss_mode', 'solv3r') != args.geometry_loss_mode:
+        raise ValueError('Resume requires the same geometry loss; use --init-checkpoint')
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
@@ -312,6 +314,8 @@ def make_args(default_config=None):
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
+    args.geometry_loss_mode = config['loss'].get('geometry_loss_mode', 'solv3r')
+    args.frame_sampling = config.get('frame_sampling')
     args.solver_dynamics = config.get('solver_dynamics')
     args.rdd = config.get('rdd')
     return args, config

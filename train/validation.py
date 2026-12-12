@@ -280,6 +280,8 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching,
                          uav_camera_delta=token_rms_delta(z[:, :1], previous_z[:, :1]),
                          uav_spatial_delta=token_rms_delta(z[:, model.patch_start_idx:],
                                                           previous_z[:, model.patch_start_idx:]))
+            entry['adaptive_delta'] = (entry['uav_camera_delta'] + entry['uav_spatial_delta']
+                                       + entry['sat_view_delta'])
         if cross:
             entry.update({key: float(value) for key, value in cross[0].items()})
         trace.append(entry)
@@ -296,7 +298,7 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching,
 
 
 def simulate_adaptive(trace, threshold, min_calls=4, max_calls=16, patience=2):
-    """Offline satellite-only stopping, using consecutive below-threshold calls."""
+    """Offline stopping based on the sum of camera, UAV spatial and satellite view deltas."""
     streak = 0
     for entry in trace:
         call = entry['solver_call']
@@ -304,7 +306,7 @@ def simulate_adaptive(trace, threshold, min_calls=4, max_calls=16, patience=2):
             continue
         if call > max_calls:
             break
-        streak = streak + 1 if entry['sat_spatial_delta'] < threshold else 0
+        streak = streak + 1 if entry['adaptive_delta'] < threshold else 0
         if streak >= patience:
             return call
     return max_calls
@@ -314,8 +316,8 @@ def calibrate_adaptive(windows, options):
     """Scan validation-derived thresholds; selection is in-sample, not a test estimate."""
     min_calls, max_calls = options['min_calls'], options['max_calls']
     patience = options['patience']
-    deltas = [entry['sat_spatial_delta'] for window in windows for entry in window['trace']
-              if min_calls <= entry['solver_call'] <= max_calls and math.isfinite(entry['sat_spatial_delta'])]
+    deltas = [entry['adaptive_delta'] for window in windows for entry in window['trace']
+              if min_calls <= entry['solver_call'] <= max_calls and math.isfinite(entry['adaptive_delta'])]
     if not deltas:
         return {'status': 'no_finite_deltas', 'candidates': []}
     quantiles = torch.tensor(deltas).quantile(torch.tensor([.1, .25, .5, .75, .9])).unique().tolist()
