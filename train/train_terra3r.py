@@ -13,7 +13,6 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
-from .cache import FeatureCache
 from .validation import (WrongSatellite, se3_xy_trajectory_error, trajectory_metrics,
                          validation_rollout, calibrate_adaptive, geometry_metrics, alignment_metrics,
                          average_metrics, wrong_uav_dsm_metrics, DEFAULT_ADAPTIVE)
@@ -81,7 +80,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
                    'monitor_geometry': args.freeze_uav and not args.train_all_except_dino}
     criterion = Terra3RLoss(**loss_config).to(device)
-    feature_cache = FeatureCache(args.feature_cache, args.checkpoint, 'bf16')
     optimizer, params = build_optimizer(model, criterion, args)
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
@@ -103,7 +101,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    else TrainingStep(model, criterion, rdd=config.get('rdd')))
     training_step = DistributedDataParallel(step_module, device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
-    feature_cache.bind(model)
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches,
@@ -131,7 +128,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps,
                     desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
-    cache_hits = cache_lookups = 0
     for step in progress:
         optimizer.zero_grad(set_to_none=True)
         measure = rank == 0 and ((step + 1) % args.log_every == 0 or
@@ -141,25 +137,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         frames = len(samples[0]['frame_ids'])
         data_time_ms = (time.monotonic() - data_start) * 1000
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            prepared = []
-            for item in samples:
-                feature_paths = {'uav_features': feature_cache.key(item, 'uav'),
-                                 'satellite_features': feature_cache.key(item, 'satellite')}
-                sample = move(item, device)
-                for key, path in feature_paths.items():
-                    cached = feature_cache.get(path, device)
-                    cache_lookups += 1
-                    cache_hits += int(cached is not None)
-                    if cached is None:
-                        with torch.no_grad():
-                            if key == 'uav_features':
-                                cached = model.encode_images(sample['rgb'])
-                            else:
-                                encoder = model.satellite_encoder
-                                cached = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-                        feature_cache.put(path, cached)
-                    sample[key] = cached
-                prepared.append(sample)
+            prepared = [move(item, device) for item in samples]
             if measure:
                 events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 events[0].record()
@@ -185,7 +163,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    'forward_time_ms': events[0].elapsed_time(events[1]),
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
-                   'cache_hit_rate': cache_hits / max(cache_lookups, 1), **geometry_metrics(pred, sample), 'step': step+1,
+                   **geometry_metrics(pred, sample), 'step': step+1,
                    **getattr(step_module, 'rollout_info', {}),
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
@@ -202,7 +180,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")
-            cache_hits = cache_lookups = 0
         if (step + 1) % args.validate_every == 0 or (step + 1) == args.steps:
             local_rng = {'torch': torch.get_rng_state(), 'python': random.getstate(),
                          'cuda': torch.cuda.get_rng_state(device)}

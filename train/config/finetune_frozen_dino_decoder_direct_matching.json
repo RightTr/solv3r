@@ -26,7 +26,6 @@
     "seed": 42,
     "num_workers": 4,
     "log_every": 25,
-    "feature_cache": "experiments/feature_cache",
     "solver_calls": 16,
     "crop_jitter_patches": 16,
     "output": "experiments/terra3r_bidirectional_relative_geometry_direct_matching",

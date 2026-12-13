@@ -52,14 +52,19 @@ def uav_inputs(model, sample):
     return features, x0, pos, h, w
 
 
+def satellite_features(model, sample):
+    features = sample.get('satellite_features')
+    if features is None:
+        with torch.no_grad():
+            encoder = model.satellite_encoder
+            features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+    return features
+
+
 def predict(model, sample, steps=16, matching=None):
     """Run UAV geometry and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
-    sat_features = sample.get('satellite_features')
-    if sat_features is None:
-        with torch.no_grad():
-            encoder = model.satellite_encoder
-            sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
+    sat_features = satellite_features(model, sample)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
     z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching)
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
@@ -114,8 +119,9 @@ class TrainingStep(torch.nn.Module):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
         features, x0, pos, h, w = zip(*inputs)
-        satellites = [model.encode_satellite(sample['satellite'][None], features=sample['satellite_features'])
-                      for sample in samples]
+        sat_features = [satellite_features(model, sample) for sample in samples]
+        satellites = [model.encode_satellite(sample['satellite'][None], features=raw)
+                      for sample, raw in zip(samples, sat_features)]
         tokens, positions = [], []
         for satellite in satellites:
             tokens.append(torch.cat((model.satellite_encoder.view_token[0], satellite['features']), dim=0))
@@ -148,7 +154,7 @@ class TrainingStep(torch.nn.Module):
                 geo['matching'] = model.matching_output(z[i, :, model.patch_start_idx:],
                                                         satellite[i:i + 1, 1:lengths[i]], labels)
             pred = {key: value[i] for key, value in decoded.items()}
-            pred.update(geo_state=geo, uav_features=features[i], satellite_features=sample['satellite_features'][0])
+            pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
             losses.append(self.criterion(pred, sample))
         mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
         return pred, mean, view
@@ -314,7 +320,6 @@ def make_args(default_config=None):
     parser.add_argument('--geometry-head-lr', type=float)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
-    parser.add_argument('--feature-cache', default=None)
     parser.add_argument('--weight-decay', type=float)
     parser.add_argument('--grad-clip', type=float)
     parser.add_argument('--seed', type=int)

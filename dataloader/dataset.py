@@ -57,7 +57,6 @@ class TerraDataset(Dataset):
         dx, dy = (xmax - xmin) / (w - 1), (ymax - ymin) / (h - 1)
         low, high = self.satellite_resize_range
         factor = low + (high - low) * torch.rand(()).item() if low != high else low
-        sample['satellite_resize_factor'] = torch.tensor(factor, dtype=torch.float64)
         gsd = ((dx + dy) / 2) / factor
         sample['satellite_gsd'] = torch.tensor(gsd, dtype=torch.float32)
         max_pixels = self.dataset.satellite_crop_max_side // 14 * 14
