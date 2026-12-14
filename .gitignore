@@ -13,3 +13,10 @@ results/
 
 experiments/
 checkpoints/
+
+# Local diagnostic scripts
+/train/diagnose_satellite_dynamics.py
+/train/diagnose_refinement.py
+/train/diagnose_parameter_replacement.py
+/train/diagnose_fixed_uav_128.py
+/train/cross_attention_metrics.py

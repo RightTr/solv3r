@@ -5,8 +5,7 @@ import torch
 from torch import nn
 
 from .satellite import satellite_loss
-from .matching import matching_loss
-from .matching_direct import matching_loss as direct_matching_loss
+from .matching import matching_loss, direct_matching_loss
 from .dsm import dsm_loss, centered_dsm_loss
 from .solv3r_loss import solv3r_loss
 from .geometry import relative_geometry_loss
@@ -17,7 +16,7 @@ class Terra3RLoss(nn.Module):
     def __init__(self, lambda_alignment=.2, lambda_matching=.1, lambda_geometry=1.,
                  matching_queries=128, matching_overlap_threshold=.1, matching_min_valid_fraction=.5,
                  matching_negative_radius_m=10., matching_mode="bce", matching_negative_margin_patches=3,
-                 alignment_weights=None,
+                 matching_s2u_weight=.5, matching_u2s_weight=.5, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
                  geometry_weights=None, geometry_loss_mode="solv3r", sah_supervision="final", sah_refine_decay=0.6,
                  lambda_dsm=0., lambda_dsm_gradient=0.5, lambda_dsm_centered=0., dsm_centered_beta=2.):
@@ -34,6 +33,8 @@ class Terra3RLoss(nn.Module):
         self.geometry_loss = {"solv3r": solv3r_loss, "relative": relative_geometry_loss}[geometry_loss_mode]
         self.lambda_matching = lambda_matching
         self.matching_mode = matching_mode
+        self.matching_s2u_weight = matching_s2u_weight
+        self.matching_u2s_weight = matching_u2s_weight
         self.matching_loss = {'bce': matching_loss, 'direct': direct_matching_loss}[matching_mode]
         self.matching_negative_margin_patches = matching_negative_margin_patches
         self.matching_negative_radius_m = matching_negative_radius_m
@@ -74,7 +75,11 @@ class Terra3RLoss(nn.Module):
         matching = outputs['geo_state'].get('matching')
         metrics = {}
         if matching is not None:
-            metrics = self.matching_loss(matching, outputs['geo_state']['phi'])
+            if self.matching_mode == 'direct':
+                metrics = self.matching_loss(matching, outputs['geo_state']['phi'],
+                                             self.matching_s2u_weight, self.matching_u2s_weight)
+            else:
+                metrics = self.matching_loss(matching, outputs['geo_state']['phi'])
             total = total + self.lambda_matching * metrics['match_loss']
         if self.lambda_dsm:
             dsm = dsm_loss(outputs['geo_state']['dsm_height'], targets['dsm_height'], targets['dsm_mask'])

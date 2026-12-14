@@ -11,8 +11,7 @@ import torch
 from safetensors.torch import load_file
 
 from solv3r.model import remap_checkpoint
-from terra3r.loss.matching import matching_labels
-from terra3r.loss.matching_direct import matching_labels as direct_matching_labels
+from terra3r.loss.matching import matching_labels, direct_matching_labels
 
 
 def keep_frozen_eval(model):

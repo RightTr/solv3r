@@ -16,8 +16,9 @@ class SatelliteMatchingHead(nn.Module):
         satellite = satellite_tokens.reshape(-1, satellite_tokens.shape[-1])
         if labels is not None:
             uav = uav[labels['uav_spatial_indices']]
-            satellite = satellite[labels['sat_indices'][:128]]
         with torch.autocast(device_type=uav.device.type, enabled=False):
             uav = F.normalize(self.uav_projection(uav.float()), dim=-1)
             satellite = F.normalize(self.satellite_projection(satellite.float()), dim=-1)
-            return satellite @ uav.T / self.temperature
+            u2s = uav @ satellite.T / self.temperature
+            s2u = u2s[:, labels['sat_indices'][:128]].T if labels is not None else u2s.T
+            return s2u, u2s

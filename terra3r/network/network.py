@@ -144,7 +144,8 @@ class Terra3RNetwork(nn.Module):
     def matching_output(self, uav_tokens, satellite_tokens, matching):
         output = {**matching, 'uav_tokens': uav_tokens, 'satellite_tokens': satellite_tokens}
         if self.matching_head is not None and matching['labels'] is not None:
-            output['output_logits'] = self.matching_head(uav_tokens, satellite_tokens, matching['labels'])
+            output['output_logits'], output['output_logits_u2s'] = self.matching_head(
+                uav_tokens, satellite_tokens, matching['labels'])
         return output
 
     def solve_uav_only(self, x0, pos, calls=16):
