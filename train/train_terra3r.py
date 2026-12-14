@@ -61,8 +61,9 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
         val_set = torch.utils.data.Subset(val_set, indices)
     loader_options = dict(num_workers=args.num_workers, pin_memory=True,
-                          persistent_workers=True, prefetch_factor=2, multiprocessing_context='spawn')
-    val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **loader_options)
+                          persistent_workers=True, prefetch_factor=1, multiprocessing_context='spawn')
+    val_loader_options = {**loader_options, 'persistent_workers': False}
+    val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **val_loader_options)
     wrong_satellite = WrongSatellite(val_set) if rank == 0 else None
     model_config = config.get('model', {})
     model = Terra3RNetwork(**{**model_config, 'matching_mode': args.matching_mode})

@@ -1,0 +1,56 @@
+{
+  "seed": 42,
+  "train": [
+    "/media/right/Elements SE1/MovingDrone/airport10/tile01",
+    "/media/right/Elements SE1/MovingDrone/airport10/tile02",
+    "/media/right/Elements SE1/MovingDrone/airport10/tile04",
+    "/media/right/Elements SE1/MovingDrone/airport10/tile05",
+    "/media/right/Elements SE1/MovingDrone/airport10/tile06",
+    "/media/right/Elements SE1/MovingDrone/bundestag1/tile01",
+    "/media/right/Elements SE1/MovingDrone/bundestag1/tile02",
+    "/media/right/Elements SE1/MovingDrone/bundestag1/tile03",
+    "/media/right/Elements SE1/MovingDrone/bundestag1/tile04",
+    "/media/right/Elements SE1/MovingDrone/estrel/tile02",
+    "/media/right/Elements SE1/MovingDrone/fernsehturm1/tile02",
+    "/media/right/Elements SE1/MovingDrone/fernsehturm1/tile03",
+    "/media/right/Elements SE1/MovingDrone/mitte21/tile01",
+    "/media/right/Elements SE1/MovingDrone/olympiastadion1/tile01",
+    "/media/right/Elements SE1/MovingDrone/schloss_charlottenburg10/tile01",
+    "/media/right/Elements SE1/MovingDrone/schloss_charlottenburg10/tile02",
+    "/media/right/Elements SE1/MovingDrone/schloss_charlottenburg10/tile03",
+    "/media/right/Elements SE1/MovingDrone/suburban9/tile01",
+    "/media/right/Elements SE1/MovingDrone/tu_berlin1/tile04",
+    "/media/right/Elements SE1/MovingDrone/wienerstr/tile01",
+    "/media/right/Elements SE1/MovingDrone/wienerstr/tile02",
+    "/media/right/Elements SE1/MovingDrone/zoologischer_garten1/tile01"
+  ],
+  "val": [
+    "/media/right/Elements SE1/MovingDrone/berliner_dom4/tile01",
+    "/media/right/Elements SE1/MovingDrone/berliner_dom4/tile02",
+    "/media/right/Elements SE1/MovingDrone/elsenstr/tile01",
+    "/media/right/Elements SE1/MovingDrone/elsenstr/tile02",
+    "/media/right/Elements SE1/MovingDrone/potsdamerplatz11/tile01",
+    "/media/right/Elements SE1/MovingDrone/potsdamerplatz11/tile02",
+    "/media/right/Elements SE1/MovingDrone/rural1/tile01"
+  ],
+  "excluded": [
+    {
+      "split": "val",
+      "path": "/media/right/Elements SE1/MovingDrone/industrial9/tile01",
+      "missing": [
+        "video.mp4",
+        "poses.csv",
+        "intrinsics.json",
+        "meta.json",
+        "depth/metadata.json"
+      ]
+    },
+    {
+      "split": "val",
+      "path": "/media/right/Elements SE1/MovingDrone/industrial9/tile02",
+      "missing": [
+        "depth/metadata.json"
+      ]
+    }
+  ]
+}

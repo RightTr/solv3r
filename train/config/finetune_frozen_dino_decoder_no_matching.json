@@ -1,11 +1,11 @@
 {
   "model": {
-    "uav_satellite_injection": true,
+    "uav_satellite_injection": false,
     "dsm_enabled": false
   },
   "paths": {
-    "split": "train/config/movingdrone_tiles_split.json",
-    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
+    "split": "/home/right/solv3r/train/config/movingdrone_local_split.json",
+    "checkpoint": "/home/right/.cache/huggingface/hub/models--jgkwak--solv3r/snapshots/994c4de5008241dab7839c5d3c3b0c5a61918038/solv3r.safetensors"
   },
   "train": {
     "steps": 55000,
@@ -22,7 +22,7 @@
     "weight_decay": 0.01,
     "grad_clip": 1.0,
     "seed": 42,
-    "num_workers": 4,
+    "num_workers": 1,
     "log_every": 25,
     "solver_calls": 16,
     "crop_jitter_patches": 16,
