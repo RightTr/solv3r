@@ -220,7 +220,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
                  rank_rng=rank_rng, best_score=best_score,
                  sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
                  sah_refine_initialization='crop_center_v1',
-                 sah_single_initialization='initial_correction_v1')
+                 sah_single_initialization='initial_correction_view_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -241,7 +241,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
     if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
         raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
-    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'initial_correction_v1':
+    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Single SAH architecture changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
     if old_args.get('matching_mode', 'bce') != args.matching_mode:
@@ -361,7 +361,7 @@ def initialize_checkpoint(model, args, rank):
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
         old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
                    (model.alignment_head.mode == 'single' and
-                    state.get('sah_single_initialization') != 'initial_correction_v1'))
+                    state.get('sah_single_initialization') != 'initial_correction_view_v1'))
         injection = model.uav_satellite_injection
         injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
                           if injection is not None and not any(

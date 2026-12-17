@@ -21,9 +21,7 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.norm = nn.LayerNorm(embed_dim)
-        # The only explicit prior feature is the initial translation relative
-        # to this crop's centre.  The view token remains the alignment state.
-        self.readout = nn.Sequential(nn.Linear(embed_dim + 2, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
+        self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
         nn.init.zeros_(self.readout[-1].bias)
         self.mode, self.steps = mode, steps
@@ -76,8 +74,7 @@ class SatelliteAlignmentHead(nn.Module):
                 raw = raw + self.refiner(view, camera_tokens, activate_phi(raw))
                 steps.append(activate_phi(raw))
         else:
-            offset = (base[:, 6:8] - hw.flip(-1) / 2.).to(view.dtype) / 512.
-            raw = base + self.readout(torch.cat((self.norm(view), offset), dim=-1)).float()
+            raw = base + self.readout(self.norm(view)).float()
             steps.append(activate_phi(raw))
         phi_steps = torch.stack(steps, dim=1)
         return (phi_steps[:, -1], view, phi_steps) if return_steps else (phi_steps[:, -1], view)
