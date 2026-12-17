@@ -66,13 +66,20 @@ def satellite_token_mask(sample, features):
     return torch.cat((torch.ones(1, dtype=torch.bool, device=features.device), patch.bool())).unsqueeze(0)
 
 
+def alignment_init(sample, device):
+    """Noisy crop-frame alignment; it is corrected by SAH, never by the solver."""
+    value = sample.get('alignment_init')
+    return None if value is None else torch.as_tensor(value, device=device, dtype=torch.float32)
+
+
 def predict(model, sample, steps=16, matching=None):
     """Run UAV geometry and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = satellite_features(model, sample)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
     z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching,
-                         satellite_mask=satellite_token_mask(sample, sat_features))
+                         satellite_mask=satellite_token_mask(sample, sat_features),
+                         alignment_init=alignment_init(sample, x0.device))
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
 
@@ -152,9 +159,13 @@ class TrainingStep(torch.nn.Module):
         matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
                     if self.criterion.lambda_matching else None)
         z, satellite = self.solve_states(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls)
+        inits = [alignment_init(sample, tokens.device) for sample in samples]
+        if any(value is None for value in inits):
+            raise ValueError('Initialization-correction SAH requires alignment_init for every training sample')
         phi, view, phi_steps = model.alignment_head(satellite, positions, mask,
                                                     camera_tokens=z[:, :, 0],
                                                     satellite_hw=[sample['satellite'].shape[-2:] for sample in samples],
+                                                    alignment_init=torch.stack(inits),
                                                     return_steps=True)
         batch, views = z.shape[:2]
         decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
@@ -162,7 +173,8 @@ class TrainingStep(torch.nn.Module):
         losses = []
         for i, sample in enumerate(samples):
             labels = matching[i] if matching is not None else None
-            geo = {'phi': phi[i], 'phi_steps': phi_steps[i]}
+            geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
+                   'view_state': view[i]}
             if labels is not None:
                 geo['matching'] = model.matching_output(z[i, :, model.patch_start_idx:],
                                                         satellite[i:i + 1, 1:lengths[i]], labels)
@@ -208,7 +220,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
                  rank_rng=rank_rng, best_score=best_score,
                  sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
                  sah_refine_initialization='crop_center_v1',
-                 sah_single_initialization='direct_single_v1')
+                 sah_single_initialization='initial_correction_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -229,7 +241,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
     if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
         raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
-    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'direct_single_v1':
+    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'initial_correction_v1':
         raise ValueError('Single SAH architecture changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
     if old_args.get('matching_mode', 'bce') != args.matching_mode:
@@ -349,7 +361,7 @@ def initialize_checkpoint(model, args, rank):
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
         old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
                    (model.alignment_head.mode == 'single' and
-                    state.get('sah_single_initialization') != 'direct_single_v1'))
+                    state.get('sah_single_initialization') != 'initial_correction_v1'))
         injection = model.uav_satellite_injection
         injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
                           if injection is not None and not any(

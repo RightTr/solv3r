@@ -36,7 +36,7 @@ class TerraDataset(Dataset):
                  satellite_resize_range=(1., 1.), frame_sampling=None,
                  full_dop_cache_size=2, xy_noise_std_m=10., heading_noise_std_deg=10.,
                  agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
-                 crop_seed=None):
+                 crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.)):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
@@ -51,6 +51,10 @@ class TerraDataset(Dataset):
         self.crop_expansion_ratio = float(crop_expansion_ratio)
         self.crop_padding_m = float(crop_padding_m)
         self.crop_seed = None if crop_seed is None else int(crop_seed)
+        self.ground_z = float(ground_z)
+        self.reference_tilt = tuple(float(value) * torch.pi / 180 for value in reference_tilt_deg)
+        if len(self.reference_tilt) != 2:
+            raise ValueError('reference_tilt_deg must contain roll and pitch')
         self._dop_cache = OrderedDict()
 
     def __len__(self):
@@ -84,26 +88,34 @@ class TerraDataset(Dataset):
                                        max_side=self.crop_max_side)
         pose = sample['absolute_poses'][0]
         heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
-        prior = InitialPosePrior(pose[:2, 3], heading, 0., 0., max(float(pose[2, 3]), 1e-3), sample['K'][0])
+        prior = InitialPosePrior(pose[:2, 3], heading, 0., 0.,
+                                 max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
         sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(index)
         initializer = PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m,
             heading_noise_std_deg=self.heading_noise_std_deg,
-            agl_relative_noise_std=self.agl_relative_noise_std)
-        crop = initializer.initialize(prior, self.dataset.image_size).crop
+            agl_relative_noise_std=self.agl_relative_noise_std, ground_z=self.ground_z,
+            reference_tilt=self.reference_tilt)
+        initialization = initializer.initialize(prior, self.dataset.image_size)
+        crop = initialization.crop
         if crop is None:
             raise RuntimeError('Noisy-prior crop initialization failed')
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite'] = crop.image
         sample['satellite_crop'] = crop
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
+        # Only the noisy position is an initial alignment prior.  All other
+        # terms stay deliberately uninformative and are solved by SAH.
+        translation = crop.global_to_pixels(initialization.noisy_prior.xy)
+        sample['alignment_init'] = crop.image.new_tensor(
+            (0., 0., 1., 1., 0., float(torch.log(torch.tensor(256.))), translation[0], translation[1]))
         sat_h, sat_w = crop.hw
         patch_mask = F.max_pool2d(crop.valid_mask.float()[None, None], kernel_size=14, stride=14)[0, 0] > 0
         sample['satellite_patch_mask'] = patch_mask.reshape(-1)
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])
         sample['satellite_point_pixels'] = point_pixels
-        sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / gsd
+        sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / crop.gsd
         sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
                                           & (point_pixels[..., 0] >= 0) & (point_pixels[..., 0] < sat_w)
                                           & (point_pixels[..., 1] >= 0) & (point_pixels[..., 1] < sat_h))

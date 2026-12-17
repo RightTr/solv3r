@@ -1,5 +1,5 @@
 {
-  "model": {"uav_satellite_injection": true, "matching_mode": "bce"},
+  "model": {"uav_satellite_injection": true, "matching_mode": "bce", "sah_mode": "single"},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
@@ -18,7 +18,8 @@
   "satellite_crop": {
     "full_dop_cache_size": 2, "xy_noise_std_m": 10.0,
     "heading_noise_std_deg": 10.0, "agl_relative_noise_std": 0.2,
-    "crop_expansion_ratio": 1.3, "crop_padding_m": 10.0
+    "crop_expansion_ratio": 1.3, "crop_padding_m": 10.0,
+    "ground_z": 0.0, "reference_tilt_deg": [0.0, 0.0]
   },
   "validation": {
     "validate_every": 1000, "val_stride": 24, "val_max_windows": 36,

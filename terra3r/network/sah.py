@@ -21,7 +21,9 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.norm = nn.LayerNorm(embed_dim)
-        self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
+        # The only explicit prior feature is the initial translation relative
+        # to this crop's centre.  The view token remains the alignment state.
+        self.readout = nn.Sequential(nn.Linear(embed_dim + 2, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
         nn.init.zeros_(self.readout[-1].bias)
         self.mode, self.steps = mode, steps
@@ -43,20 +45,39 @@ class SatelliteAlignmentHead(nn.Module):
             self.final_gates.copy_(satellite_gates)
 
     def forward(self, satellite_tokens, satellite_pos, satellite_mask=None, camera_tokens=None,
-                satellite_hw=None, return_steps=False):
+                satellite_hw=None, alignment_init=None, previous_view=None, return_steps=False):
         mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
-        hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
-        steps = []
-        base = self.phi0.expand(view.shape[0], -1).clone()
+        batch = satellite_tokens.shape[0]
+        if previous_view is not None:
+            previous_view = torch.as_tensor(previous_view, device=satellite_tokens.device, dtype=satellite_tokens.dtype)
+            if previous_view.ndim == 2:
+                previous_view = previous_view[:, None]
+            if previous_view.shape != (batch, 1, satellite_tokens.shape[-1]):
+                raise ValueError('previous_view must be [batch, embed_dim] or [batch, 1, embed_dim]')
+            satellite_tokens = torch.cat((previous_view, satellite_tokens[:, 1:]), dim=1)
+        hw = torch.as_tensor(satellite_hw, device=satellite_tokens.device, dtype=torch.float32).reshape(-1, 2)
+        if len(hw) == 1 and batch != 1:
+            hw = hw.expand(batch, -1)
+        if len(hw) != batch:
+            raise ValueError('satellite_hw batch size must match satellite tokens')
+        base = self.phi0.expand(batch, -1).clone()
         base[:, 6:8] = hw.flip(-1) / 2.
+        if alignment_init is not None:
+            base = torch.as_tensor(alignment_init, device=satellite_tokens.device, dtype=torch.float32).reshape(-1, 8)
+            if len(base) == 1 and batch != 1:
+                base = base.expand(batch, -1)
+            if len(base) != batch:
+                raise ValueError('alignment_init batch size must match satellite tokens')
+        view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
+        steps = []
         if self.mode == 'refine4':
             raw = base
             for _ in range(self.steps):
                 raw = raw + self.refiner(view, camera_tokens, activate_phi(raw))
                 steps.append(activate_phi(raw))
         else:
-            raw = base + self.readout(self.norm(view)).float()
+            offset = (base[:, 6:8] - hw.flip(-1) / 2.).to(view.dtype) / 512.
+            raw = base + self.readout(torch.cat((self.norm(view), offset), dim=-1)).float()
             steps.append(activate_phi(raw))
         phi_steps = torch.stack(steps, dim=1)
         return (phi_steps[:, -1], view, phi_steps) if return_steps else (phi_steps[:, -1], view)

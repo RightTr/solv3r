@@ -4,7 +4,7 @@ import math
 import torch
 from torch.utils.data import Subset
 
-from terra3r.network.sah import project_to_satellite
+from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 
 
@@ -102,16 +102,39 @@ def alignment_metrics(pred, sample, canonical_options=None):
     depth_valid = torch.isfinite(sample['depth']) & (sample['depth'] > 0)
     if 'depth_mask' in sample:
         depth_valid &= sample['depth_mask'].bool()
-    coverage = {'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean()),
-                'point_inside_dop_fraction': float((sample['satellite_point_mask'].bool() & depth_valid).sum() /
-                                                   depth_valid.sum().clamp_min(1))}
+    point_coverage = sample['satellite_point_mask'].bool() & depth_valid
+    coverage = {
+        'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean()),
+        'point_inside_dop_fraction': float(point_coverage.sum() / depth_valid.sum().clamp_min(1)),
+        # Per-frame coverage catches windows where the first-frame prior crop
+        # no longer contains later UAV observations.
+        'camera_inside_dop_fraction_by_frame': sample['camera_mask'].float().tolist(),
+        'point_inside_dop_fraction_by_frame': (point_coverage.flatten(1).sum(1) /
+                                                depth_valid.flatten(1).sum(1).clamp_min(1)).tolist(),
+    }
+    initial = pred['geo_state'].get('alignment_init', sample.get('alignment_init'))
+    initial_metrics = {}
+    if initial is not None:
+        initial = activate_phi(torch.as_tensor(initial, device=canonical['cameras'].device, dtype=torch.float32))
+        initial_pixels = project_to_satellite(canonical['cameras'], initial)
+        initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
+        if initial_mask.any():
+            initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
+            initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])
     if not mask.any():
-        return coverage
+        return {**coverage, **initial_metrics}
     pixel_delta = predicted[mask] - truth[mask]
     error = pixel_delta.norm(dim=-1)
-    result = {**coverage, 'camera_xy_error_px': float(error.mean()),
+    refined_error_m = float(error.mean() * sample['satellite_gsd'])
+    result = {**coverage, **initial_metrics, 'camera_xy_error_px': float(error.mean()),
+              'refined_camera_xy_error_m': refined_error_m,
               'camera_trajectory_satellite_xy_rmse_m': float(
                   pixel_delta.square().sum(-1).mean().sqrt() * sample['satellite_gsd'])}
+    if 'initial_camera_xy_error_m' in initial_metrics:
+        improvement = initial_metrics['initial_camera_xy_error_m'] - refined_error_m
+        result.update(alignment_improvement_m=improvement,
+                      alignment_correction_success=float(improvement > 0),
+                      correction_translation_m=float((phi[6:8] - initial[6:8]).norm() * sample['satellite_gsd']))
     ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
@@ -330,7 +353,8 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching,
             entry.update({key: float(value) for key, value in cross[0].items()})
         trace.append(entry)
         if call in required:
-            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), matching, sat_mask)
+            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), matching, sat_mask,
+                                          alignment_init=sample.get('alignment_init'))
             output = {**model.decode(z, h, w, pos), 'geo_state': geo,
                       'uav_features': features, 'satellite_features': sat_features[0]}
             values[call] = evaluate(output)
