@@ -7,7 +7,6 @@
   "train": {
     "steps": 15000,
     "batch_size": 1,
-    "freeze_uav": true,
     "frames": 8,
     "stride": 8,
     "image_size": [
@@ -45,10 +44,6 @@
     "alignment_weights": {
       "point_xy": 1.0
     },
-    "lambda_matching": 0.1,
-    "matching_queries": 128,
-    "matching_overlap_threshold": 0.1,
-    "matching_min_valid_fraction": 0.5,
     "geometry_weights": {
       "scale_consistency_mode": "canonical",
       "view_scale_weight": 1.0,

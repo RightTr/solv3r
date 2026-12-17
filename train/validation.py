@@ -7,57 +7,6 @@ from torch.utils.data import Subset
 from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 
-
-def attention_snapshot(model, z, sat, sat0, sat_pos, sample, gh, gw, h, w):
-    """Inspect view + GT-covered map tokens against full UAV key distribution."""
-    ref, block = model.refiner, model.block
-    pre = sat + ref.satellite_inj(block.inj_norm(sat0))
-    frame = ref.satellite_frame(pre, ref.satellite_gates, sat_pos, None)
-    patches_h, patches_w = h // model.patch_size, w // model.patch_size
-    yy = torch.arange(patches_h, device=z.device) * model.patch_size + model.patch_size // 2
-    xx = torch.arange(patches_w, device=z.device) * model.patch_size + model.patch_size // 2
-    gt = sample['satellite_point_pixels'][:, yy[:, None], xx[None, :]].reshape(-1,2).float()
-    mask = sample['satellite_point_mask'][:, yy[:, None], xx[None, :]].reshape(-1).bool()
-    depth = sample['depth'][:, yy[:, None], xx[None, :]].reshape(-1)
-    mask &= torch.isfinite(gt).all(-1) & torch.isfinite(depth) & (depth > 0)
-    mask &= (gt[:,0]>=0)&(gt[:,0]<gw*model.patch_size)&(gt[:,1]>=0)&(gt[:,1]<gh*model.patch_size)
-    covered = gt[mask]
-    if len(covered):
-        choose = torch.linspace(0,len(covered)-1,min(16,len(covered)),device=z.device).long()
-        xy = (covered[choose] / model.patch_size).long()
-        query = torch.unique(1 + xy[:,1] * gw + xy[:,0], sorted=True)
-    else:
-        query = torch.empty(0,device=z.device,dtype=torch.long)
-    query = torch.cat((torch.zeros(1,device=z.device,dtype=torch.long),query))
-    ga = block.global_attn
-    attn = ga.attn
-    batch, _, dim = frame.shape
-    norm_s = ga.norm1(frame[:,query])
-    norm_u = ga.norm1(z.reshape(1,-1,dim))
-    q = ref.qkv(norm_s).reshape(batch,-1,3,attn.num_heads,attn.head_dim)[:,:,0].transpose(1,2)
-    k = ref.qkv(norm_u).reshape(batch,-1,3,attn.num_heads,attn.head_dim)[:,:,1].transpose(1,2)
-    q, k = attn.q_norm(q).float(), attn.k_norm(k).float()
-    probs = ((q @ k.transpose(-2,-1)) / math.sqrt(attn.head_dim)).softmax(-1).mean(1)[0]
-    views, per_view = z.shape[:2]
-    by_view = probs.reshape(len(query), views, per_view)
-    special = model.patch_start_idx
-    spatial = by_view[:,:,special:].reshape(len(query),-1)
-    view_mass = by_view.sum(-1)
-    entries=[]
-    for i,qi in enumerate(query.tolist()):
-        row={'satellite_token':qi,'frame_mass':view_mass[i].float().tolist(),
-             'special_token_mass':float(by_view[i,:,:special].sum()),
-             'entropy':float(-(probs[i]*probs[i].clamp_min(1e-12).log()).sum())}
-        if qi:
-            x,y = (qi-1)%gw,(qi-1)//gw
-            center=gt.new_tensor([(x+.5)*model.patch_size-.5,(y+.5)*model.patch_size-.5])
-            near = mask & ((gt-center).norm(dim=-1) <= 3*model.patch_size)
-            row.update(satellite_grid_xy=[x,y],gt_near_patch_count=int(near.sum()),
-                       gt_near_attention_mass=float(spatial[i][near].sum()),
-                       gt_near_uniform_mass=float(near.sum()/probs.shape[-1]))
-        entries.append(row)
-    return entries
-
 class WrongSatellite:
     def __init__(self, dataset):
         base = dataset.dataset if isinstance(dataset, Subset) else dataset
@@ -315,7 +264,7 @@ def token_rms_delta(current, previous):
 DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_error_increase': .05}
 
 
-def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching, uav_inputs, baseline_call=16):
+def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
     """Evaluate one window at fixed calls and record a full convergence trace."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
@@ -353,18 +302,11 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching,
             entry.update({key: float(value) for key, value in cross[0].items()})
         trace.append(entry)
         if call in required:
-            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), matching, sat_mask,
+            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), sat_mask,
                                           alignment_init=sample.get('alignment_init'))
             output = {**model.decode(z, h, w, pos), 'geo_state': geo,
                       'uav_features': features, 'satellite_features': sat_features[0]}
             values[call] = evaluate(output)
-            if (call in fixed_calls and model.matching_head is not None
-                    and matching is not None and matching.get('labels') is not None):
-                sampled = attention_snapshot(model, z, sat, sat0, sat_pos, sample, gh, gw, h, w)
-                sampled = [item for item in sampled if item['satellite_token'] and item['gt_near_uniform_mass'] > 0]
-                if sampled:
-                    values[call]['cross_gt_neighborhood_mass'] = sum(item['gt_near_attention_mass'] for item in sampled) / len(sampled)
-                    values[call]['cross_gt_neighborhood_uniform_mass'] = sum(item['gt_near_uniform_mass'] for item in sampled) / len(sampled)
             if cross:
                 values[call].update({key: float(value) for key, value in cross[0].items()})
             if call == baseline_call:

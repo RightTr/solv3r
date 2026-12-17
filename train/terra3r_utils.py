@@ -11,7 +11,6 @@ import torch
 from safetensors.torch import load_file
 
 from solv3r.model import remap_checkpoint
-from terra3r.loss.matching import matching_labels, direct_matching_labels
 
 
 def keep_frozen_eval(model):
@@ -70,35 +69,16 @@ def alignment_init(sample, device):
     return None if value is None else torch.as_tensor(value, device=device, dtype=torch.float32)
 
 
-def predict(model, sample, steps=16, matching=None):
+def predict(model, sample, steps=16):
     """Run UAV geometry and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = satellite_features(model, sample)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
-    z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching,
+    z, geo = model.solve(x0, pos, sat, calls=steps,
                          satellite_mask=satellite_token_mask(sample, sat_features),
                          alignment_init=alignment_init(sample, x0.device))
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
-
-
-
-def prepare_matching(model, sample, criterion):
-    grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
-    if criterion.matching_mode == 'direct':
-        return {'labels': direct_matching_labels(
-            sample, model.patch_size, grid, model.patch_start_idx,
-            max_queries=criterion.matching_queries,
-            overlap_threshold=criterion.matching_overlap_threshold,
-            min_valid_fraction=criterion.matching_min_valid_fraction,
-            negative_margin_patches=criterion.matching_negative_margin_patches)}
-    labels = matching_labels(sample, model.patch_size, grid,
-                             max_queries=criterion.matching_queries,
-                             overlap_threshold=criterion.matching_overlap_threshold,
-                             min_valid_fraction=criterion.matching_min_valid_fraction,
-                             negative_radius_m=criterion.matching_negative_radius_m)
-    return {'labels': labels}
-
 
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, rdd=None):
@@ -154,8 +134,6 @@ class TrainingStep(torch.nn.Module):
             patch_masks.append(torch.cat((torch.ones(1, dtype=torch.bool, device=patch.device), patch.bool())))
         valid_tokens = torch.nn.utils.rnn.pad_sequence(patch_masks, batch_first=True, padding_value=False)
         mask = mask & valid_tokens
-        matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
-                    if self.criterion.lambda_matching else None)
         z, satellite = self.solve_states(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls)
         inits = [alignment_init(sample, tokens.device) for sample in samples]
         if any(value is None for value in inits):
@@ -169,12 +147,8 @@ class TrainingStep(torch.nn.Module):
         decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
         losses = []
         for i, sample in enumerate(samples):
-            labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
                    'view_state': view[i]}
-            if labels is not None:
-                geo['matching'] = model.matching_output(z[i, :, model.patch_start_idx:],
-                                                        satellite[i:i + 1, 1:lengths[i]], labels)
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
             losses.append(self.criterion(pred, sample))
@@ -234,8 +208,6 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     if state.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Single SAH architecture changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
-    if old_args.get('matching_mode', 'bce') != args.matching_mode:
-        raise ValueError('Resume requires the same matching mode; use --init-checkpoint')
     if old_args.get('geometry_loss_mode', 'solv3r') != args.geometry_loss_mode:
         raise ValueError('Resume requires the same geometry loss; use --init-checkpoint')
     if old_args.get('canonical_options') != args.canonical_options:
@@ -250,41 +222,14 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     scheduler.load_state_dict(state['scheduler'])
 
 
-def configure_alignment(model, freeze_uav=False,
-                        satellite_trainable=None, train_all_except_dino=False, freeze_decoder=False, train_solver=False):
-    """Configure trainable satellite and geometry modules."""
-    model.requires_grad_(False)
-    if train_all_except_dino:
-        model.requires_grad_(True)
-        model.encoder.requires_grad_(False)
-        model.satellite_encoder.backbone.requires_grad_(False)
-        if freeze_decoder:
-            model.ray_head.requires_grad_(False)
-            model.depth_head.requires_grad_(False)
-            model.camera_head.requires_grad_(False)
-        return
-    model.block.requires_grad_(train_solver)
-    model.ray_head.requires_grad_(not (freeze_uav or freeze_decoder))
-    model.depth_head.requires_grad_(not (freeze_uav or freeze_decoder))
-    model.camera_head.requires_grad_(not (freeze_uav or freeze_decoder))
-    model.alignment_head.requires_grad_(True)
-    if model.matching_head is not None:
-        model.matching_head.requires_grad_(True)
-    modules = {
-        'output_projection': model.satellite_encoder.output_projection,
-        'view_token': model.satellite_encoder.view_token,
-        'frame_attention': model.refiner.satellite_frame,
-        'input_injection': model.refiner.satellite_inj,
-        'gates': model.refiner.satellite_gates,
-        'satellite_cross': model.refiner.satellite_cross,
-        'uav_cross': model.refiner.uav_cross,
-        'satellite_cross_gates': model.refiner.satellite_cross_gates,
-        'uav_cross_gates': model.refiner.uav_cross_gates,
-        'satellite_cross_gate': model.refiner.satellite_cross_gate,
-        'uav_cross_gate': model.refiner.uav_cross_gate,
-    }
-    for name, module in modules.items():
-        module.requires_grad_((satellite_trainable or {}).get(name, False))
+def configure_trainable(model):
+    """Fine-tune every model parameter except both DINO encoders and geometry heads."""
+    model.requires_grad_(True)
+    model.encoder.requires_grad_(False)
+    model.satellite_encoder.backbone.requires_grad_(False)
+    model.ray_head.requires_grad_(False)
+    model.depth_head.requires_grad_(False)
+    model.camera_head.requires_grad_(False)
 
 
 
@@ -300,14 +245,9 @@ def make_args(default_config=None):
     parser.add_argument('--output')
     parser.add_argument('--steps', type=int)
     parser.add_argument('--batch-size', type=int)
-    parser.add_argument('--freeze-uav', action='store_true')
-    parser.add_argument('--train-all-except-dino', action='store_true')
-    parser.add_argument('--freeze-decoder', action='store_true')
-    parser.add_argument('--train-solver', action='store_true')
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--min-frames', type=int)
-    parser.add_argument('--matching-mode', choices=('bce', 'direct'), default=config['loss'].get('matching_mode', 'bce'))
     parser.add_argument('--stride', type=int)
     parser.add_argument('--warmup', type=int)
     parser.add_argument('--validate-every', type=int)
@@ -331,7 +271,6 @@ def make_args(default_config=None):
     parser.add_argument('--val-max-windows', type=int)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
-    config['loss']['matching_mode'] = args.matching_mode
     args.canonical_options = config.get('canonical', {})
     args.geometry_loss_mode = config['loss'].get('geometry_loss_mode', 'solv3r')
     args.frame_sampling = config.get('frame_sampling')
@@ -356,9 +295,8 @@ def initialize_checkpoint(model, args, rank):
                                 if not key.startswith((sah_prefix + 'readout.', sah_prefix + 'prior_encoder.'))}
         ignored = [key for key in checkpoint_model
                    if key.startswith(('refiner.qkv.', 'refiner.cross_projection.', 'refiner.cross_gate',
-                                      'refiner.cross_gates', 'refiner.cross_mlp.'))
-                   or key.startswith('satellite_encoder.position_projection.')
-                   or (model.matching_head is None and key.startswith('matching_head.'))]
+                                      'refiner.cross_gates', 'refiner.cross_mlp.',
+                                      'satellite_encoder.position_projection.'))]
         for key in ignored:
             del checkpoint_model[key]
         if ignored and rank == 0:
@@ -372,7 +310,6 @@ def initialize_checkpoint(model, args, rank):
         allowed_missing = set()
         if sah_changed:
             allowed_missing.update(sah_new)
-        allowed_missing.update(key for key in model.state_dict() if key.startswith('matching_head.'))
         if 'refiner.satellite_cross_gate' not in checkpoint_model:
             allowed_missing.update(key for key in model.state_dict() if key.startswith(
                 ('refiner.satellite_cross', 'refiner.uav_cross')))
@@ -399,8 +336,6 @@ def build_optimizer(model, criterion, args):
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
     ]
-    if model.matching_head is not None:
-        groups.append({'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'})
     gates = [model.refiner.satellite_cross_gate, model.refiner.uav_cross_gate]
     groups.append({'params': gates, 'lr': 1e-4, 'weight_decay': 0., 'name': 'cross_scalar_gates'})
     for group in groups:

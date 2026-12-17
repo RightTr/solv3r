@@ -16,9 +16,9 @@ from torch.utils.data.distributed import DistributedSampler
 from .validation import (se3_xy_trajectory_error, trajectory_metrics,
                          validation_rollout, geometry_metrics, alignment_metrics,
                          average_metrics, DEFAULT_ADAPTIVE)
-from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs, prepare_matching,
+from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs,
                             TrainingStep, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
-                            configure_alignment, make_args, initialize_checkpoint, build_optimizer)
+                            configure_trainable, make_args, initialize_checkpoint, build_optimizer)
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
@@ -50,7 +50,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
                                          'loss': config['loss'],
-                                         'satellite_trainable': config.get('satellite_trainable', {})}, indent=2))
+                                         'trainable': 'all_except_dino_and_geometry_decoder'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     crop_options = config.get('satellite_crop', {})
@@ -67,11 +67,10 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     val_loader_options = {**loader_options, 'persistent_workers': False}
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **val_loader_options)
     model_config = config.get('model', {})
-    model = Terra3RNetwork(**{**model_config, 'matching_mode': args.matching_mode})
+    model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
     initialize_checkpoint(model, args, rank)
-    configure_alignment(model, args.freeze_uav,
-                        config.get('satellite_trainable'), args.train_all_except_dino, args.freeze_decoder, args.train_solver)
+    configure_trainable(model)
     if configure_extra is not None:
         configure_extra(model, config)
     model = model.to(device).train()
@@ -168,7 +167,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    **getattr(step_module, 'rollout_info', {}),
                    'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
                    'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
-                   'matching_mode': args.matching_mode,
                    'frame_sampling_metrics': [item.get('frame_sampling_metrics', {}) for item in samples],
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
@@ -197,14 +195,13 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                     val = move(val, device)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         val_calls = args.solver_calls
-                        labels = prepare_matching(model, val, criterion) if criterion.lambda_matching else None
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
                             return {**{key: float(value) for key, value in losses.items()},
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
                         values_by_call, _, _ = validation_rollout(
-                            model, val, eval_calls, adaptive_options, ablation_metrics, labels,
+                            model, val, eval_calls, adaptive_options, ablation_metrics,
                             uav_inputs, baseline_call=val_calls)
                         for call in eval_calls:
                             records[call].append(values_by_call[call])

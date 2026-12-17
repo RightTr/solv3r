@@ -13,7 +13,6 @@ from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
-from .matching_head import SatelliteMatchingHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -45,10 +44,8 @@ class Terra3RNetwork(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8,
-                 matching_mode="bce", matching_dim=256, matching_temperature=.1):
+                 head_heads=6, decode_chunk_size=8):
         super().__init__()
-        self.matching_mode = matching_mode
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
@@ -78,8 +75,6 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates)
-        self.matching_head = (SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
-                              if matching_mode == 'direct' else None)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -102,7 +97,7 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16, matching=None,
+    def solve(self, x0, pos, satellite, calls=16,
               initial_z=None, satellite_spatial=None, satellite_mask=None,
               alignment_init=None, previous_view=None, return_satellite_state=False):
         """Solve recurrent UAV states against a fixed satellite-map query.
@@ -117,14 +112,14 @@ class Terra3RNetwork(nn.Module):
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         z, sat = self.solve_iterations(x0, pos, sat, sat_pos, satellite_mask, calls=calls,
                                        initial_z=initial_z, satellite0=sat0)
-        geo = self.satellite_readout(z, sat, sat0, sat_pos, (grid_h, grid_w), matching,
+        geo = self.satellite_readout(z, sat, sat0, sat_pos, (grid_h, grid_w),
                                      satellite_mask, alignment_init=alignment_init, previous_view=previous_view,
                                      return_satellite_state=return_satellite_state)
         return z, geo
 
-    def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, matching=None, satellite_mask=None,
+    def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, satellite_mask=None,
                          alignment_init=None, previous_view=None, return_satellite_state=False):
-        """Read alignment and optional dense outputs from an existing solver state."""
+        """Read alignment and optional recurrent state from an existing solver state."""
         grid_h, grid_w = grid_hw
         phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask,
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
@@ -135,16 +130,7 @@ class Terra3RNetwork(nn.Module):
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
-        if matching is not None:
-            geo['matching'] = self.matching_output(z[:, self.patch_start_idx:], sat[:, 1:], matching)
         return geo
-
-    def matching_output(self, uav_tokens, satellite_tokens, matching):
-        output = {**matching, 'uav_tokens': uav_tokens, 'satellite_tokens': satellite_tokens}
-        if self.matching_head is not None and matching['labels'] is not None:
-            output['output_logits'], output['output_logits_u2s'] = self.matching_head(
-                uav_tokens, satellite_tokens, matching['labels'])
-        return output
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""
@@ -154,8 +140,8 @@ class Terra3RNetwork(nn.Module):
                     satellite_mask=None, metrics=None):
         """One shared solver call for offline, training, and full-window streaming.
 
-        Satellite tokens are a fixed map query on every call.  They read the
-        current UAV Frame state; only the UAV solver state is recurrent.
+        Satellite tokens use a fixed map query on every call while their state
+        and the UAV state both recur across calls.
         """
         block = self.block
         batch, views, patches, dim = z.shape
