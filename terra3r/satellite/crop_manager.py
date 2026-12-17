@@ -60,7 +60,7 @@ class SatelliteCropManager:
     """Sample rotated crops once from a global DOP, without repeated resampling."""
     def __init__(self, dop_image, pixel_to_global, *, patch_size=14,
                  output_gsd=None, expansion_ratio=1.3, padding_m=10.,
-                 use_valid_mask=True):
+                 use_valid_mask=True, max_side=None):
         image = torch.as_tensor(dop_image)
         if image.ndim != 3 or image.shape[0] != 3:
             raise ValueError('dop_image must be [3, H, W] RGB')
@@ -81,6 +81,9 @@ class SatelliteCropManager:
         if self.output_gsd <= 0:
             raise ValueError('output_gsd must be positive')
         self.use_valid_mask = bool(use_valid_mask)
+        self.max_side = None if max_side is None else (int(max_side) // self.patch_size) * self.patch_size
+        if self.max_side is not None and self.max_side < self.patch_size:
+            raise ValueError('max_side must fit at least one patch')
         self._next_crop_id = 0
 
     @staticmethod
@@ -109,6 +112,12 @@ class SatelliteCropManager:
             raise ValueError('gsd must be positive')
         width = max(self.patch_size, math.ceil(size_x / gsd / self.patch_size) * self.patch_size)
         height = max(self.patch_size, math.ceil(size_y / gsd / self.patch_size) * self.patch_size)
+        if self.max_side is not None and max(width, height) > self.max_side:
+            # Preserve the full noisy-prior footprint; lower its output
+            # resolution instead of clipping geometry with a GT-safe box.
+            gsd *= max(width, height) / self.max_side
+            width = max(self.patch_size, math.ceil(size_x / gsd / self.patch_size) * self.patch_size)
+            height = max(self.patch_size, math.ceil(size_y / gsd / self.patch_size) * self.patch_size)
         p2g = self._pixel_to_global(center_xy, heading_rad, gsd, height, width)
         g2p = torch.linalg.inv(p2g)
         yy, xx = torch.meshgrid(torch.arange(height, device=self.image.device, dtype=torch.float32),

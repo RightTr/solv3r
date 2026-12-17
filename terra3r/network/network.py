@@ -106,7 +106,7 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     def solve(self, x0, pos, satellite, calls=16, matching=None,
-              initial_z=None, satellite_spatial=None, satellite_mask=None, alignment_prior=None,
+              initial_z=None, satellite_spatial=None, satellite_mask=None,
               return_satellite_state=False):
         """Solve recurrent UAV states against a fixed satellite-map query.
 
@@ -121,17 +121,15 @@ class Terra3RNetwork(nn.Module):
         z, sat = self.solve_iterations(x0, pos, sat, sat_pos, satellite_mask, calls=calls,
                                        initial_z=initial_z, satellite0=sat0)
         geo = self.satellite_readout(z, sat, sat0, sat_pos, (grid_h, grid_w), matching,
-                                     satellite_mask, alignment_prior,
-                                     return_satellite_state)
+                                     satellite_mask, return_satellite_state=return_satellite_state)
         return z, geo
 
     def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, matching=None, satellite_mask=None,
-                         alignment_prior=None, return_satellite_state=False):
+                         return_satellite_state=False):
         """Read alignment and optional dense outputs from an existing solver state."""
         grid_h, grid_w = grid_hw
         phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask, camera_tokens=z[:, 0][None],
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
-                                                    alignment_prior=alignment_prior,
                                                     return_steps=True)
         geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0]}
         if return_satellite_state:

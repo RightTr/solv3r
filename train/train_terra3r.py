@@ -53,8 +53,10 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                                          'satellite_trainable': config.get('satellite_trainable', {})}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
+    crop_options = config.get('satellite_crop', {})
     val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
+                           crop_seed=args.seed, **crop_options,
                            )
     if args.val_max_windows is not None:
         count = min(len(val_set), args.val_max_windows)
@@ -104,7 +106,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches,
                            satellite_resize_range=args.satellite_resize_range,
-                           frame_sampling=config.get('frame_sampling'))
+                           frame_sampling=config.get('frame_sampling'), **crop_options)
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
     batch_sampler = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
                                             args.frames, args.seed + rank)

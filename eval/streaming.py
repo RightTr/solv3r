@@ -74,7 +74,7 @@ class TerraStreamingAlignment:
                  memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=True,
                  refresh_check=4, refresh_tau=.02, canonical_options=None,
                  crop_manager=None, initial_crop=None, crop_policy=None,
-                 alignment_prior=None, carry_alignment_state=True):
+                 carry_alignment_state=True):
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
         if initial_crop is not None:
@@ -92,8 +92,6 @@ class TerraStreamingAlignment:
         self.canonical_options = canonical_options or {}
         self.crop_manager, self.crop_policy = crop_manager, crop_policy
         self.active_crop = initial_crop
-        self.alignment_prior = None if alignment_prior is None else torch.as_tensor(
-            alignment_prior, device=satellite_image.device, dtype=torch.float32).detach().clone()
         self.carry_alignment_state = bool(carry_alignment_state)
         self.state = None
         self.last_id = None
@@ -190,8 +188,7 @@ class TerraStreamingAlignment:
         features = self._encode_active_crop()
         satellite = self.model.encode_satellite(self.satellite_image[None], features=features)
         z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls,
-                                  satellite_mask=self._active_satellite_mask(satellite['grid_size']),
-                                  alignment_prior=self.alignment_prior)
+                                  satellite_mask=self._active_satellite_mask(satellite['grid_size']))
         output = self.model.decode(z, *self.hw, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
         if not bool(canonical['scale_valid']) or not bool(torch.isfinite(canonical['scale'])):
@@ -252,8 +249,7 @@ class TerraStreamingAlignment:
         # frozen-K/V path applied a different operator from offline training.
         satellite = model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
         z, geo = model.solve(x, pos, satellite, calls=self.calls, initial_z=z,
-                             satellite_mask=self._active_satellite_mask(satellite['grid_size']),
-                             alignment_prior=state.alignment_state if self.carry_alignment_state else None)
+                             satellite_mask=self._active_satellite_mask(satellite['grid_size']))
         if refresh:
             anchor_output = model.decode(z[:1], *self.hw, pos[:1])
             current_pose = pose_enc_to_extri_intri(anchor_output['pose_enc'].float())[0][0]

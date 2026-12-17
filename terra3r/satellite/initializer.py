@@ -24,7 +24,6 @@ class InitializationResult:
     crop: SatelliteCrop | None
     source: str
     confidence: float | None = None
-    alignment_prior: torch.Tensor | None = None
     noisy_prior: InitialPosePrior | None = None
 
 
@@ -68,10 +67,5 @@ class PriorAssistedInitializer:
         pose[:3, 3] = torch.stack((xy[0], xy[1], xy.new_tensor(self.ground_z + agl)))
         crop = self.manager.crop_from_pose(pose, prior.intrinsics, image_hw, self.ground_z, heading_rad=heading,
                                            extra_padding_m=self.initial_padding_m)
-        # The first canonical camera centre is the vertical origin.  It maps to
-        # the noisy global prior in the local crop, while scale remains the
-        # conservative learned/default SAH scale.
-        translation = crop.global_to_pixels(xy)
-        alignment_prior = xy.new_tensor((0., 0., 1., 1., 0., math.log(256.), translation[0], translation[1]))
         noisy = InitialPosePrior(xy, heading, roll, pitch, agl, prior.intrinsics)
-        return InitializationResult(True, crop, 'prior_assisted', None, alignment_prior, noisy)
+        return InitializationResult(True, crop, 'prior_assisted', None, noisy)

@@ -43,20 +43,13 @@ class SatelliteAlignmentHead(nn.Module):
             self.final_gates.copy_(satellite_gates)
 
     def forward(self, satellite_tokens, satellite_pos, satellite_mask=None, camera_tokens=None,
-                satellite_hw=None, alignment_prior=None, return_steps=False):
+                satellite_hw=None, return_steps=False):
         mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
         hw = torch.as_tensor(satellite_hw, device=view.device, dtype=torch.float32).reshape(-1, 2)
         steps = []
-        if alignment_prior is None:
-            base = self.phi0.expand(view.shape[0], -1).clone()
-            base[:, 6:8] = hw.flip(-1) / 2.
-        else:
-            base = torch.as_tensor(alignment_prior, device=view.device, dtype=torch.float32).reshape(-1, 8)
-            if len(base) == 1 and len(view) != 1:
-                base = base.expand(len(view), -1)
-            if len(base) != len(view):
-                raise ValueError('alignment_prior batch size must match satellite tokens')
+        base = self.phi0.expand(view.shape[0], -1).clone()
+        base[:, 6:8] = hw.flip(-1) / 2.
         if self.mode == 'refine4':
             raw = base
             for _ in range(self.steps):

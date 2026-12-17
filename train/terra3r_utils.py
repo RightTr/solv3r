@@ -208,7 +208,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
                  rank_rng=rank_rng, best_score=best_score,
                  sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
                  sah_refine_initialization='crop_center_v1',
-                 sah_single_initialization='fixed_pixel_scale_v1')
+                 sah_single_initialization='direct_single_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -229,8 +229,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
     if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
         raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
-    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'fixed_pixel_scale_v1':
-        raise ValueError('Single SAH initialization changed; use --init-checkpoint to start a new run')
+    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'direct_single_v1':
+        raise ValueError('Single SAH architecture changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
     if old_args.get('matching_mode', 'bce') != args.matching_mode:
         raise ValueError('Resume requires the same matching mode; use --init-checkpoint')
@@ -242,8 +242,6 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same RDD settings; use --init-checkpoint')
     if old_args.get('solver_dynamics') != args.solver_dynamics:
         raise ValueError('Resume requires the same solver dynamics settings; use --init-checkpoint')
-    if old_args.get('use_alignment_prior', False):
-        raise ValueError('Cannot resume training with the removed alignment prior; use --init-checkpoint')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -298,8 +296,6 @@ def make_args(default_config=None):
     seed_parser.add_argument('--config', default=default_config or str(Path(__file__).parent / 'config' / 'default.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
-    if config.get('train', {}).get('use_alignment_prior', False):
-        raise ValueError('Alignment prior has been removed; remove use_alignment_prior from the config')
     defaults = {**config['paths'], **config['train'], **config['validation']}
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
     parser.add_argument('--split')
@@ -353,14 +349,20 @@ def initialize_checkpoint(model, args, rank):
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
         old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
                    (model.alignment_head.mode == 'single' and
-                    state.get('sah_single_initialization') != 'fixed_pixel_scale_v1'))
-        fresh_sah = ({key: value.clone() for key, value in model.alignment_head.state_dict().items()
-                      if key == 'phi0' or key.startswith('readout.') } if old_sah else None)
+                    state.get('sah_single_initialization') != 'direct_single_v1'))
         injection = model.uav_satellite_injection
         injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
                           if injection is not None and not any(
                               key.startswith('uav_satellite_injection.') for key in state['model']) else None)
         checkpoint_model = dict(state['model'])
+        sah_prefix = 'alignment_head.'
+        sah_new = {sah_prefix + key: value for key, value in model.alignment_head.state_dict().items()
+                   if key.startswith('readout.')}
+        sah_changed = old_sah or any(key not in checkpoint_model or checkpoint_model[key].shape != value.shape
+                                     for key, value in sah_new.items())
+        if sah_changed:
+            checkpoint_model = {key: value for key, value in checkpoint_model.items()
+                                if not key.startswith((sah_prefix + 'readout.', sah_prefix + 'prior_encoder.'))}
         ignored = [key for key in checkpoint_model
                    if key == 'refiner.cross_gates' or key.startswith('refiner.cross_mlp.')
                    or key.startswith('satellite_encoder.position_projection.')
@@ -385,6 +387,8 @@ def initialize_checkpoint(model, args, rank):
         allowed = 'alignment_head.refiner.'
         expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
         allowed_missing = expected_refiner
+        if sah_changed:
+            allowed_missing.update(sah_new)
         allowed_missing.update(key for key in model.state_dict() if key.startswith('matching_head.'))
         if 'refiner.cross_gate' not in checkpoint_model:
             allowed_missing.add('refiner.cross_gate')
@@ -392,10 +396,9 @@ def initialize_checkpoint(model, args, rank):
             allowed_missing.update('uav_satellite_injection.' + key for key in injection.state_dict())
         if unexpected or (missing and not set(missing) <= allowed_missing):
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={unexpected}')
-        if fresh_sah is not None:
-            model.alignment_head.load_state_dict(fresh_sah, strict=False)
+        if sah_changed:
             if rank == 0:
-                print('Initialized new pixel-scale SAH readout; retained the remaining checkpoint weights.', flush=True)
+                print('Initialized direct Single SAH readout; retained the remaining checkpoint weights.', flush=True)
         if injection_init is not None:
             injection.load_state_dict(injection_init)
 

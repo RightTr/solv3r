@@ -1,4 +1,5 @@
-"""MovingDrone windows and their satellite crops for Terra3R."""
+"""Independent MovingDrone windows with noisy-prior local DOP crops."""
+from collections import OrderedDict
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -6,7 +7,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from .movingdrone import MovingDroneDataset
-from terra3r.satellite import SatelliteCropManager
+from terra3r.satellite import SatelliteCropManager, PriorAssistedInitializer, InitialPosePrior
 
 
 def target_points(targets):
@@ -32,46 +33,67 @@ def target_points(targets):
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
-                 satellite_resize_range=(1., 1.), frame_sampling=None):
+                 satellite_resize_range=(1., 1.), frame_sampling=None,
+                 full_dop_cache_size=2, xy_noise_std_m=10., heading_noise_std_deg=10.,
+                 agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
+                 crop_seed=None):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
                                           satellite_crop_jitter_patches=crop_jitter_patches,
                                           frame_sampling=frame_sampling)
         self.satellite_resize_range = satellite_resize_range
+        self.crop_max_side = int(crop_max_side)
+        self.full_dop_cache_size = int(full_dop_cache_size)
+        self.xy_noise_std_m = float(xy_noise_std_m)
+        self.heading_noise_std_deg = float(heading_noise_std_deg)
+        self.agl_relative_noise_std = float(agl_relative_noise_std)
+        self.crop_expansion_ratio = float(crop_expansion_ratio)
+        self.crop_padding_m = float(crop_padding_m)
+        self.crop_seed = None if crop_seed is None else int(crop_seed)
+        self._dop_cache = OrderedDict()
 
     def __len__(self):
         return len(self.dataset)
 
+    def _full_dop(self, path):
+        """Read a full RGB DOP once per worker; never pre-crop from GT geometry."""
+        cached = self._dop_cache.pop(path, None)
+        if cached is None:
+            with Image.open(path) as image:
+                cached = torch.from_numpy(np.array(image.convert('RGB'), copy=True)).permute(2, 0, 1).float() / 255
+        self._dop_cache[path] = cached
+        while len(self._dop_cache) > self.full_dop_cache_size:
+            self._dop_cache.popitem(last=False)
+        return cached
+
     def __getitem__(self, index):
         sample = self.dataset[index]
-        left, top, right, bottom = sample['satellite_crop_box'].tolist()
-        with Image.open(sample['satellite_dop_path']) as image:
-            crop_image = image.crop((left, top, right, bottom)).convert('RGB')
-            source_h, source_w = crop_image.height, crop_image.width
-            source = torch.from_numpy(np.array(crop_image, copy=True)).permute(2, 0, 1).float() / 255
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
         h, w = sample['satellite_dop_size_hw'].tolist()
         dx, dy = (xmax - xmin) / (w - 1), (ymax - ymin) / (h - 1)
         low, high = self.satellite_resize_range
         factor = low + (high - low) * torch.rand(()).item() if low != high else low
         gsd = ((dx + dy) / 2) / factor
-        sample['satellite_gsd'] = torch.tensor(gsd, dtype=torch.float32)
-        max_pixels = self.dataset.satellite_crop_max_side // 14 * 14
-        # The local source is deliberately bounded by the GT-safe crop box;
-        # rotated output corners outside it become invalid satellite patches.
-        pixel_to_global = torch.tensor(((dx, 0., xmin + left * dx),
-                                        (0., -dy, ymax - top * dy),
+        source = self._full_dop(sample['satellite_dop_path'])
+        pixel_to_global = torch.tensor(((dx, 0., xmin),
+                                        (0., -dy, ymax),
                                         (0., 0., 1.)), dtype=torch.float32)
-        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd)
-        center_pixels = torch.tensor(((source_w - 1) / 2, (source_h - 1) / 2))
-        center_xy = manager.pixel_to_global @ torch.tensor((center_pixels[0], center_pixels[1], 1.))
-        # Align the crop to the first camera's horizontal heading.  Its metric
-        # dimensions are capped before sampling, so every emitted side remains
-        # patch-aligned and no larger than the configured satellite maximum.
-        heading = torch.atan2(sample['absolute_poses'][0, 1, 0], sample['absolute_poses'][0, 0, 0])
-        size_m = (min(source_w * dx, max_pixels * gsd), min(source_h * dy, max_pixels * gsd))
-        crop = manager.crop(center_xy[:2], heading, size_m, gsd=gsd)
+        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd,
+                                       expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
+                                       max_side=self.crop_max_side)
+        pose = sample['absolute_poses'][0]
+        heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
+        prior = InitialPosePrior(pose[:2, 3], heading, 0., 0., max(float(pose[2, 3]), 1e-3), sample['K'][0])
+        sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(index)
+        initializer = PriorAssistedInitializer(
+            manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m,
+            heading_noise_std_deg=self.heading_noise_std_deg,
+            agl_relative_noise_std=self.agl_relative_noise_std)
+        crop = initializer.initialize(prior, self.dataset.image_size).crop
+        if crop is None:
+            raise RuntimeError('Noisy-prior crop initialization failed')
+        sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite'] = crop.image
         sample['satellite_crop'] = crop
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))

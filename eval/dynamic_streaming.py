@@ -67,7 +67,6 @@ def build_dynamic_streaming(model, dop_image, pixel_to_global, config, *, image_
     solver = TerraStreamingAlignment(
         model, crop.image, crop.gsd, anchors=streaming_kwargs.pop('anchors', 6),
         crop_manager=manager, initial_crop=crop, crop_policy=policy,
-        alignment_prior=result.alignment_prior,
         carry_alignment_state=satellite.get('alignment', {}).get('carry_alignment_state', True),
         **streaming_kwargs)
     return solver, result
