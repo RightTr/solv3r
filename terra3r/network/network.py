@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock, SatelliteMatchingBlock, UAVSatelliteInjection
+from .block import SolverBlock, SatelliteMatchingBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
@@ -46,7 +46,6 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8,
-                 uav_satellite_injection=True, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2,
                  matching_mode="bce", matching_dim=256, matching_temperature=.1):
         super().__init__()
         self.matching_mode = matching_mode
@@ -62,7 +61,6 @@ class Terra3RNetwork(nn.Module):
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
         self.refiner = SatelliteMatchingBlock(self.block)
-        self.uav_satellite_injection = UAVSatelliteInjection(embed_dim, heads=num_heads) if uav_satellite_injection else None
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -79,8 +77,7 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
-                                                     self.refiner.satellite_gates, sah_mode,
-                                                     sah_refine_steps, sah_refine_depth, num_heads)
+                                                     self.refiner.satellite_gates)
         self.matching_head = (SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
                               if matching_mode == 'direct' else None)
 
@@ -129,7 +126,7 @@ class Terra3RNetwork(nn.Module):
                          alignment_init=None, previous_view=None, return_satellite_state=False):
         """Read alignment and optional dense outputs from an existing solver state."""
         grid_h, grid_w = grid_hw
-        phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask, camera_tokens=z[:, 0][None],
+        phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask,
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
                                                     alignment_init=alignment_init, previous_view=previous_view,
                                                     return_steps=True)
@@ -153,7 +150,8 @@ class Terra3RNetwork(nn.Module):
         """Run the original solver without a satellite state."""
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
-    def solver_step(self, z, x0, pos, satellite0=None, satellite_pos=None, satellite_mask=None, metrics=None):
+    def solver_step(self, z, x0, pos, satellite0=None, satellite_state=None, satellite_pos=None,
+                    satellite_mask=None, metrics=None):
         """One shared solver call for offline, training, and full-window streaming.
 
         Satellite tokens are a fixed map query on every call.  They read the
@@ -165,9 +163,9 @@ class Terra3RNetwork(nn.Module):
         frame = frame.reshape(batch, views, patches, dim)
         satellite = None
         if satellite0 is not None:
-            satellite = self.refiner(block, frame, satellite0, satellite_pos, satellite_mask, metrics=metrics)
-            if self.uav_satellite_injection is not None:
-                frame = self.uav_satellite_injection(frame, satellite, satellite_mask, metrics=metrics)
+            satellite, frame = self.refiner(
+                block, frame, satellite0, satellite_pos, satellite_state,
+                satellite_mask, metrics=metrics)
         uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
         return block._rescale(uav).reshape(batch, views, patches, dim), satellite
 
@@ -181,18 +179,20 @@ class Terra3RNetwork(nn.Module):
         batch, views, patches, dim = z.shape
         if satellite0 is None:
             satellite0 = satellite
+        satellite_state = satellite
         for step in range(calls):
             metrics = {} if satellite0 is not None and cross_metrics is not None else None
-            z, satellite = self.solver_step(z, x0, pos, satellite0, satellite_pos, satellite_mask, metrics)
+            z, satellite_state = self.solver_step(z, x0, pos, satellite0, satellite_state,
+                                                   satellite_pos, satellite_mask, metrics)
+            satellite = satellite_state
             if satellite is not None:
                 if metrics is not None:
                     valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
                     metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
                                                       (valid.sum() * dim)).sqrt().detach()
                     metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
-                    metrics['sat_cross_gate'] = self.refiner.cross_gate.tanh().detach()
-                    if self.uav_satellite_injection is not None:
-                        metrics['uav_cross_gate'] = self.uav_satellite_injection.gate.tanh().detach()
+                    metrics['sat_cross_gate'] = self.refiner.satellite_cross_gate.tanh().detach()
+                    metrics['uav_cross_gate'] = self.refiner.uav_cross_gate.tanh().detach()
                     cross_metrics.append(metrics)
         return (z[0] if single else z), satellite
 

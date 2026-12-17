@@ -310,10 +310,8 @@ def main():
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     if checkpoint.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('This checkpoint uses the old SAH coordinate units; initialize pixel-scale SAH and fine-tune first')
-    if model.alignment_head.mode == 'single' and checkpoint.get('sah_single_initialization') != 'initial_correction_view_v1':
+    if checkpoint.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Checkpoint uses a different Single SAH; reinitialize and train first')
-    if model.alignment_head.mode == 'refine4' and checkpoint.get('sah_refine_initialization') != 'crop_center_v1':
-        raise ValueError('Checkpoint uses the previous refine4 initialization; initialize and train the new model first')
     model.load_state_dict(checkpoint['model'], strict=True)
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size

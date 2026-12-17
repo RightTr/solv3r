@@ -23,61 +23,18 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates, pos=None, mask=None, attn_fn=None):
+    def forward(self, x, gates, pos=None, mask=None, context=None, query=None):
         norm = self.norm1(x)
-        h = self.ls1(self.attn(norm, pos=pos, mask=mask) if attn_fn is None else attn_fn(norm))
+        if context is None:
+            attention = self.attn(norm, pos=pos, mask=mask)
+        else:
+            query = norm if query is None else self.norm1(query)
+            attention = self.attn(query, context=self.norm1(context), mask=mask)
+        h = self.ls1(attention)
         x = x + gates[0] * h
         x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
         return gates[2] * x
 
-
-class UAVSatelliteInjection(nn.Module):
-    """Gated update of all UAV tokens from satellite view and spatial tokens."""
-    def __init__(self, dim, heads=12):
-        super().__init__()
-        hidden = dim
-        self.heads = heads
-        self.query_norm = nn.LayerNorm(dim)
-        self.satellite_norm = nn.LayerNorm(dim)
-        self.query = nn.Linear(dim, hidden)
-        self.key_value = nn.Linear(dim, 2 * hidden)
-        self.projection = nn.Linear(hidden, dim)
-        self.output_norm = nn.LayerNorm(dim)
-        self.gate = nn.Parameter(torch.zeros(()))
-
-    def initial_state(self, global_state):
-        """Initialize from Global QKV without sharing parameters."""
-        state = self.state_dict()
-        dim, hidden = self.query.in_features, self.query.out_features
-        for field in ('weight', 'bias'):
-            norm = global_state[f'norm1.{field}']
-            state[f'query_norm.{field}'] = norm
-            state[f'satellite_norm.{field}'] = norm
-            qkv = global_state[f'attn.qkv.{field}']
-            state[f'query.{field}'] = qkv[:hidden]
-            state[f'key_value.{field}'] = torch.cat((qkv[dim:dim + hidden], qkv[2 * dim:2 * dim + hidden]))
-        state['projection.weight'] = global_state['attn.proj.weight'][:, :hidden]
-        state['projection.bias'] = global_state['attn.proj.bias']
-        return state
-
-    def initialize_from(self, global_block):
-        self.load_state_dict(self.initial_state(global_block.state_dict()))
-
-    def forward(self, z, satellite, satellite_mask=None, metrics=None):
-        batch, views, patches, dim = z.shape
-        q = self.query(self.query_norm(z)).reshape(batch, -1, self.heads, self.query.out_features // self.heads)
-        kv = self.key_value(self.satellite_norm(satellite))
-        kv = kv.reshape(batch, -1, 2, self.heads, self.query.out_features // self.heads)
-        q = q.transpose(1, 2)
-        k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
-        mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.)
-        h = h.transpose(1, 2).reshape(batch, views, patches, -1)
-        delta = self.output_norm(self.projection(h))
-        update = self.gate.tanh().to(z.dtype) * delta
-        if metrics is not None:
-            metrics['uav_cross_update_ratio'] = (update.float().norm() / z.float().norm().clamp_min(1e-8)).detach()
-        return z + update
 
 class SolverBlock(nn.Module):
     """z (S, P, C) states, x0 (S, P, C) encodings, pos (S, P, 2) RoPE positions -> the states after one call.
@@ -114,47 +71,50 @@ class SatelliteMatchingBlock(nn.Module):
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
-        self.qkv = deepcopy(block.global_attn.attn.qkv)
-        self.cross_projection = deepcopy(block.global_attn.attn.proj)
-        self.cross_gate = nn.Parameter(torch.tensor(0.1))
+        self.satellite_cross = deepcopy(block.global_attn).requires_grad_(True)
+        self.uav_cross = deepcopy(block.global_attn).requires_grad_(True)
+        self.satellite_cross_gates = nn.Parameter(block.g_global.detach().clone())
+        self.uav_cross_gates = nn.Parameter(block.g_global.detach().clone())
+        self.satellite_cross_gate = nn.Parameter(torch.tensor(0.1))
+        self.uav_cross_gate = nn.Parameter(torch.zeros(()))
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
-        self.qkv.load_state_dict(block.global_attn.attn.qkv.state_dict())
-        self.cross_projection.load_state_dict(block.global_attn.attn.proj.state_dict())
+        self.satellite_cross.load_state_dict(block.global_attn.state_dict())
+        self.uav_cross.load_state_dict(block.global_attn.state_dict())
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
+            self.satellite_cross_gates.copy_(block.g_global)
+            self.uav_cross_gates.copy_(block.g_global)
 
-    def forward(self, block, uav_frame, satellite0, satellite_pos, satellite_mask=None, metrics=None):
-        """Construct a fresh satellite state; it never carries over a prior call."""
+    def forward(self, block, uav_frame, satellite0, satellite_pos, satellite_state=None,
+                satellite_mask=None, metrics=None):
+        """Recurrent satellite update with a fixed-map query."""
         dim = uav_frame.shape[-1]
         batch = satellite0.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        sat_input = satellite0 + self.satellite_inj(block.inj_norm(satellite0))
+        previous = satellite0 if satellite_state is None else satellite_state
+        sat_input = previous + self.satellite_inj(block.inj_norm(satellite0))
         sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
-        global_block = block.global_attn
-        attn = global_block.attn
-        heads, head_dim = attn.num_heads, attn.head_dim
-        sat_norm = global_block.norm1(sat)
-        uav_norm = global_block.norm1(uav)
-        sat_qkv = self.qkv(sat_norm).reshape(batch, -1, 3, heads, head_dim)
-        sat_q = sat_qkv[:, :, 0]
-        uav_kv = self.qkv(uav_norm).reshape(batch, -1, 3, heads, head_dim)[:, :, 1:]
-        q = attn.q_norm(sat_q.transpose(1, 2))
-        k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
-        v = uav_kv[:, :, 1].transpose(1, 2)
-        h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
-        h = self.cross_projection(h.transpose(1, 2).reshape(batch, -1, dim))
-        update = self.cross_gate.tanh().to(sat.dtype) * h
+        # Keep correspondence queries anchored in the original DOP features,
+        # while the residual/MLP path carries the dynamic satellite state.
+        crossed = self.satellite_cross(sat, self.satellite_cross_gates, context=uav, query=satellite0)
+        update = self.satellite_cross_gate.tanh().to(sat.dtype) * (crossed - sat)
         if metrics is not None:
             valid = satellite_mask[..., None] if satellite_mask is not None else 1
             metrics['sat_cross_update_ratio'] = ((update.float() * valid).norm() /
                                                   (sat.float() * valid).norm().clamp_min(1e-8)).detach()
         sat = sat + update
         if satellite_mask is None:
-            return block._rescale(sat)
-        rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)
-        rms = (rms / (satellite_mask.sum(1)[:, None, None] * dim)).clamp_min(1e-12).sqrt()
-        return sat * (block.target_rms[3] / rms).to(sat.dtype)
+            sat = block._rescale(sat)
+        else:
+            rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)
+            rms = (rms / (satellite_mask.sum(1)[:, None, None] * dim)).clamp_min(1e-12).sqrt()
+            sat = sat * (block.target_rms[3] / rms).to(sat.dtype)
+        uav_crossed = self.uav_cross(uav, self.uav_cross_gates, context=sat, mask=attention_mask)
+        uav_update = self.uav_cross_gate.tanh().to(uav.dtype) * (uav_crossed - uav)
+        if metrics is not None:
+            metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
+        return sat, (uav + uav_update).reshape_as(uav_frame)

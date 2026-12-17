@@ -17,7 +17,7 @@ class Terra3RLoss(nn.Module):
                  matching_negative_radius_m=10., matching_mode="bce", matching_negative_margin_patches=3,
                  matching_s2u_weight=.5, matching_u2s_weight=.5, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
-                 geometry_weights=None, geometry_loss_mode="solv3r", sah_supervision="final", sah_refine_decay=0.6):
+                 geometry_weights=None, geometry_loss_mode="solv3r"):
         super().__init__()
         self.lambda_alignment = lambda_alignment
         self.lambda_geometry = lambda_geometry
@@ -37,31 +37,11 @@ class Terra3RLoss(nn.Module):
         self.matching_min_valid_fraction = matching_min_valid_fraction
         self.alignment_weights = alignment_weights
         self.canonical_options = canonical_options
-        self.sah_supervision = sah_supervision
-        self.sah_refine_decay = sah_refine_decay
 
     def forward(self, outputs, targets):
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(self.canonical_options or {}))
-        phi_steps = outputs['geo_state'].get('phi_steps')
-        step_metrics = {}
-        if self.sah_supervision == 'all' and phi_steps is not None and len(phi_steps) > 1:
-            alignments = []
-            for i, phi in enumerate(phi_steps):
-                step_output = {**outputs, 'geo_state': {**outputs['geo_state'], 'phi': phi}}
-                result = satellite_loss(step_output, targets, self.alignment_weights,
-                                        canonical_options=self.canonical_options, canonical=canonical)
-                alignments.append(result)
-                step_metrics.update({f'sah_step{i + 1}_camera': result['sat_camera_xy'].detach(),
-                                     f'sah_step{i + 1}_point': result['sat_point_xy'].detach(),
-                                     f'sah_step{i + 1}_point_3d': result['sat_point_3d'].detach(),
-                                     f'sah_step{i + 1}_scale': phi[5].detach().exp()})
-            weights = phi_steps.new_tensor([self.sah_refine_decay ** (len(phi_steps) - 1 - i)
-                                            for i in range(len(phi_steps))])
-            alignment = dict(alignments[-1])
-            alignment['sat_total'] = sum(w * item['sat_total'] for w, item in zip(weights, alignments)) / weights.sum()
-        else:
-            alignment = satellite_loss(outputs, targets, self.alignment_weights,
-                                       canonical_options=self.canonical_options, canonical=canonical)
+        alignment = satellite_loss(outputs, targets, self.alignment_weights,
+                                   canonical_options=self.canonical_options, canonical=canonical)
         with torch.no_grad() if self.monitor_geometry else nullcontext():
             geometry = self.geometry_loss(outputs, targets, canonical=canonical,
                                           canonical_options=self.canonical_options, **self.geometry_weights)
@@ -75,4 +55,4 @@ class Terra3RLoss(nn.Module):
             else:
                 metrics = self.matching_loss(matching, outputs['geo_state']['phi'])
             total = total + self.lambda_matching * metrics['match_loss']
-        return {'total': total, **geometry, **alignment, **metrics, **step_metrics}
+        return {'total': total, **geometry, **alignment, **metrics}

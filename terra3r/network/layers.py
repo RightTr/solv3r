@@ -22,10 +22,14 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None) -> Tensor:
+        """Self attention, or cross attention when ``context`` provides K/V."""
+        context = x if context is None else context
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
+        M = context.shape[1]
+        q = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)[:, :, 0].transpose(1, 2)
+        kv = self.qkv(context).reshape(B, M, 3, self.num_heads, self.head_dim)
+        k, v = kv[:, :, 1].transpose(1, 2), kv[:, :, 2].transpose(1, 2)
         q, k = self.q_norm(q), self.k_norm(k)
         if self.rope is not None and pos is not None:
             q, k = self.rope(q, pos), self.rope(k, pos)

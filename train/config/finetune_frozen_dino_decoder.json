@@ -1,7 +1,5 @@
 {
-  "model": {
-    "uav_satellite_injection": true
-  },
+  "model": {},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"

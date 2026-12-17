@@ -31,8 +31,6 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
-    if model.uav_satellite_injection is not None:
-        model.uav_satellite_injection.initialize_from(model.block.global_attn)
     model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
@@ -163,7 +161,6 @@ class TrainingStep(torch.nn.Module):
         if any(value is None for value in inits):
             raise ValueError('Initialization-correction SAH requires alignment_init for every training sample')
         phi, view, phi_steps = model.alignment_head(satellite, positions, mask,
-                                                    camera_tokens=z[:, :, 0],
                                                     satellite_hw=[sample['satellite'].shape[-2:] for sample in samples],
                                                     alignment_init=torch.stack(inits),
                                                     return_steps=True)
@@ -216,10 +213,8 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_bidirectional_matching_v1', sah_parameterization='pixel_v1',
+                 architecture='terra_dual_state_full_cross_v1', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
-                 sah_mode=model.alignment_head.mode, sah_refine_steps=model.alignment_head.steps,
-                 sah_refine_initialization='crop_center_v1',
                  sah_single_initialization='initial_correction_view_v1')
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
@@ -232,16 +227,11 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') not in ('terra_bidirectional_token_bce_v1', 'terra_bidirectional_matching_v1'):
+    if state.get('architecture') != 'terra_dual_state_full_cross_v1':
         raise ValueError('Resume requires a compatible bidirectional checkpoint; use --init-checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Old SAH uses normalized coordinates; use --init-checkpoint to reinitialize its pixel readout')
-    if state.get('sah_mode', 'single') != model.alignment_head.mode or (
-            model.alignment_head.mode == 'refine4' and state.get('sah_refine_steps') != model.alignment_head.steps):
-        raise ValueError('Resume requires the same SAH mode and refinement steps; use --init-checkpoint')
-    if model.alignment_head.mode == 'refine4' and state.get('sah_refine_initialization') != 'crop_center_v1':
-        raise ValueError('Old refine4 used Single initialization; use --init-checkpoint for the new architecture')
-    if model.alignment_head.mode == 'single' and state.get('sah_single_initialization') != 'initial_correction_view_v1':
+    if state.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Single SAH architecture changed; use --init-checkpoint to start a new run')
     old_args = state.get('args', {})
     if old_args.get('matching_mode', 'bce') != args.matching_mode:
@@ -268,9 +258,6 @@ def configure_alignment(model, freeze_uav=False,
         model.requires_grad_(True)
         model.encoder.requires_grad_(False)
         model.satellite_encoder.backbone.requires_grad_(False)
-        if model.alignment_head.mode == 'refine4':
-            model.alignment_head.norm.requires_grad_(False)
-            model.alignment_head.readout.requires_grad_(False)
         if freeze_decoder:
             model.ray_head.requires_grad_(False)
             model.depth_head.requires_grad_(False)
@@ -283,20 +270,18 @@ def configure_alignment(model, freeze_uav=False,
     model.alignment_head.requires_grad_(True)
     if model.matching_head is not None:
         model.matching_head.requires_grad_(True)
-    if model.alignment_head.mode == 'refine4':
-        model.alignment_head.norm.requires_grad_(False)
-        model.alignment_head.readout.requires_grad_(False)
-    model.refiner.qkv.requires_grad_(True)
-    if model.uav_satellite_injection is not None:
-        model.uav_satellite_injection.requires_grad_(True)
     modules = {
         'output_projection': model.satellite_encoder.output_projection,
         'view_token': model.satellite_encoder.view_token,
         'frame_attention': model.refiner.satellite_frame,
         'input_injection': model.refiner.satellite_inj,
         'gates': model.refiner.satellite_gates,
-        'cross_output_projection': model.refiner.cross_projection,
-        'cross_gate': model.refiner.cross_gate,
+        'satellite_cross': model.refiner.satellite_cross,
+        'uav_cross': model.refiner.uav_cross,
+        'satellite_cross_gates': model.refiner.satellite_cross_gates,
+        'uav_cross_gates': model.refiner.uav_cross_gates,
+        'satellite_cross_gate': model.refiner.satellite_cross_gate,
+        'uav_cross_gate': model.refiner.uav_cross_gate,
     }
     for name, module in modules.items():
         module.requires_grad_((satellite_trainable or {}).get(name, False))
@@ -319,7 +304,6 @@ def make_args(default_config=None):
     parser.add_argument('--train-all-except-dino', action='store_true')
     parser.add_argument('--freeze-decoder', action='store_true')
     parser.add_argument('--train-solver', action='store_true')
-    parser.add_argument('--injection-lr', type=float, default=2e-5)
     parser.add_argument('--solver-calls', type=int)
     parser.add_argument('--frames', type=int)
     parser.add_argument('--min-frames', type=int)
@@ -360,12 +344,7 @@ def initialize_checkpoint(model, args, rank):
     if args.init_checkpoint:
         state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
         old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
-                   (model.alignment_head.mode == 'single' and
-                    state.get('sah_single_initialization') != 'initial_correction_view_v1'))
-        injection = model.uav_satellite_injection
-        injection_init = ({key: value.clone() for key, value in injection.state_dict().items()}
-                          if injection is not None and not any(
-                              key.startswith('uav_satellite_injection.') for key in state['model']) else None)
+                   state.get('sah_single_initialization') != 'initial_correction_view_v1')
         checkpoint_model = dict(state['model'])
         sah_prefix = 'alignment_head.'
         sah_new = {sah_prefix + key: value for key, value in model.alignment_head.state_dict().items()
@@ -376,43 +355,32 @@ def initialize_checkpoint(model, args, rank):
             checkpoint_model = {key: value for key, value in checkpoint_model.items()
                                 if not key.startswith((sah_prefix + 'readout.', sah_prefix + 'prior_encoder.'))}
         ignored = [key for key in checkpoint_model
-                   if key == 'refiner.cross_gates' or key.startswith('refiner.cross_mlp.')
+                   if key.startswith(('refiner.qkv.', 'refiner.cross_projection.', 'refiner.cross_gate',
+                                      'refiner.cross_gates', 'refiner.cross_mlp.'))
                    or key.startswith('satellite_encoder.position_projection.')
                    or (model.matching_head is None and key.startswith('matching_head.'))]
         for key in ignored:
             del checkpoint_model[key]
-        old_cross = any(key == 'refiner.cross_gates' or key.startswith('refiner.cross_mlp.') for key in ignored)
-        if old_cross and injection is not None and 'uav_satellite_injection.gate' in checkpoint_model:
-            checkpoint_model['uav_satellite_injection.gate'] = injection.gate.detach().clone().zero_()
         if ignored and rank == 0:
             print(f'Ignored obsolete checkpoint parameters: {ignored}', flush=True)
-        if old_cross and injection is not None and rank == 0:
-            print('Reset UAV cross gate to 0 for the old cross architecture', flush=True)
         initialized = []
-        if 'refiner.cross_gate' not in checkpoint_model:
-            initialized.append('refiner.cross_gate=0.1')
-        if injection is not None and not any(k.startswith('uav_satellite_injection.') for k in checkpoint_model):
-            initialized.append('uav_satellite_injection from Solv3R, gate=0')
+        if 'refiner.satellite_cross_gate' not in checkpoint_model:
+            initialized.append('Solv3R-style bidirectional cross blocks')
         if initialized and rank == 0:
             print(f'Initialized new parameters: {initialized}', flush=True)
         missing, unexpected = model.load_state_dict(checkpoint_model, strict=False)
-        allowed = 'alignment_head.refiner.'
-        expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
-        allowed_missing = expected_refiner
+        allowed_missing = set()
         if sah_changed:
             allowed_missing.update(sah_new)
         allowed_missing.update(key for key in model.state_dict() if key.startswith('matching_head.'))
-        if 'refiner.cross_gate' not in checkpoint_model:
-            allowed_missing.add('refiner.cross_gate')
-        if injection_init is not None:
-            allowed_missing.update('uav_satellite_injection.' + key for key in injection.state_dict())
+        if 'refiner.satellite_cross_gate' not in checkpoint_model:
+            allowed_missing.update(key for key in model.state_dict() if key.startswith(
+                ('refiner.satellite_cross', 'refiner.uav_cross')))
         if unexpected or (missing and not set(missing) <= allowed_missing):
             raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={unexpected}')
         if sah_changed:
             if rank == 0:
-                print('Initialized direct Single SAH readout; retained the remaining checkpoint weights.', flush=True)
-        if injection_init is not None:
-            injection.load_state_dict(injection_init)
+                print('Initialized correction SAH readout; retained the remaining checkpoint weights.', flush=True)
 
 
 def build_optimizer(model, criterion, args):
@@ -423,21 +391,17 @@ def build_optimizer(model, criterion, args):
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
-        {'params': list(model.refiner.qkv.parameters()), 'lr': args.qkv_lr, 'name': 'satellite_qkv'},
+        {'params': list(model.refiner.satellite_cross.parameters()) + list(model.refiner.uav_cross.parameters()) +
+                   [model.refiner.satellite_cross_gates, model.refiner.uav_cross_gates],
+         'lr': args.qkv_lr, 'name': 'bidirectional_cross'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
-                   list(model.refiner.cross_projection.parameters()) +
                    list(model.satellite_encoder.parameters()),
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
     ]
     if model.matching_head is not None:
         groups.append({'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'})
-    if model.uav_satellite_injection is not None:
-        groups.append({'params': [p for name, p in model.uav_satellite_injection.named_parameters() if name != 'gate'],
-                       'lr': args.injection_lr, 'name': 'uav_satellite_injection'})
-    gates = [model.refiner.cross_gate]
-    if model.uav_satellite_injection is not None:
-        gates.append(model.uav_satellite_injection.gate)
+    gates = [model.refiner.satellite_cross_gate, model.refiner.uav_cross_gate]
     groups.append({'params': gates, 'lr': 1e-4, 'weight_decay': 0., 'name': 'cross_scalar_gates'})
     for group in groups:
         group['params'] = [p for p in group['params'] if p.requires_grad]

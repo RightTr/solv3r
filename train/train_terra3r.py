@@ -175,9 +175,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
             log.update(se3_xy_trajectory_error(pred, sample))
-            log['sat_cross_gate'] = float(model.refiner.cross_gate.tanh().detach())
-            if model.uav_satellite_injection is not None:
-                log['uav_cross_gate'] = float(model.uav_satellite_injection.gate.tanh().detach())
+            log['sat_cross_gate'] = float(model.refiner.satellite_cross_gate.tanh().detach())
+            log['uav_cross_gate'] = float(model.refiner.uav_cross_gate.tanh().detach())
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")
