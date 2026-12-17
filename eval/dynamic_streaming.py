@@ -16,12 +16,14 @@ def initialize_crop(manager, initialization, *, image_hw, prior=None, retrieval_
     if mode == 'prior_assisted':
         if prior is None:
             return InitializationResult(False, None, mode, None)
-        settings = initialization.get('prior', {})
+        settings = {**initialization.get('prior', {}), **initialization}
         initializer = PriorAssistedInitializer(
             manager, seed=initialization.get('seed', 42),
             xy_noise_std_m=settings.get('xy_noise_std_m', 10.),
             heading_noise_std_deg=settings.get('heading_noise_std_deg', 10.),
             agl_relative_noise_std=settings.get('agl_relative_noise_std', .2),
+            ground_z=settings.get('vertical_origin_z', 0.),
+            initial_padding_m=settings.get('initial_padding_m'),
         )
         return initializer.initialize(prior, image_hw)
     if mode == 'retrieval':
@@ -64,5 +66,8 @@ def build_dynamic_streaming(model, dop_image, pixel_to_global, config, *, image_
     crop = result.crop
     solver = TerraStreamingAlignment(
         model, crop.image, crop.gsd, anchors=streaming_kwargs.pop('anchors', 6),
-        crop_manager=manager, initial_crop=crop, crop_policy=policy, **streaming_kwargs)
+        crop_manager=manager, initial_crop=crop, crop_policy=policy,
+        alignment_prior=result.alignment_prior,
+        carry_alignment_state=satellite.get('alignment', {}).get('carry_alignment_state', True),
+        **streaming_kwargs)
     return solver, result

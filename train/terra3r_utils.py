@@ -30,8 +30,6 @@ def load_base(model, path):
     if missing or unexpected:
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
-    if model.dsm_head is not None:
-        model.dsm_head.initialize_from(model.depth_head)
     model.refiner.initialize_from(model.block)
     if model.uav_satellite_injection is not None:
         model.uav_satellite_injection.initialize_from(model.block.global_attn)
@@ -60,12 +58,21 @@ def satellite_features(model, sample):
     return features
 
 
+def satellite_token_mask(sample, features):
+    """View-token plus patch validity for a single satellite crop."""
+    patch = sample.get('satellite_patch_mask')
+    if patch is None:
+        patch = torch.ones(features.shape[-2], dtype=torch.bool, device=features.device)
+    return torch.cat((torch.ones(1, dtype=torch.bool, device=features.device), patch.bool())).unsqueeze(0)
+
+
 def predict(model, sample, steps=16, matching=None):
     """Run UAV geometry and predict satellite alignment."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = satellite_features(model, sample)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
-    z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching)
+    z, geo = model.solve(x0, pos, sat, calls=steps, matching=matching,
+                         satellite_mask=satellite_token_mask(sample, sat_features))
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
 
@@ -131,6 +138,17 @@ class TrainingStep(torch.nn.Module):
         tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
         positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
         mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
+        # Padding and source-DOP validity are distinct.  A rotated crop can
+        # contain padded pixels outside the source image, which must not be a
+        # satellite attention key/value.
+        patch_masks = []
+        for sample, satellite in zip(samples, satellites):
+            patch = sample.get('satellite_patch_mask')
+            if patch is None:
+                patch = torch.ones(len(satellite['features']), dtype=torch.bool, device=tokens.device)
+            patch_masks.append(torch.cat((torch.ones(1, dtype=torch.bool, device=patch.device), patch.bool())))
+        valid_tokens = torch.nn.utils.rnn.pad_sequence(patch_masks, batch_first=True, padding_value=False)
+        mask = mask & valid_tokens
         matching = ([prepare_matching(model, sample, self.criterion) for sample in samples]
                     if self.criterion.lambda_matching else None)
         z, satellite = self.solve_states(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls)
@@ -145,10 +163,6 @@ class TrainingStep(torch.nn.Module):
         for i, sample in enumerate(samples):
             labels = matching[i] if matching is not None else None
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i]}
-            if model.dsm_head is not None:
-                geo['dsm_height'] = model.dsm_head(
-                    (tokens if model.dsm_source == 'static' else satellite)[i:i + 1, 1:lengths[i]],
-                    satellites[i]['grid_size'], positions[i:i + 1, 1:lengths[i]])
             if labels is not None:
                 geo['matching'] = model.matching_output(z[i, :, model.patch_start_idx:],
                                                         satellite[i:i + 1, 1:lengths[i]], labels)
@@ -265,10 +279,7 @@ def configure_alignment(model, freeze_uav=False,
     model.refiner.qkv.requires_grad_(True)
     if model.uav_satellite_injection is not None:
         model.uav_satellite_injection.requires_grad_(True)
-    if model.dsm_head is not None:
-        model.dsm_head.requires_grad_(True)
     modules = {
-        'position_projection': model.satellite_encoder.position_projection,
         'output_projection': model.satellite_encoder.output_projection,
         'view_token': model.satellite_encoder.view_token,
         'frame_attention': model.refiner.satellite_frame,
@@ -297,7 +308,6 @@ def make_args(default_config=None):
     parser.add_argument('--steps', type=int)
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--freeze-uav', action='store_true')
-    parser.add_argument('--dsm-only', action='store_true', help='Freeze all parameters except the DSM head')
     parser.add_argument('--train-all-except-dino', action='store_true')
     parser.add_argument('--freeze-decoder', action='store_true')
     parser.add_argument('--train-solver', action='store_true')
@@ -312,7 +322,6 @@ def make_args(default_config=None):
     parser.add_argument('--resume')
     parser.add_argument('--init-checkpoint')
     parser.add_argument('--satellite-lr', type=float)
-    parser.add_argument('--dsm-lr', type=float)
     parser.add_argument('--qkv-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--solver-lr', type=float)
@@ -354,6 +363,7 @@ def initialize_checkpoint(model, args, rank):
         checkpoint_model = dict(state['model'])
         ignored = [key for key in checkpoint_model
                    if key == 'refiner.cross_gates' or key.startswith('refiner.cross_mlp.')
+                   or key.startswith('satellite_encoder.position_projection.')
                    or (model.matching_head is None and key.startswith('matching_head.'))]
         for key in ignored:
             del checkpoint_model[key]
@@ -371,20 +381,10 @@ def initialize_checkpoint(model, args, rank):
             initialized.append('uav_satellite_injection from Solv3R, gate=0')
         if initialized and rank == 0:
             print(f'Initialized new parameters: {initialized}', flush=True)
-        if model.dsm_head is not None and any(k.startswith('dsm_head.projection.') for k in checkpoint_model):
-            checkpoint_model = {k: v for k, v in checkpoint_model.items() if not k.startswith('dsm_head.')}
-            if rank == 0:
-                print('Reinitialized the DSM head because the checkpoint uses the previous decoder.', flush=True)
-        # Older geometry decoders predicted height and log variance; keep height.
-        output_weight = 'dsm_head.decoder.output_block.2.weight'
-        if model.dsm_head is not None and output_weight in checkpoint_model and checkpoint_model[output_weight].shape[0] == 2:
-            checkpoint_model = dict(checkpoint_model)
-            for key in (output_weight, 'dsm_head.decoder.output_block.2.bias'):
-                checkpoint_model[key] = checkpoint_model[key][:1]
         missing, unexpected = model.load_state_dict(checkpoint_model, strict=False)
         allowed = 'alignment_head.refiner.'
         expected_refiner = {key for key in model.state_dict() if key.startswith(allowed)}
-        allowed_missing = expected_refiner | {key for key in model.state_dict() if key.startswith('dsm_head.')}
+        allowed_missing = expected_refiner
         allowed_missing.update(key for key in model.state_dict() if key.startswith('matching_head.'))
         if 'refiner.cross_gate' not in checkpoint_model:
             allowed_missing.add('refiner.cross_gate')
@@ -415,8 +415,6 @@ def build_optimizer(model, criterion, args):
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
     ]
-    if model.dsm_head is not None:
-        groups.append({'params': list(model.dsm_head.parameters()), 'lr': args.dsm_lr if args.dsm_lr is not None else args.satellite_lr, 'name': 'dsm_head'})
     if model.matching_head is not None:
         groups.append({'params': list(model.matching_head.parameters()), 'lr': args.satellite_lr, 'name': 'matching_head'})
     if model.uav_satellite_injection is not None:

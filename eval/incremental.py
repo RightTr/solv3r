@@ -18,7 +18,6 @@ class TerraIncrementalState:
     z: torch.Tensor
     pos: torch.Tensor
     satellite_features: torch.Tensor
-    satellite_spatial: torch.Tensor
     satellite_gsd: torch.Tensor
     satellite_origin_xy: torch.Tensor
     satellite_hw: tuple
@@ -38,8 +37,7 @@ class TerraIncrementalAlignment:
     """
 
     def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), bootstrap_calls=16,
-                 incremental_calls=8, canonical_options=None,
-                 persist_satellite=True):
+                 incremental_calls=8, canonical_options=None):
         self.model = model
         self.satellite_image = satellite_image.detach().clone()
         self.satellite_gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
@@ -47,7 +45,6 @@ class TerraIncrementalAlignment:
         self.bootstrap_calls = bootstrap_calls
         self.incremental_calls = incremental_calls
         self.canonical_options = canonical_options or {}
-        self.persist_satellite = persist_satellite
         self.state = None
 
     def _encode(self, images, first):
@@ -75,14 +72,13 @@ class TerraIncrementalAlignment:
         encoder = self.model.satellite_encoder
         sat_features = encoder.backbone((self.satellite_image[None] - encoder._mean) / encoder._std)
         satellite = self.model.encode_satellite(self.satellite_image[None], features=sat_features)
-        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls,
-                                  return_satellite_state=True)
+        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls)
         height, width = images.shape[-2:]
         output = self.model.decode(z, height, width, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
         self.state = TerraIncrementalState(
             x0=x0.detach(), z=z.detach(), pos=pos.detach(),
-            satellite_features=sat_features.detach(), satellite_spatial=geo['satellite_spatial'].detach(),
+            satellite_features=sat_features.detach(),
             satellite_gsd=self.satellite_gsd, satellite_origin_xy=self.satellite_origin_xy,
             satellite_hw=tuple(self.satellite_image.shape[-2:]), canonical_origin=canonical['origin'].detach(),
             canonical_scale=canonical['scale'].detach(), global_phi=geo['phi'].detach(),
@@ -109,13 +105,8 @@ class TerraIncrementalAlignment:
         pos = torch.cat((state.pos, pos_new), dim=0)
         initial_z = torch.cat((state.z, x0_new), dim=0)
         satellite = self.model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
-        z, geo = self.model.solve(
-            x0, pos, satellite, calls=self.incremental_calls, initial_z=initial_z,
-            satellite_spatial=state.satellite_spatial if self.persist_satellite else None,
-            return_satellite_state=True,
-        )
+        z, geo = self.model.solve(x0, pos, satellite, calls=self.incremental_calls, initial_z=initial_z)
         state.x0, state.pos, state.z = x0.detach(), pos.detach(), z.detach()
-        state.satellite_spatial = geo['satellite_spatial'].detach()
         state.global_phi = geo['phi'].detach()
         state.frame_ids.extend(ids)
         return self.decode_global()

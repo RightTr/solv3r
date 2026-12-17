@@ -6,8 +6,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from .movingdrone import MovingDroneDataset
-from .dsm_targets import surface_samples
-from terra3r.network.sah import world_xy_to_pixels
+from terra3r.satellite import SatelliteCropManager
 
 
 def target_points(targets):
@@ -33,14 +32,13 @@ def target_points(targets):
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
-                 satellite_resize_range=(1., 1.), dsm=None, frame_sampling=None):
+                 satellite_resize_range=(1., 1.), frame_sampling=None):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
                                           satellite_crop_jitter_patches=crop_jitter_patches,
                                           frame_sampling=frame_sampling)
         self.satellite_resize_range = satellite_resize_range
-        self.dsm = dsm
 
     def __len__(self):
         return len(self.dataset)
@@ -60,33 +58,34 @@ class TerraDataset(Dataset):
         gsd = ((dx + dy) / 2) / factor
         sample['satellite_gsd'] = torch.tensor(gsd, dtype=torch.float32)
         max_pixels = self.dataset.satellite_crop_max_side // 14 * 14
-        sat_w = min(max_pixels, max(14, int(source_w * dx / gsd) // 14 * 14))
-        sat_h = min(max_pixels, max(14, int(source_h * dy / gsd) // 14 * 14))
-        offset_x = (source_w - sat_w * gsd / dx) / 2
-        offset_y = (source_h - sat_h * gsd / dy) / 2
-        xs = 2 * (offset_x + (torch.arange(sat_w) + .5) * gsd / dx) / source_w - 1
-        ys = 2 * (offset_y + (torch.arange(sat_h) + .5) * gsd / dy) / source_h - 1
-        yy, xx = torch.meshgrid(ys, xs, indexing='ij')
-        sample['satellite'] = F.grid_sample(source[None], torch.stack((xx, yy), -1)[None],
-                                             mode='bilinear', align_corners=False)[0]
-        # Pixel (0, 0) is the first output pixel's center, not the crop edge.
-        origin = torch.tensor((xmin + (left - .5 + offset_x) * dx + .5 * gsd,
-                               ymax - (top - .5 + offset_y) * dy - .5 * gsd), dtype=torch.float32)
-        sample['satellite_origin_xy'] = origin
+        # The local source is deliberately bounded by the GT-safe crop box;
+        # rotated output corners outside it become invalid satellite patches.
+        pixel_to_global = torch.tensor(((dx, 0., xmin + left * dx),
+                                        (0., -dy, ymax - top * dy),
+                                        (0., 0., 1.)), dtype=torch.float32)
+        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd)
+        center_pixels = torch.tensor(((source_w - 1) / 2, (source_h - 1) / 2))
+        center_xy = manager.pixel_to_global @ torch.tensor((center_pixels[0], center_pixels[1], 1.))
+        # Align the crop to the first camera's horizontal heading.  Its metric
+        # dimensions are capped before sampling, so every emitted side remains
+        # patch-aligned and no larger than the configured satellite maximum.
+        heading = torch.atan2(sample['absolute_poses'][0, 1, 0], sample['absolute_poses'][0, 0, 0])
+        size_m = (min(source_w * dx, max_pixels * gsd), min(source_h * dy, max_pixels * gsd))
+        crop = manager.crop(center_xy[:2], heading, size_m, gsd=gsd)
+        sample['satellite'] = crop.image
+        sample['satellite_crop'] = crop
+        sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
+        sat_h, sat_w = crop.hw
+        patch_mask = F.max_pool2d(crop.valid_mask.float()[None, None], kernel_size=14, stride=14)[0, 0] > 0
+        sample['satellite_patch_mask'] = patch_mask.reshape(-1)
         points, valid = target_points(sample)
-        point_pixels = world_xy_to_pixels(points[..., :2], origin, gsd)
-        if self.dsm is not None:
-            uv, z = surface_samples(point_pixels, points[..., 2], valid, (sat_h, sat_w), **self.dsm)
-            sample['dsm_sample_pixels'] = uv
-            sample['dsm_sample_height_m'] = z
-            sample['dsm_sample_mask'] = torch.ones_like(z, dtype=torch.bool)
+        point_pixels = crop.global_to_pixels(points[..., :2])
         sample['satellite_point_pixels'] = point_pixels
         sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / gsd
         sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
                                           & (point_pixels[..., 0] >= 0) & (point_pixels[..., 0] < sat_w)
                                           & (point_pixels[..., 1] >= 0) & (point_pixels[..., 1] < sat_h))
-        sample['satellite_camera_pixels'] = world_xy_to_pixels(
-            sample['absolute_poses'][:, :2, 3], origin, gsd)
+        sample['satellite_camera_pixels'] = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
         camera_pixels = sample['satellite_camera_pixels']
         sample['camera_mask'] = (torch.isfinite(camera_pixels).all(-1)
                                  & (camera_pixels[:, 0] >= 0) & (camera_pixels[:, 0] < sat_w)

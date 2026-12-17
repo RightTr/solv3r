@@ -31,22 +31,6 @@ class GatedAttentionBlock(nn.Module):
         return gates[2] * x
 
 
-def _attn_kv(projection, k_norm, x, heads):
-    batch, count, dim = x.shape
-    qkv = projection(x).reshape(batch, count, 3, heads, dim // heads).permute(2, 0, 3, 1, 4)
-    return k_norm(qkv[1]).to(qkv[2].dtype), qkv[2]
-
-
-def _attn_with_cache(attn, x, k_cache, v_cache):
-    batch, count, dim = x.shape
-    qkv = attn.qkv(x).reshape(batch, count, 3, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
-    q, k, v = qkv.unbind(0)
-    keys = torch.cat((k_cache, attn.k_norm(k).to(v.dtype)), dim=2)
-    values = torch.cat((v_cache, v), dim=2)
-    out = F.scaled_dot_product_attention(attn.q_norm(q).to(v.dtype), keys, values)
-    return attn.proj(out.transpose(1, 2).reshape(batch, count, dim))
-
-
 class UAVSatelliteInjection(nn.Module):
     """Gated update of all UAV tokens from satellite view and spatial tokens."""
     def __init__(self, dim, heads=12):
@@ -123,27 +107,8 @@ class SolverBlock(nn.Module):
     def _rescale_with_rms(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
-    def cache(self, z, x0, pos):
-        views, patches, dim = z.shape
-        frame = self._frame(z, x0, pos).reshape(1, views * patches, dim)
-        attention = self.global_attn.attn
-        k, v = _attn_kv(attention.qkv, attention.k_norm, self.global_attn.norm1(frame), attention.num_heads)
-        sum_sq = self.global_attn(frame, self.g_global).float().square().sum()
-        return {'k': k, 'v': v, 'sum_sq': sum_sq, 'numel': z.numel()}
-
-    def forward_cached(self, z, x0, pos, cache):
-        views, patches, dim = z.shape
-        frame = self._frame(z, x0, pos)
-        attention = self.global_attn.attn
-        y = self.global_attn(frame.reshape(1, views * patches, dim), self.g_global,
-                             attn_fn=lambda x: _attn_with_cache(attention, x, cache['k'], cache['v']))
-        y = y.reshape(views, patches, dim)
-        rms = ((cache['sum_sq'] + y.float().square().sum()) / (cache['numel'] + y.numel())).clamp_min(1e-12).sqrt()
-        return self._rescale_with_rms(y, rms)
-
-
 class SatelliteMatchingBlock(nn.Module):
-    """Update the satellite state by reading the current UAV state."""
+    """Read the current UAV Frame state with a fixed satellite-map query."""
     def __init__(self, block):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
@@ -161,19 +126,13 @@ class SatelliteMatchingBlock(nn.Module):
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
-    def cache(self, block, z):
-        dim = z.shape[-1]
-        norm = block.global_attn.norm1(z.reshape(1, -1, dim))
-        attn = block.global_attn.attn
-        k, v = _attn_kv(self.qkv, attn.k_norm, norm, attn.num_heads)
-        return {'k': k, 'v': v}
-
-    def forward(self, block, z, satellite, satellite0, satellite_pos, satellite_mask=None, held_kv=None, metrics=None):
-        dim = z.shape[-1]
-        batch = satellite.shape[0]
-        uav = z.reshape(batch, -1, dim)
+    def forward(self, block, uav_frame, satellite0, satellite_pos, satellite_mask=None, metrics=None):
+        """Construct a fresh satellite state; it never carries over a prior call."""
+        dim = uav_frame.shape[-1]
+        batch = satellite0.shape[0]
+        uav = uav_frame.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        sat_input = satellite + self.satellite_inj(block.inj_norm(satellite0))
+        sat_input = satellite0 + self.satellite_inj(block.inj_norm(satellite0))
         sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
         global_block = block.global_attn
         attn = global_block.attn
@@ -186,9 +145,6 @@ class SatelliteMatchingBlock(nn.Module):
         q = attn.q_norm(sat_q.transpose(1, 2))
         k = attn.k_norm(uav_kv[:, :, 0].transpose(1, 2))
         v = uav_kv[:, :, 1].transpose(1, 2)
-        if held_kv is not None:
-            k = torch.cat((held_kv['k'], k.to(v.dtype)), dim=2)
-            v = torch.cat((held_kv['v'], v), dim=2)
         h = F.scaled_dot_product_attention(q, k, v, dropout_p=0.)
         h = self.cross_projection(h.transpose(1, 2).reshape(batch, -1, dim))
         update = self.cross_gate.tanh().to(sat.dtype) * h

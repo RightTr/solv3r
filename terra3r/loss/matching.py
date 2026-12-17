@@ -10,7 +10,7 @@ def matching_labels(targets, patch_size, satellite_grid, max_queries=128,
 
     Pairs above the overlap threshold are positive. Occupied cells and nearby
     cells within the metric exclusion radius are ignored as negative candidates.
-    Depth filtering is heuristic; it cannot establish visibility without a DSM.
+    Depth filtering is heuristic and only rejects clearly invalid geometry.
     """
     depth = targets['depth'].float()
     views, height, width = depth.shape

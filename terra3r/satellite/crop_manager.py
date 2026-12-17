@@ -131,7 +131,7 @@ class SatelliteCropManager:
         return SatelliteCrop(image, valid, center, float(heading_rad),
                              (width * gsd, height * gsd), gsd, p2g, g2p, identifier)
 
-    def crop_from_footprint(self, footprint_xy, heading_rad, *, gsd=None):
+    def crop_from_footprint(self, footprint_xy, heading_rad, *, gsd=None, extra_padding_m=0.):
         """Expand a metric footprint by the configured ratio and side padding."""
         footprint = torch.as_tensor(footprint_xy, device=self.image.device, dtype=torch.float32).reshape(-1, 2)
         footprint = footprint[torch.isfinite(footprint).all(-1)]
@@ -141,10 +141,13 @@ class SatelliteCropManager:
         local = footprint @ rotation
         low, high = local.amin(0), local.amax(0)
         center = ((low + high) * .5) @ rotation.T
-        extent = (high - low) * self.expansion_ratio + 2 * self.padding_m
+        if extra_padding_m < 0:
+            raise ValueError('extra_padding_m must be non-negative')
+        extent = (high - low) * self.expansion_ratio + 2 * (self.padding_m + extra_padding_m)
         return self.crop(center, heading_rad, tuple(extent.tolist()), gsd=gsd)
 
-    def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, gsd=None):
+    def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, gsd=None,
+                       extra_padding_m=0.):
         """Project image-corner rays onto a horizontal plane for initialisation."""
         pose = torch.as_tensor(c2w, device=self.image.device, dtype=torch.float32)
         intrinsics = torch.as_tensor(intrinsics, device=self.image.device, dtype=torch.float32)
@@ -163,7 +166,7 @@ class SatelliteCropManager:
         footprint = camera[:2] + distance[valid, None] * rays[valid, :2]
         if heading_rad is None:
             heading_rad = float(torch.atan2(pose[1, 0], pose[0, 0]))
-        return self.crop_from_footprint(footprint, heading_rad, gsd=gsd)
+        return self.crop_from_footprint(footprint, heading_rad, gsd=gsd, extra_padding_m=extra_padding_m)
 
     def crop_from_points(self, points_xy, heading_rad, *, gsd=None, quantile=.02):
         """Use robust dense-point bounds to propose the next causal crop."""

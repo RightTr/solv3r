@@ -4,8 +4,6 @@ import math
 import torch
 from torch.utils.data import Subset
 
-from .terra3r_utils import predict
-from terra3r.loss.dsm import centered_dsm_loss
 from terra3r.network.sah import project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 
@@ -163,19 +161,6 @@ def average_metrics(rows):
             for key in keys}
 
 
-def wrong_uav_dsm_metrics(model, sample, reference, donor_features, calls):
-    """Compare the same satellite crop with features from another UAV sequence."""
-    wrong = predict(model, {**sample, 'uav_features': donor_features,
-                            'satellite_features': reference['satellite_features'][None]}, calls)
-    original = reference['geo_state']['dsm_height'].float()
-    changed = wrong['geo_state']['dsm_height'].float()
-    original = original - original.mean()
-    changed = changed - changed.mean()
-    metrics = centered_dsm_loss(changed, sample['dsm_sample_pixels'],
-                                sample['dsm_sample_height_m'], sample['dsm_sample_mask'])
-    return {**{key: float(value) for key, value in metrics.items()},
-            'dsm_change_mae_m': float((changed - original).abs().mean())}
-
 
 def _poses_and_scales(outputs, targets, canonical_options=None):
     encoding = outputs['pose_enc'].float()
@@ -320,13 +305,17 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching,
     sat = sat0
     sat_pos = model.position_getter(1, gh, gw, x0.device) + 1
     sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
+    patch_mask = sample.get('satellite_patch_mask')
+    if patch_mask is None:
+        patch_mask = torch.ones(gh * gw, dtype=torch.bool, device=x0.device)
+    sat_mask = torch.cat((torch.ones(1, dtype=torch.bool, device=x0.device), patch_mask.bool())).unsqueeze(0)
     required = set(fixed_calls) | {baseline_call} | set(range(adaptive['min_calls'], adaptive['max_calls'] + 1))
     values, outputs, trace = {}, {}, []
     z = None
     for call in range(1, max(required) + 1):
         previous_z, previous_sat = z, sat
         cross = [] if call in (1, 4, 8, 12, 16) else None
-        z, sat = model.solve_iterations(x0, pos, sat, sat_pos, calls=1, initial_z=z, satellite0=sat0,
+        z, sat = model.solve_iterations(x0, pos, sat, sat_pos, sat_mask, calls=1, initial_z=z, satellite0=sat0,
                                         cross_metrics=cross)
         entry = {'solver_call': call}
         if previous_z is not None:
@@ -341,7 +330,7 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, matching,
             entry.update({key: float(value) for key, value in cross[0].items()})
         trace.append(entry)
         if call in required:
-            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), matching)
+            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), matching, sat_mask)
             output = {**model.decode(z, h, w, pos), 'geo_state': geo,
                       'uav_features': features, 'satellite_features': sat_features[0]}
             values[call] = evaluate(output)

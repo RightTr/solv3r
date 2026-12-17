@@ -6,7 +6,6 @@ from torch import nn
 
 from .satellite import satellite_loss
 from .matching import matching_loss, direct_matching_loss
-from .dsm import dsm_loss, centered_dsm_loss
 from .solv3r_loss import solv3r_loss
 from .geometry import relative_geometry_loss
 from ..network.cameras import canonicalize_geometry
@@ -18,13 +17,8 @@ class Terra3RLoss(nn.Module):
                  matching_negative_radius_m=10., matching_mode="bce", matching_negative_margin_patches=3,
                  matching_s2u_weight=.5, matching_u2s_weight=.5, alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
-                 geometry_weights=None, geometry_loss_mode="solv3r", sah_supervision="final", sah_refine_decay=0.6,
-                 lambda_dsm=0., lambda_dsm_gradient=0.5, lambda_dsm_centered=0., dsm_centered_beta=2.):
+                 geometry_weights=None, geometry_loss_mode="solv3r", sah_supervision="final", sah_refine_decay=0.6):
         super().__init__()
-        self.lambda_dsm_centered = lambda_dsm_centered
-        self.dsm_centered_beta = dsm_centered_beta
-        self.lambda_dsm = lambda_dsm
-        self.lambda_dsm_gradient = lambda_dsm_gradient
         self.lambda_alignment = lambda_alignment
         self.lambda_geometry = lambda_geometry
         self.monitor_geometry = monitor_geometry
@@ -81,14 +75,4 @@ class Terra3RLoss(nn.Module):
             else:
                 metrics = self.matching_loss(matching, outputs['geo_state']['phi'])
             total = total + self.lambda_matching * metrics['match_loss']
-        if self.lambda_dsm:
-            dsm = dsm_loss(outputs['geo_state']['dsm_height'], targets['dsm_height'], targets['dsm_mask'])
-            total = total + self.lambda_dsm * dsm['dsm_height'] + self.lambda_dsm_gradient * dsm['dsm_gradient']
-            metrics.update(dsm)
-        if self.lambda_dsm_centered:
-            centered = centered_dsm_loss(outputs['geo_state']['dsm_height'], targets['dsm_sample_pixels'],
-                                         targets['dsm_sample_height_m'], targets['dsm_sample_mask'],
-                                         beta=self.dsm_centered_beta)
-            total = total + self.lambda_dsm_centered * centered['dsm_centered']
-            metrics.update(centered)
         return {'total': total, **geometry, **alignment, **metrics, **step_metrics}

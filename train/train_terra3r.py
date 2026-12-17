@@ -13,10 +13,10 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
-from .validation import (WrongSatellite, se3_xy_trajectory_error, trajectory_metrics,
-                         validation_rollout, calibrate_adaptive, geometry_metrics, alignment_metrics,
-                         average_metrics, wrong_uav_dsm_metrics, DEFAULT_ADAPTIVE)
-from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs, predict, prepare_matching,
+from .validation import (se3_xy_trajectory_error, trajectory_metrics,
+                         validation_rollout, geometry_metrics, alignment_metrics,
+                         average_metrics, DEFAULT_ADAPTIVE)
+from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs, prepare_matching,
                             TrainingStep, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
                             configure_alignment, make_args, initialize_checkpoint, build_optimizer)
 from torch.utils.data import DataLoader
@@ -49,13 +49,13 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
-                                         'loss': config['loss'], 'dsm': config.get('dsm'),
+                                         'loss': config['loss'],
                                          'satellite_trainable': config.get('satellite_trainable', {})}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
-                           dsm=config.get('dsm'))
+                           )
     if args.val_max_windows is not None:
         count = min(len(val_set), args.val_max_windows)
         indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
@@ -64,7 +64,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                           persistent_workers=True, prefetch_factor=1, multiprocessing_context='spawn')
     val_loader_options = {**loader_options, 'persistent_workers': False}
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **val_loader_options)
-    wrong_satellite = WrongSatellite(val_set) if rank == 0 else None
     model_config = config.get('model', {})
     model = Terra3RNetwork(**{**model_config, 'matching_mode': args.matching_mode})
     load_base(model, args.checkpoint)
@@ -73,13 +72,12 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                         config.get('satellite_trainable'), args.train_all_except_dino, args.freeze_decoder, args.train_solver)
     if configure_extra is not None:
         configure_extra(model, config)
-    if args.dsm_only:
-        model.requires_grad_(False)
-        model.dsm_head.requires_grad_(True)
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
-                   'monitor_geometry': args.freeze_uav and not args.train_all_except_dino}
+                   # Frozen base weights do not imply a monitoring-only geometry
+                   # loss: it must still train the satellite-mediated injection.
+                   'monitor_geometry': bool(config['loss'].get('monitor_geometry', False))}
     criterion = Terra3RLoss(**loss_config).to(device)
     optimizer, params = build_optimizer(model, criterion, args)
     def schedule(step):
@@ -105,7 +103,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_jitter_patches=args.crop_jitter_patches,
-                           satellite_resize_range=args.satellite_resize_range, dsm=config.get('dsm'),
+                           satellite_resize_range=args.satellite_resize_range,
                            frame_sampling=config.get('frame_sampling'))
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
     batch_sampler = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
@@ -193,11 +191,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
             eval_calls = config['validation'].get('eval_solver_calls', [args.solver_calls])
             adaptive_options = config['validation'].get('adaptive', DEFAULT_ADAPTIVE)
             records = {call: [] for call in eval_calls}
-            convergence_windows = []
-            ablation_records = {'correct': [], 'wrong': [], 'shuffle': []}
-            wrong_uav_records, donor_uav = [], None
             with torch.no_grad():
-                for val_index, val in enumerate(tqdm(val_loader, desc='Validation', unit='scene', leave=False)):
+                for val in tqdm(val_loader, desc='Validation', unit='scene', leave=False):
                     val = move(val, device)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         val_calls = args.solver_calls
@@ -207,37 +202,11 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                             return {**{key: float(value) for key, value in losses.items()},
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
-                        values_by_call, trace, outputs = validation_rollout(
+                        values_by_call, _, _ = validation_rollout(
                             model, val, eval_calls, adaptive_options, ablation_metrics, labels,
                             uav_inputs, baseline_call=val_calls)
                         for call in eval_calls:
                             records[call].append(values_by_call[call])
-                        convergence_windows.append({'sequence': val['sequence'], 'trace': trace,
-                                                    'values': values_by_call})
-                        out = outputs[val_calls]
-                        ablation_records['correct'].append(values_by_call[val_calls])
-                        if criterion.lambda_dsm_centered:
-                            if (donor_uav is not None and donor_uav[0] != val['sequence']
-                                    and donor_uav[1].shape == out['uav_features'].shape):
-                                wrong_uav_records.append(
-                                    wrong_uav_dsm_metrics(model, val, out, donor_uav[1], val_calls))
-                            donor_uav = (val['sequence'], out['uav_features'].detach())
-                        shared_val = {**val, 'uav_features': out['uav_features']}
-                        donor = wrong_satellite.image(val['satellite_dop_path'])
-                        if donor is not None:
-                            wrong_image = torch.nn.functional.interpolate(
-                                donor[None].to(device), size=val['satellite'].shape[-2:],
-                                mode='bilinear', align_corners=False)[0]
-                            wrong_out = predict(model, {**shared_val, 'satellite': wrong_image}, val_calls,
-                                                matching=labels)
-                            ablation_records['wrong'].append(ablation_metrics(wrong_out))
-                        # Shuffle content among spatial patch slots; positional encodings stay fixed.
-                        raw = out['satellite_features']
-                        generator = torch.Generator(device='cpu').manual_seed(args.seed + val_index)
-                        permutation = torch.randperm(len(raw), generator=generator).to(raw.device)
-                        shuffled_val = {**shared_val, 'satellite_features': raw[permutation].unsqueeze(0)}
-                        shuffled_out = predict(model, shuffled_val, val_calls, matching=labels)
-                        ablation_records['shuffle'].append(ablation_metrics(shuffled_out))
             model.train()
             keep_frozen_eval(model)
             validation_results = []
@@ -250,24 +219,10 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                     handle.write(json.dumps({'split': 'validation', 'step': step + 1,
                                              'solver_calls': call, **metrics}) + '\n')
                 tqdm.write(f"step={step+1} solver_calls={call} train={log['total']:.4f} val={metrics['total']:.4f}")
-            adaptive_result = calibrate_adaptive(convergence_windows, adaptive_options)
-            with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                handle.write(json.dumps({'split': 'validation_adaptive', 'step': step + 1,
-                                         **adaptive_result}) + '\n')
-            ablations = {}
-            for name, condition_rows in ablation_records.items():
-                ablations[name] = {'windows': len(condition_rows), **average_metrics(condition_rows)}
-            if criterion.lambda_dsm_centered:
-                ablations['wrong_uav'] = {'windows': len(wrong_uav_records), **average_metrics(wrong_uav_records)}
-            with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                handle.write(json.dumps({'split': 'validation_satellite_ablation', 'step': step + 1,
-                                         'conditions': ablations}) + '\n')
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
             (val_dir / f'step_{step + 1:06d}.json').write_text(
-                json.dumps({'step': step + 1, 'results': validation_results,
-                            'satellite_ablation': ablations, 'adaptive': adaptive_result,
-                            'convergence_windows': convergence_windows}, indent=2) + '\n')
+                json.dumps({'step': step + 1, 'results': validation_results}, indent=2) + '\n')
             baseline_rows = records.get(args.solver_calls, [])
             score = average_metrics(baseline_rows)['total'] if baseline_rows else None
             improved = score is not None and math.isfinite(score) and score < best_score

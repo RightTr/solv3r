@@ -1,4 +1,4 @@
-"""Bounded held/active Terra3R streaming with separate geometry and satellite KV."""
+"""Full-window Terra3R streaming using the same solver step as offline inference."""
 if __name__ == '__main__':
     import sys
     from pathlib import Path
@@ -10,10 +10,11 @@ import math
 from time import perf_counter
 
 import torch
+import torch.nn.functional as F
 
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.sah import satellite_axes
-from eval.alignment import global_alignment
+from eval.alignment import global_alignment, rebase_alignment
 
 
 def rotate_alignment(phi, rotation):
@@ -41,10 +42,7 @@ class TerraStreamingState:
     x0: dict
     z: dict
     pos: dict
-    held_cache: dict | None
-    cache_key: tuple | None
     satellite_features: torch.Tensor
-    satellite_spatial: torch.Tensor
     satellite_gsd: torch.Tensor
     satellite_origin_xy: torch.Tensor
     satellite_hw: tuple
@@ -56,8 +54,8 @@ class TerraStreamingState:
     output_scale: torch.Tensor
     output_rotation: torch.Tensor
     refresh_checks: list
+    alignment_state: torch.Tensor | None = None
     refresh_count: int = 0
-    cache_rebuild_count: int = 0
     steps: int = 0
     active_crop: object | None = None
     last_output_crop: object | None = None
@@ -75,7 +73,8 @@ class TerraStreamingAlignment:
     def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), anchors=6, recent=6, memory=16,
                  memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=True,
                  refresh_check=4, refresh_tau=.02, canonical_options=None,
-                 crop_manager=None, initial_crop=None, crop_policy=None):
+                 crop_manager=None, initial_crop=None, crop_policy=None,
+                 alignment_prior=None, carry_alignment_state=True):
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
         if initial_crop is not None:
@@ -93,6 +92,9 @@ class TerraStreamingAlignment:
         self.canonical_options = canonical_options or {}
         self.crop_manager, self.crop_policy = crop_manager, crop_policy
         self.active_crop = initial_crop
+        self.alignment_prior = None if alignment_prior is None else torch.as_tensor(
+            alignment_prior, device=satellite_image.device, dtype=torch.float32).detach().clone()
+        self.carry_alignment_state = bool(carry_alignment_state)
         self.state = None
         self.last_id = None
 
@@ -100,6 +102,16 @@ class TerraStreamingAlignment:
     def _encode_active_crop(self):
         enc = self.model.satellite_encoder
         return enc.backbone((self.satellite_image[None] - enc._mean) / enc._std).detach()
+
+    def _active_satellite_mask(self, grid_size):
+        crop = self.active_crop
+        count = grid_size[0] * grid_size[1]
+        if crop is None:
+            patch = torch.ones(count, dtype=torch.bool, device=self.satellite_image.device)
+        else:
+            patch = F.max_pool2d(crop.valid_mask.float()[None, None], kernel_size=self.model.patch_size,
+                                 stride=self.model.patch_size)[0, 0].bool().reshape(-1)
+        return torch.cat((torch.ones(1, dtype=torch.bool, device=patch.device), patch)).unsqueeze(0)
 
     @staticmethod
     def _track_heading(camera_xy, fallback):
@@ -134,18 +146,19 @@ class TerraStreamingAlignment:
             state.frames_since_crop = frames
             return {'updated': False, 'coverage': coverage, 'heading_rad': heading, 'reason': 'no_finite_points'}
         next_crop = manager.crop_from_points(finite, heading)
-        # Satellite tokens are crop-coordinate dependent. Re-encode and reset
-        # only this state; the UAV streaming memory is deliberately preserved.
+        # Satellite tokens are crop-coordinate dependent. Re-encode them while
+        # preserving the recurrent UAV states; no satellite hidden state exists.
         self.satellite_image = next_crop.image.detach().clone()
         state.satellite_features = self._encode_active_crop()
-        state.satellite_spatial = None
         state.satellite_gsd = torch.as_tensor(next_crop.gsd, device=self.satellite_image.device).expand(2)
         state.satellite_origin_xy = next_crop.pixels_to_global(
             torch.zeros(2, device=self.satellite_image.device)).detach()
         state.satellite_hw = next_crop.hw
         state.last_output_crop, state.active_crop = crop, next_crop
+        if self.carry_alignment_state and state.alignment_state is not None:
+            state.alignment_state = rebase_alignment(state.alignment_state, crop, next_crop).detach()
+            state.global_phi = rotate_alignment(state.alignment_state, state.output_rotation).detach()
         self.active_crop = next_crop
-        state.cache_key, state.held_cache = None, None
         state.frames_since_crop, state.crop_update_count = 0, state.crop_update_count + 1
         return {'updated': True, 'coverage': coverage, 'heading_rad': heading,
                 'crop_id': next_crop.crop_id, 'crop_hw': next_crop.hw}
@@ -176,7 +189,9 @@ class TerraStreamingAlignment:
         x0, pos = self._encode(images, reference=True)
         features = self._encode_active_crop()
         satellite = self.model.encode_satellite(self.satellite_image[None], features=features)
-        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls, return_satellite_state=True)
+        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls,
+                                  satellite_mask=self._active_satellite_mask(satellite['grid_size']),
+                                  alignment_prior=self.alignment_prior)
         output = self.model.decode(z, *self.hw, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
         if not bool(canonical['scale_valid']) or not bool(torch.isfinite(canonical['scale'])):
@@ -187,28 +202,15 @@ class TerraStreamingAlignment:
         ids = list(range(self.anchors))
         self.state = TerraStreamingState(
             ids, [], [], {i: x0[i].detach().clone() for i in ids}, {i: z[i].detach().clone() for i in ids},
-            {i: pos[i].detach().clone() for i in ids}, None, None, features.detach(),
-            geo['satellite_spatial'].detach(), self.gsd, self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]),
+            {i: pos[i].detach().clone() for i in ids}, features.detach(),
+            self.gsd, self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]),
             geo['phi'].detach(), canonical['origin'].detach(),
             canonical['scale'].detach(), pose.detach(), canonical['origin'].detach(),
             canonical['scale'].detach(), torch.eye(3, device=pose.device, dtype=pose.dtype), [],
+            alignment_state=geo['phi'].detach(),
             active_crop=self.active_crop, last_output_crop=self.active_crop)
         self.last_id = ids[-1]
         return {'frame_ids': ids, 'output': output, 'state': self.state, 'refresh': False}
-
-    def _cache(self, held):
-        state, block = self.state, self.model.block
-        key = (tuple(held), state.refresh_count)
-        if key != state.cache_key:
-            z = torch.stack([state.z[i] for i in held])
-            x = torch.stack([state.x0[i] for i in held])
-            pos = torch.stack([state.pos[i] for i in held])
-            geometry = block.cache(z, x, pos)
-            satellite = self.model.refiner.cache(block, z)
-            state.held_cache = {'geometry': geometry, 'satellite': satellite}
-            state.cache_key = key
-            state.cache_rebuild_count += 1
-        return state.held_cache
 
     @torch.inference_mode()
     def add_frames(self, images):
@@ -246,11 +248,13 @@ class TerraStreamingAlignment:
         check_ms = (perf_counter() - check_start) * 1000
         anchor_translation_change = anchor_rotation_change = anchor_scale_ratio = sah_change = None
         old_phi = state.global_phi.clone()
-        sat0, sat, sat_pos = self._satellite(state.satellite_features, state.satellite_spatial)
+        # Full-window solve is intentionally used for every update.  The old
+        # frozen-K/V path applied a different operator from offline training.
+        satellite = model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
+        z, geo = model.solve(x, pos, satellite, calls=self.calls, initial_z=z,
+                             satellite_mask=self._active_satellite_mask(satellite['grid_size']),
+                             alignment_prior=state.alignment_state if self.carry_alignment_state else None)
         if refresh:
-            satellite = model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
-            z, geo = model.solve(x, pos, satellite, calls=self.calls, initial_z=z,
-                                 satellite_spatial=state.satellite_spatial, return_satellite_state=True)
             anchor_output = model.decode(z[:1], *self.hw, pos[:1])
             current_pose = pose_enc_to_extri_intri(anchor_output['pose_enc'].float())[0][0]
             canonical = canonicalize_geometry(anchor_output['world_points'], anchor_output['pose_enc'],
@@ -268,28 +272,14 @@ class TerraStreamingAlignment:
             state.output_scale = canonical['scale'].detach()
             state.output_rotation = (state.anchor_pose[:3, :3] @ current_pose[:3, :3].T).detach()
             state.refresh_count += 1
-            state.cache_key = None
-            spatial, phi = geo['satellite_spatial'], geo['phi']
-        else:
-            cache = self._cache(held)
-            active_z = z[count:]
-            for _ in range(self.calls):
-                active_z = model.block.forward_cached(active_z, x[count:], pos[count:], cache['geometry'])
-                sat = model.refiner(model.block, active_z, sat, sat0, sat_pos, held_kv=cache['satellite'])
-                injection = model.uav_satellite_injection
-                if injection is not None:
-                    active_z = injection(active_z[None], sat)[0]
-            z = torch.cat((z[:count], active_z), dim=0)
-            phi, _ = model.alignment_head(sat, sat_pos, camera_tokens=z[:, 0][None],
-                                          satellite_hw=self.satellite_image.shape[-2:])
-            spatial, phi = sat[:, 1:], phi[0]
+        phi = geo['phi']
+        state.alignment_state = phi.detach()
         for j, frame_id in enumerate(new_ids):
             state.x0[frame_id], state.pos[frame_id] = x0_new[j].detach(), pos_new[j].detach()
         self.last_id = new_ids[-1]
         state.steps = next_step
         for i, frame_id in enumerate(ids):
             state.z[frame_id] = z[i].detach().clone()
-        state.satellite_spatial = spatial.detach()
         state.global_phi = rotate_alignment(phi, state.output_rotation).detach()
         if refresh:
             sah_change = float((state.global_phi - old_phi).norm())
@@ -306,8 +296,6 @@ class TerraStreamingAlignment:
             if removed is not None:
                 for store in (state.x0, state.z, state.pos):
                     del store[removed]
-        if refresh:
-            self._cache(state.anchor_ids + state.memory_ids)
         if images.device.type == 'cuda':
             torch.cuda.synchronize(images.device)
         latency_ms = (perf_counter() - start) * 1000
@@ -316,7 +304,7 @@ class TerraStreamingAlignment:
                  'anchor_translation_change': anchor_translation_change,
                  'anchor_rotation_change_deg': anchor_rotation_change,
                  'anchor_scale_ratio': anchor_scale_ratio, 'sah_change': sah_change,
-                 'cache_rebuild_count': state.cache_rebuild_count}
+                 'streaming_mode': 'full_window'}
         if checked:
             state.refresh_checks.append(check)
         return {'frame_ids': ids, 'output': output, 'state': state, 'refresh': refresh,

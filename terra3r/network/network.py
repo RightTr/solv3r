@@ -13,7 +13,6 @@ from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
-from .dsm_head import SatelliteDSMHead
 from .matching_head import SatelliteMatchingHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
@@ -48,12 +47,8 @@ class Terra3RNetwork(nn.Module):
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8,
                  uav_satellite_injection=True, sah_mode="single", sah_refine_steps=4, sah_refine_depth=2,
-                 dsm_enabled=False, dsm_source="dynamic", matching_mode="bce",
-                 matching_dim=256, matching_temperature=.1):
+                 matching_mode="bce", matching_dim=256, matching_temperature=.1):
         super().__init__()
-        if dsm_source not in ("static", "dynamic"):
-            raise ValueError("dsm_source must be static or dynamic")
-        self.dsm_source = dsm_source
         self.matching_mode = matching_mode
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -81,12 +76,11 @@ class Terra3RNetwork(nn.Module):
         self.ray_head.requires_grad_(False)
         self.depth_head.requires_grad_(False)
         self.camera_head.requires_grad_(False)
-        self.satellite_encoder = SatelliteEnc(
-            patch_size=patch_size, embed_dim=embed_dim, num_register_tokens=num_register_tokens)
+        self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
+                                               num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates, sah_mode,
                                                      sah_refine_steps, sah_refine_depth, num_heads)
-        self.dsm_head = SatelliteDSMHead(**head_kw) if dsm_enabled else None
         self.matching_head = (SatelliteMatchingHead(embed_dim, matching_dim, matching_temperature)
                               if matching_mode == 'direct' else None)
 
@@ -112,29 +106,34 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     def solve(self, x0, pos, satellite, calls=16, matching=None,
-              initial_z=None, satellite_spatial=None, return_satellite_state=False):
-        """Update UAV and satellite states together on each solver call."""
+              initial_z=None, satellite_spatial=None, satellite_mask=None, alignment_prior=None,
+              return_satellite_state=False):
+        """Solve recurrent UAV states against a fixed satellite-map query.
+
+        ``satellite_spatial`` is accepted only for call-site compatibility and
+        deliberately ignored: satellite state is not recurrent in Ortho.
+        """
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
-        sat = sat0 if satellite_spatial is None else torch.cat((sat0[:, :1], satellite_spatial), dim=1)
+        sat = sat0
         grid_h, grid_w = satellite['grid_size']
         sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        z, sat = self.solve_iterations(x0, pos, sat, sat_pos, calls=calls,
+        z, sat = self.solve_iterations(x0, pos, sat, sat_pos, satellite_mask, calls=calls,
                                        initial_z=initial_z, satellite0=sat0)
         geo = self.satellite_readout(z, sat, sat0, sat_pos, (grid_h, grid_w), matching,
+                                     satellite_mask, alignment_prior,
                                      return_satellite_state)
         return z, geo
 
-    def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, matching=None, return_satellite_state=False):
+    def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, matching=None, satellite_mask=None,
+                         alignment_prior=None, return_satellite_state=False):
         """Read alignment and optional dense outputs from an existing solver state."""
         grid_h, grid_w = grid_hw
-        phi, view, phi_steps = self.alignment_head(sat, sat_pos, camera_tokens=z[:, 0][None],
+        phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask, camera_tokens=z[:, 0][None],
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
+                                                    alignment_prior=alignment_prior,
                                                     return_steps=True)
         geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0]}
-        if self.dsm_head is not None:
-            geo['dsm_height'] = self.dsm_head((sat0 if self.dsm_source == 'static' else sat)[:, 1:],
-                                                              (grid_h, grid_w), sat_pos[:, 1:])
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
         if matching is not None:
@@ -152,10 +151,27 @@ class Terra3RNetwork(nn.Module):
         """Run the original solver without a satellite state."""
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
+    def solver_step(self, z, x0, pos, satellite0=None, satellite_pos=None, satellite_mask=None, metrics=None):
+        """One shared solver call for offline, training, and full-window streaming.
+
+        Satellite tokens are a fixed map query on every call.  They read the
+        current UAV Frame state; only the UAV solver state is recurrent.
+        """
+        block = self.block
+        batch, views, patches, dim = z.shape
+        frame = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
+        frame = frame.reshape(batch, views, patches, dim)
+        satellite = None
+        if satellite0 is not None:
+            satellite = self.refiner(block, frame, satellite0, satellite_pos, satellite_mask, metrics=metrics)
+            if self.uav_satellite_injection is not None:
+                frame = self.uav_satellite_injection(frame, satellite, satellite_mask, metrics=metrics)
+        uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
+        return block._rescale(uav).reshape(batch, views, patches, dim), satellite
+
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
                          initial_z=None,
                          satellite0=None, cross_metrics=None):
-        block = self.block
         z = x0.clone() if initial_z is None else initial_z.clone()
         single = z.ndim == 3
         if single:
@@ -164,16 +180,9 @@ class Terra3RNetwork(nn.Module):
         if satellite0 is None:
             satellite0 = satellite
         for step in range(calls):
-            frame = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
-            frame = frame.reshape(batch, views, patches, dim)
-            uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
-            z = block._rescale(uav).reshape(batch, views, patches, dim)
+            metrics = {} if satellite0 is not None and cross_metrics is not None else None
+            z, satellite = self.solver_step(z, x0, pos, satellite0, satellite_pos, satellite_mask, metrics)
             if satellite is not None:
-                metrics = {} if cross_metrics is not None else None
-                satellite = self.refiner(block, z, satellite, satellite0, satellite_pos, satellite_mask,
-                                         metrics=metrics)
-                if self.uav_satellite_injection is not None:
-                    z = self.uav_satellite_injection(z, satellite, satellite_mask, metrics=metrics)
                 if metrics is not None:
                     valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
                     metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
