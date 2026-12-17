@@ -65,7 +65,7 @@ class SolverBlock(nn.Module):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
 class SatelliteMatchingBlock(nn.Module):
-    """Read the current UAV Frame state with a fixed satellite-map query."""
+    """Read UAV frame features with a dynamic view query and fixed spatial queries."""
     def __init__(self, block):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
@@ -90,7 +90,7 @@ class SatelliteMatchingBlock(nn.Module):
 
     def forward(self, block, uav_frame, satellite0, satellite_pos, satellite_state=None,
                 satellite_mask=None, metrics=None):
-        """Recurrent satellite update with a fixed-map query."""
+        """Update the recurrent satellite state after frame attention."""
         dim = uav_frame.shape[-1]
         batch = satellite0.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)
@@ -98,9 +98,9 @@ class SatelliteMatchingBlock(nn.Module):
         previous = satellite0 if satellite_state is None else satellite_state
         sat_input = previous + self.satellite_inj(block.inj_norm(satellite0))
         sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
-        # Keep correspondence queries anchored in the original DOP features,
-        # while the residual/MLP path carries the dynamic satellite state.
-        crossed = self.satellite_cross(sat, self.satellite_cross_gates, context=uav, query=satellite0)
+        # Only the view query follows the current state. DOP queries stay anchored to S0.
+        query = torch.cat((sat[:, :1], satellite0[:, 1:]), dim=1)
+        crossed = self.satellite_cross(sat, self.satellite_cross_gates, context=uav, query=query)
         update = self.satellite_cross_gate.tanh().to(sat.dtype) * (crossed - sat)
         if metrics is not None:
             valid = satellite_mask[..., None] if satellite_mask is not None else 1
