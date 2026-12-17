@@ -6,12 +6,14 @@ if __name__ == '__main__':
 
 from dataclasses import dataclass
 from itertools import islice
+import math
 from time import perf_counter
 
 import torch
 
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.sah import satellite_axes
+from eval.alignment import global_alignment
 
 
 def rotate_alignment(phi, rotation):
@@ -57,6 +59,10 @@ class TerraStreamingState:
     refresh_count: int = 0
     cache_rebuild_count: int = 0
     steps: int = 0
+    active_crop: object | None = None
+    last_output_crop: object | None = None
+    frames_since_crop: int = 0
+    crop_update_count: int = 0
 
 
 class TerraStreamingAlignment:
@@ -68,9 +74,16 @@ class TerraStreamingAlignment:
     """
     def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), anchors=6, recent=6, memory=16,
                  memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=True,
-                 refresh_check=4, refresh_tau=.02, canonical_options=None):
+                 refresh_check=4, refresh_tau=.02, canonical_options=None,
+                 crop_manager=None, initial_crop=None, crop_policy=None):
         if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
             raise ValueError('Invalid cached streaming window settings')
+        if initial_crop is not None:
+            satellite_image, satellite_gsd = initial_crop.image, initial_crop.gsd
+            satellite_origin_xy = initial_crop.pixels_to_global(
+                torch.zeros(2, device=initial_crop.image.device)).detach()
+        if crop_manager is not None and initial_crop is None:
+            raise ValueError('dynamic crop streaming requires an initialized SatelliteCrop')
         self.model, self.satellite_image = model, satellite_image.detach().clone()
         self.gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
         self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32).clone()
@@ -78,8 +91,64 @@ class TerraStreamingAlignment:
         self.memory_stride, self.bootstrap_calls, self.calls = memory_stride, bootstrap_calls, calls
         self.enable_refresh, self.refresh_check, self.refresh_tau = enable_refresh, refresh_check, refresh_tau
         self.canonical_options = canonical_options or {}
+        self.crop_manager, self.crop_policy = crop_manager, crop_policy
+        self.active_crop = initial_crop
         self.state = None
         self.last_id = None
+
+    @torch.inference_mode()
+    def _encode_active_crop(self):
+        enc = self.model.satellite_encoder
+        return enc.backbone((self.satellite_image[None] - enc._mean) / enc._std).detach()
+
+    @staticmethod
+    def _track_heading(camera_xy, fallback):
+        finite = camera_xy[torch.isfinite(camera_xy).all(-1)]
+        if len(finite) < 2:
+            return float(fallback)
+        delta = finite[-1] - finite[-2]
+        if float(delta.norm()) < 1e-6:
+            return float(fallback)
+        return float(torch.atan2(delta[1], delta[0]))
+
+    @torch.inference_mode()
+    def _maybe_update_crop(self, output, new_frames):
+        """Schedule the following window's crop from this window's prediction."""
+        state, manager, policy = self.state, self.crop_manager, self.crop_policy
+        crop = state.active_crop
+        if manager is None or policy is None or crop is None:
+            return None
+        aligned = global_alignment(output, state.output_origin, state.output_scale,
+                                   state.global_phi, crop=crop)
+        points = aligned['points_xy_m'][-new_frames:].reshape(-1, 2)
+        cameras = aligned['camera_xy_m'][-new_frames:]
+        finite = points[torch.isfinite(points).all(-1)]
+        coverage = float(crop.contains_global(finite).float().mean()) if len(finite) else 0.
+        heading = self._track_heading(cameras, crop.heading_rad)
+        heading_delta = math.atan2(math.sin(heading - crop.heading_rad), math.cos(heading - crop.heading_rad))
+        frames = state.frames_since_crop + new_frames
+        if not policy.should_update(frames, coverage, heading_delta):
+            state.frames_since_crop = frames
+            return {'updated': False, 'coverage': coverage, 'heading_rad': heading}
+        if not len(finite):
+            state.frames_since_crop = frames
+            return {'updated': False, 'coverage': coverage, 'heading_rad': heading, 'reason': 'no_finite_points'}
+        next_crop = manager.crop_from_points(finite, heading)
+        # Satellite tokens are crop-coordinate dependent. Re-encode and reset
+        # only this state; the UAV streaming memory is deliberately preserved.
+        self.satellite_image = next_crop.image.detach().clone()
+        state.satellite_features = self._encode_active_crop()
+        state.satellite_spatial = None
+        state.satellite_gsd = torch.as_tensor(next_crop.gsd, device=self.satellite_image.device).expand(2)
+        state.satellite_origin_xy = next_crop.pixels_to_global(
+            torch.zeros(2, device=self.satellite_image.device)).detach()
+        state.satellite_hw = next_crop.hw
+        state.last_output_crop, state.active_crop = crop, next_crop
+        self.active_crop = next_crop
+        state.cache_key, state.held_cache = None, None
+        state.frames_since_crop, state.crop_update_count = 0, state.crop_update_count + 1
+        return {'updated': True, 'coverage': coverage, 'heading_rad': heading,
+                'crop_id': next_crop.crop_id, 'crop_hw': next_crop.hw}
 
     def _encode(self, images, reference=False):
         n, _, height, width = images.shape
@@ -105,8 +174,7 @@ class TerraStreamingAlignment:
             raise ValueError('Bootstrap requires one new session and exactly anchors frames')
         self.hw = tuple(images.shape[-2:])
         x0, pos = self._encode(images, reference=True)
-        enc = self.model.satellite_encoder
-        features = enc.backbone((self.satellite_image[None] - enc._mean) / enc._std)
+        features = self._encode_active_crop()
         satellite = self.model.encode_satellite(self.satellite_image[None], features=features)
         z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls, return_satellite_state=True)
         output = self.model.decode(z, *self.hw, pos)
@@ -123,7 +191,8 @@ class TerraStreamingAlignment:
             geo['satellite_spatial'].detach(), self.gsd, self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]),
             geo['phi'].detach(), canonical['origin'].detach(),
             canonical['scale'].detach(), pose.detach(), canonical['origin'].detach(),
-            canonical['scale'].detach(), torch.eye(3, device=pose.device, dtype=pose.dtype), [])
+            canonical['scale'].detach(), torch.eye(3, device=pose.device, dtype=pose.dtype), [],
+            active_crop=self.active_crop, last_output_crop=self.active_crop)
         self.last_id = ids[-1]
         return {'frame_ids': ids, 'output': output, 'state': self.state, 'refresh': False}
 
@@ -225,6 +294,7 @@ class TerraStreamingAlignment:
         if refresh:
             sah_change = float((state.global_phi - old_phi).norm())
         output = model.decode(z, *self.hw, pos)
+        crop_update = self._maybe_update_crop(output, len(new_ids))
         state.recent_ids.extend(new_ids)
         while len(state.recent_ids) > self.recent_limit:
             old = state.recent_ids.pop(0)
@@ -251,7 +321,8 @@ class TerraStreamingAlignment:
             state.refresh_checks.append(check)
         return {'frame_ids': ids, 'output': output, 'state': state, 'refresh': refresh,
                 'refresh_check': check if checked else None,
-                'latency_ms': latency_ms, 'new_frames': len(new_ids)}
+                'latency_ms': latency_ms, 'new_frames': len(new_ids),
+                'crop_update': crop_update, 'crop_for_output': state.last_output_crop}
 
     def sequence(self, images, new_frames=3):
         """Consume an iterable lazily, solving anchors and then one to three frames."""
