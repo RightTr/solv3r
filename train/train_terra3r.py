@@ -189,6 +189,9 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
             if rank != 0:
                 dist.barrier()
                 continue
+            # Preserve the completed optimizer step even if validation fails.
+            save_state(output, model, criterion, optimizer, scheduler, step + 1, args,
+                       rank_rng=rank_rng, best_score=best_score)
             model.eval()
             eval_calls = config['validation'].get('eval_solver_calls', [args.solver_calls])
             adaptive_options = config['validation'].get('adaptive', DEFAULT_ADAPTIVE)
@@ -229,8 +232,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score
-            save_state(output, model, criterion, optimizer, scheduler, step + 1, args,
-                       rank_rng=rank_rng, best_score=best_score, best=improved)
+                save_state(output, model, criterion, optimizer, scheduler, step + 1, args,
+                           rank_rng=rank_rng, best_score=best_score, best=True)
             dist.barrier()
 
     dist.destroy_process_group()

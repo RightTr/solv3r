@@ -1,5 +1,6 @@
 """Terra3R validation metrics, convergence tracing and ablations."""
 import math
+from itertools import zip_longest
 
 import torch
 from torch.utils.data import Subset
@@ -128,10 +129,19 @@ def alignment_metrics(pred, sample, canonical_options=None):
 
 
 def average_metrics(rows):
-    keys = set().union(*(row.keys() for row in rows))
-    return {key: sum(row[key] for row in rows if key in row) / sum(key in row for row in rows)
-            for key in keys}
-
+    """Average scalar metrics and per-frame coverage over contributing windows."""
+    result = {}
+    for key in set().union(*(row.keys() for row in rows)):
+        values = [row[key] for row in rows if key in row]
+        if isinstance(values[0], list):
+            # Short windows contribute only to frame positions they contain.
+            result[key] = []
+            for column in zip_longest(*values):
+                present = [x for x in column if x is not None]
+                result[key].append(sum(present) / len(present))
+        else:
+            result[key] = sum(values) / len(values)
+    return result
 
 
 def _poses_and_scales(outputs, targets, canonical_options=None):

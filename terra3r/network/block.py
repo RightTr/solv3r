@@ -71,7 +71,7 @@ class SolverBlock(nn.Module):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
 class SatelliteMatchingBlock(nn.Module):
-    """Read the current UAV Frame state with a fixed satellite-map query."""
+    """Read UAV frame features with a dynamic view query and fixed spatial queries."""
     def __init__(self, block):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
@@ -90,7 +90,7 @@ class SatelliteMatchingBlock(nn.Module):
 
     def forward(self, block, uav_frame, satellite0, satellite_pos, satellite_state=None,
                 satellite_mask=None, metrics=None):
-        """Recurrent satellite update with a fixed-map query."""
+        """Update the recurrent satellite state after frame attention."""
         dim = uav_frame.shape[-1]
         batch = satellite0.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)

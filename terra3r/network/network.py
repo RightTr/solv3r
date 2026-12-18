@@ -90,10 +90,10 @@ class Terra3RNetwork(nn.Module):
     def solve(self, x0, pos, satellite, calls=16,
               initial_z=None, satellite_spatial=None, satellite_mask=None,
               alignment_init=None, previous_view=None, return_satellite_state=False):
-        """Solve recurrent UAV states against a fixed satellite-map query.
+        """Solve with a recurrent view query and fixed satellite spatial queries.
 
         ``satellite_spatial`` is accepted only for call-site compatibility and
-        deliberately ignored: satellite state is not recurrent in Ortho.
+        ignored. Satellite state recurs within this solve only.
         """
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         sat = sat0
@@ -136,8 +136,8 @@ class Terra3RNetwork(nn.Module):
                     satellite_mask=None, metrics=None):
         """One shared solver call for offline, training, and full-window streaming.
 
-        Satellite tokens use a fixed map query on every call while their state
-        and the UAV state both recur across calls.
+        The view query comes from the current satellite frame output. Spatial
+        queries come from the initial map. Both token states recur across calls.
         """
         block = self.block
         batch, views, patches, dim = z.shape
