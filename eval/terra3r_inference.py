@@ -199,7 +199,7 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
             if args.animate:
                 history.append(archived_cameras(archive, solver.state, device))
         (out / 'cache_metrics.json').write_text(json.dumps({
-            'refresh_count': solver.state.refresh_count, 'cache_rebuild_count': solver.state.cache_rebuild_count,
+            'refresh_count': solver.state.refresh_count,
             'refresh_checks': solver.state.refresh_checks,
             'held_frames': len(solver.state.anchor_ids) + len(solver.state.memory_ids),
             'active_frames': len(solver.state.recent_ids),

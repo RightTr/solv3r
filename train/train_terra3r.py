@@ -17,7 +17,7 @@ from .validation import (se3_xy_trajectory_error, trajectory_metrics,
                          validation_rollout, geometry_metrics, alignment_metrics,
                          average_metrics, satellite_ablation_inputs)
 from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs,
-                            TrainingStep, prepare_matching_labels, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
+                            TrainingStep, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
                             configure_trainable, make_args, build_optimizer)
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -52,7 +52,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
                                          'loss': config['loss'], 'validation': config['validation'],
-                                         'trainable': 'frozen_solver_and_geometry_heads_trainable_satellite'}, indent=2))
+                                         'trainable': 'frozen_solver_trainable_satellite_and_geometry_heads'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     crop_options = config.get('satellite_crop', {})
@@ -204,7 +204,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
             records = {call: [] for call in eval_calls}
             ablation_records = {name: [] for name in ('wrong', 'shuffle')} if use_satellite_ablation else {}
             with torch.no_grad():
-                match_rng = torch.Generator(device=device).manual_seed(args.seed)
                 for index, val in enumerate(tqdm(val_loader, desc='Validation', unit='window', leave=False)):
                     val = move(val, device)
                     variants = satellite_ablation_inputs(val_base, val, model.patch_size, args.seed + index) \
@@ -214,9 +213,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         if variants:
                             val['uav_features'] = model.encode_images(val['rgb'])
-                        matching = None
-                        if criterion.lambda_matching:
-                            matching = {'labels': prepare_matching_labels(model, val, criterion, match_rng)}
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
                             return {**{key: float(value) for key, value in losses.items()},
@@ -224,14 +220,14 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
                         values_by_call, _, _ = validation_rollout(
                             model, val, eval_calls, None, ablation_metrics,
-                            uav_inputs, baseline_call=args.solver_calls, matching=matching)
+                            uav_inputs, baseline_call=args.solver_calls)
                         for call in eval_calls:
                             records[call].append(values_by_call[call])
                         for name, image in variants.items():
                             val['satellite'] = image
                             controls, _, _ = validation_rollout(
                                 model, val, [args.solver_calls], None, ablation_metrics,
-                                uav_inputs, baseline_call=args.solver_calls, matching=matching)
+                                uav_inputs, baseline_call=args.solver_calls)
                             ablation_records[name].append(controls[args.solver_calls])
             model.train()
             keep_frozen_eval(model)

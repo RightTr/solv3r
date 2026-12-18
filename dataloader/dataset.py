@@ -1,6 +1,5 @@
 """Independent MovingDrone windows with noisy-prior local DOP crops."""
 from collections import OrderedDict
-from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -76,7 +75,6 @@ class TerraDataset(Dataset):
         if len(self.reference_tilt) != 2:
             raise ValueError('reference_tilt_deg must contain roll and pitch')
         self._dop_cache = OrderedDict()
-        self._dsm_cache = OrderedDict()
 
     def __len__(self):
         return len(self.dataset)
@@ -91,35 +89,6 @@ class TerraDataset(Dataset):
         while len(self._dop_cache) > self.full_dop_cache_size:
             self._dop_cache.popitem(last=False)
         return cached
-
-    def _crop_dsm(self, sample, crop):
-        sequence = Path(sample['sequence'])
-        path = sequence / 'dsm_dop_view.npz'
-        if not path.is_file():
-            path = sequence / 'dsm.npz'
-        key = path.resolve()
-        cached = self._dsm_cache.pop(key, None)
-        if cached is None:
-            with np.load(path) as raster:
-                height = torch.from_numpy(raster['height'].astype(np.float32, copy=False))
-                bounds = raster['bounds'].tolist()
-            valid = torch.isfinite(height) & (height > -9000)
-            cached = torch.stack((torch.where(valid, height, 0.), valid.float())), bounds
-        self._dsm_cache[key] = cached
-        while len(self._dsm_cache) > self.full_dop_cache_size:
-            self._dsm_cache.popitem(last=False)
-        values, (left, bottom, right, top) = cached
-        rows, cols = torch.meshgrid(torch.arange(crop.hw[0], dtype=torch.float32),
-                                    torch.arange(crop.hw[1], dtype=torch.float32), indexing='ij')
-        xy = crop.pixels_to_global(torch.stack((cols, rows), dim=-1))
-        x = (xy[..., 0] - left) / (right - left)
-        y = (top - xy[..., 1]) / (top - bottom)
-        grid = (2 * torch.stack((x, y), dim=-1) - 1)[None]
-        # The aligned export shares the RGB grid, including its endpoint convention.
-        aligned = path.name == 'dsm_dop_view.npz'
-        dsm, support = F.grid_sample(values[None], grid, align_corners=aligned, padding_mode='border')[0]
-        mask = crop.valid_mask & (support > .9999) & (x >= 0) & (x <= 1) & (y >= 0) & (y <= 1)
-        return dsm, mask
 
     def __getitem__(self, index):
         sample = self.dataset[index]

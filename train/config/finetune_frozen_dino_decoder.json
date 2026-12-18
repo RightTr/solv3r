@@ -1,6 +1,5 @@
 {
   "model": {"matching_head": true},
-  "model": {"matching_head": true},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"

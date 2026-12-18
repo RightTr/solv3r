@@ -3,10 +3,8 @@ from contextlib import nullcontext
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .satellite import satellite_loss
-from .matching import uav_to_satellite_loss
 from .solv3r_loss import solv3r_loss
 from .geometry import relative_geometry_loss
 from .matching import matching_loss

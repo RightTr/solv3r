@@ -278,7 +278,7 @@ def token_rms_delta(current, previous):
 DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_error_increase': .05}
 
 
-def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16, matching=None):
+def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
     """Evaluate fixed calls, with optional extra evaluations for adaptive stopping."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')

@@ -4,8 +4,6 @@
 """The Solv3R network: image encoder, solver block, output heads."""
 from __future__ import annotations
 
-from copy import deepcopy
-
 import torch
 from torch import nn
 
@@ -32,7 +30,6 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, matching_head=False):
                  head_heads=6, decode_chunk_size=8, matching_head=False):
         super().__init__()
         self.patch_size = patch_size
@@ -121,17 +118,16 @@ class Terra3RNetwork(nn.Module):
         return z, geo
 
     def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, satellite_mask=None,
-                         alignment_init=None, previous_view=None, return_satellite_state=False,
-                         *, satellite_gsd=None, satellite_valid_mask=None):
+                         alignment_init=None, previous_view=None, return_satellite_state=False):
         """Read alignment and optional recurrent state from an existing solver state."""
         grid_h, grid_w = grid_hw
         phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask,
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
                                                     alignment_init=alignment_init, previous_view=previous_view,
                                                     return_steps=True)
-        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0]}
-        geo.update(self.decode_satellite_dsm(sat, sat_pos, grid_h * self.patch_size, grid_w * self.patch_size,
-                                             gsd=satellite_gsd, valid_mask=satellite_valid_mask))
+        height = self.decode_satellite_height(sat, sat_pos, grid_h * self.patch_size, grid_w * self.patch_size)
+        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0],
+               'satellite_height': height[0]}
         if alignment_init is not None:
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
         if return_satellite_state:

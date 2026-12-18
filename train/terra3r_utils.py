@@ -11,7 +11,6 @@ import torch
 from safetensors.torch import load_file
 
 from solv3r.model import remap_checkpoint
-from terra3r.loss.matching import direct_matching_labels
 
 
 def keep_frozen_eval(model):
@@ -30,7 +29,6 @@ def load_base(model, path):
     if missing or unexpected:
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
-    model.satellite_height_head.load_state_dict(model.depth_head.state_dict())
     model.refiner.initialize_from(model.block)
     model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
@@ -78,17 +76,9 @@ def predict(model, sample, steps=16):
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
     z, geo = model.solve(x0, pos, sat, calls=steps,
                          satellite_mask=satellite_token_mask(sample, sat_features),
-                         alignment_init=alignment_init(sample, x0.device),
-                         satellite_gsd=sample.get('satellite_gsd'),
-                         satellite_valid_mask=sample.get('satellite_valid_mask'))
+                         alignment_init=alignment_init(sample, x0.device))
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
-
-def prepare_matching_labels(model, sample, criterion, generator=None):
-    grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
-    return direct_matching_labels(sample, model.patch_size, grid,
-                                  max_queries=criterion.matching_queries, generator=generator)
-
 
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, rdd=None, backprop_mode=None):
@@ -163,6 +153,8 @@ class TrainingStep(torch.nn.Module):
         for i, sample in enumerate(samples):
             token_count = int(lengths[i])
             height, width = sample['satellite'].shape[-2:]
+            satellite_height = model.decode_satellite_height(
+                satellite[i:i + 1, :token_count], positions[i:i + 1, :token_count], height, width)[0]
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
                    'view_state': view[i], 'satellite_height': satellite_height}
             if model.matching_head is not None:
@@ -206,7 +198,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_ortho_relative_dsm_v4', sah_parameterization='pixel_v1',
+                 architecture='terra_ortho_height_v2', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
                  sah_single_initialization='initial_correction_view_v1')
     path = output / 'latest.pt'
@@ -220,8 +212,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_ortho_relative_dsm_v4':
-        raise ValueError('Resume requires the Solv3R-initialized relative DSM head')
+    if state.get('architecture') != 'terra_ortho_height_v2':
+        raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Resume checkpoint uses incompatible SAH coordinates')
     if state.get('sah_single_initialization') != 'initial_correction_view_v1':
@@ -242,7 +234,7 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_trainable(model):
-    """Train satellite modules while freezing the pretrained solver and geometry heads."""
+    """Freeze the encoder/solver; train satellite modules and geometry heads."""
     model.requires_grad_(False)
     model.encoder.requires_grad_(False)
     model.satellite_encoder.backbone.requires_grad_(False)
@@ -289,6 +281,7 @@ def make_args(default_config=None):
     parser.add_argument('--qkv-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
     parser.add_argument('--height-lr', type=float, default=1e-4)
+    parser.add_argument('--geometry-head-lr', type=float, default=3e-6)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--weight-decay', type=float)
@@ -315,6 +308,8 @@ def make_args(default_config=None):
 def build_optimizer(model, criterion, args):
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
     groups = [
+        {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
+                   list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
         {'params': list(model.refiner.satellite_cross.parameters()) + list(model.refiner.uav_cross.parameters()),
          'lr': args.qkv_lr, 'name': 'bidirectional_cross'},
