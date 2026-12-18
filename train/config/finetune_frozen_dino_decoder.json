@@ -64,8 +64,10 @@
       "point_3d": 0.2
     },
     "height_weights": {
-      "centered": 1.0,
-      "gradient": 0.5
+      "height": 1.0,
+      "normal": 1.0,
+      "confidence": 0.05,
+      "confidence_threshold_m": 1.0
     },
     "geometry_weights": {
       "point_weight": 10.0,

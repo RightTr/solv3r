@@ -149,10 +149,9 @@ class TrainingStep(torch.nn.Module):
         for i, sample in enumerate(samples):
             token_count = int(lengths[i])
             height, width = sample['satellite'].shape[-2:]
-            satellite_height = model.decode_satellite_height(
-                satellite[i:i + 1, :token_count], positions[i:i + 1, :token_count], height, width)[0]
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
-                   'view_state': view[i], 'satellite_height': satellite_height}
+                   'view_state': view[i]}
+            geo.update(model.decode_satellite_dsm(satellite[i:i + 1, :token_count], height, width))
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
             losses.append(self.criterion(pred, sample))
@@ -191,7 +190,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_ortho_height_v2', sah_parameterization='pixel_v1',
+                 architecture='terra_ortho_dpt_dsm_v3', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
                  sah_single_initialization='initial_correction_view_v1')
     path = output / 'latest.pt'
@@ -205,7 +204,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_ortho_height_v2':
+    if state.get('architecture') != 'terra_ortho_dpt_dsm_v3':
         raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Resume checkpoint uses incompatible SAH coordinates')

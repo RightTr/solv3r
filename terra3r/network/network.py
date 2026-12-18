@@ -62,9 +62,7 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates)
-        self.satellite_height_head = SatelliteHeightHead(
-            in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
-            patch_size=patch_size, rope=self.rope)
+        self.satellite_height_head = SatelliteHeightHead(embed_dim, patch_size)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -115,18 +113,19 @@ class Terra3RNetwork(nn.Module):
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
                                                     alignment_init=alignment_init, previous_view=previous_view,
                                                     return_steps=True)
-        height = self.decode_satellite_height(sat, sat_pos, grid_h * self.patch_size, grid_w * self.patch_size)
-        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0],
-               'satellite_height': height[0]}
+        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0]}
+        geo.update(self.decode_satellite_dsm(sat, grid_h * self.patch_size, grid_w * self.patch_size))
         if alignment_init is not None:
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
         return geo
 
-    def decode_satellite_height(self, satellite, satellite_pos, height, width):
-        """Decode signed relative height from final Satellite Spatial Tokens."""
-        return self.satellite_height_head(satellite[:, 1:], height, width, satellite_pos[:, 1:])
+    def decode_satellite_dsm(self, satellite, height, width):
+        """Read one crop from the final state, excluding its view token."""
+        dsm, logits = self.satellite_height_head(satellite[:, 1:], height, width)
+        return {'satellite_dsm': dsm[0], 'satellite_dsm_conf_logits': logits[0],
+                'satellite_dsm_confidence': logits[0].sigmoid()}
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""

@@ -3,6 +3,7 @@ from contextlib import nullcontext
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .satellite import satellite_loss
 from .solv3r_loss import solv3r_loss
@@ -10,34 +11,41 @@ from .geometry import relative_geometry_loss
 from ..network.cameras import canonicalize_geometry
 
 
-def satellite_height_loss(predicted, targets, weights=None):
-    """Translation-invariant sparse relative-height supervision in crop pixels."""
-    weights = {'centered': 1., 'gradient': .5, **(weights or {})}
-    target = targets['satellite_height_gt'].float()
-    mask = targets['satellite_height_mask'].bool() & torch.isfinite(target) & torch.isfinite(predicted)
-    zero = predicted.sum() * 0
-    if not mask.any():
-        return {'sat_height_total': zero, 'sat_height_loss': zero, 'sat_height_gradient_loss': zero,
-                'sat_height_valid_fraction': zero.detach(), 'sat_height_relative_mae_m': zero.detach(),
-                'sat_height_relative_rmse_m': zero.detach()}
-    pred = predicted.float()
-    pred_centered = pred[mask] - pred[mask].mean()
-    target_centered = target[mask] - target[mask].mean()
-    centered = torch.nn.functional.smooth_l1_loss(pred_centered / 512., target_centered / 512.)
-    gradient_terms = []
-    for pred_delta, target_delta, valid in (
-            (pred[:, 1:] - pred[:, :-1], target[:, 1:] - target[:, :-1], mask[:, 1:] & mask[:, :-1]),
-            (pred[1:] - pred[:-1], target[1:] - target[:-1], mask[1:] & mask[:-1])):
-        if valid.any():
-            gradient_terms.append(torch.nn.functional.smooth_l1_loss(
-                pred_delta[valid] / 512., target_delta[valid] / 512.))
-    gradient = torch.stack(gradient_terms).mean() if gradient_terms else zero
-    error_m = (pred_centered - target_centered).abs() * targets['satellite_gsd'].float()
-    return {'sat_height_total': weights['centered'] * centered + weights['gradient'] * gradient,
-            'sat_height_loss': centered, 'sat_height_gradient_loss': gradient,
-            'sat_height_valid_fraction': mask.float().mean().detach(),
-            'sat_height_relative_mae_m': error_m.mean().detach(),
-            'sat_height_relative_rmse_m': error_m.square().mean().sqrt().detach()}
+def satellite_height_loss(geo, targets, weights=None):
+    """Metric orthographic height, surface-normal and confidence supervision."""
+    weights = {'height': 1., 'normal': 1., 'confidence': .05,
+               'confidence_threshold_m': 1., **(weights or {})}
+    pred = geo['satellite_dsm'].float()
+    logits = geo['satellite_dsm_conf_logits'].float()
+    target = targets['satellite_dsm_gt'].float()
+    mask = targets['satellite_dsm_mask'].bool() & torch.isfinite(target)
+    zero = (pred.sum() + logits.sum()) * 0.
+    height = normal = confidence = mae = rmse = zero
+    if mask.any():
+        valid_target = target[mask]
+        residual = (pred[mask] - valid_target).abs()
+        # Orthographic camera depth gives a positive weighting distance.
+        depth = valid_target.max() + 150. - valid_target
+        depth_weight = depth.reciprocal()
+        height = (residual * depth_weight).sum() / depth_weight.sum()
+        label = (residual.detach() < weights['confidence_threshold_m']).float()
+        confidence = F.binary_cross_entropy_with_logits(logits[mask], label)
+        mae = residual.detach().mean()
+        rmse = residual.detach().square().mean().sqrt()
+        cells = mask[:-1, :-1] & mask[:-1, 1:] & mask[1:, :-1]
+        if cells.any():
+            gsd = targets['satellite_gsd'].float()
+            def surface_normal(z):
+                dx = (z[:-1, 1:] - z[:-1, :-1])[cells] / gsd
+                dy = (z[1:, :-1] - z[:-1, :-1])[cells] / gsd
+                return F.normalize(torch.stack((-dx, -dy, torch.ones_like(dx)), dim=-1), dim=-1)
+            normal = (1. - (surface_normal(pred) * surface_normal(target)).sum(dim=-1)).clamp_min(0).mean()
+    return {'sat_height_total': weights['height'] * height + weights['normal'] * normal
+                                + weights['confidence'] * confidence,
+            'sat_height_loss': height, 'sat_height_normal_loss': normal,
+            'sat_height_confidence_loss': confidence,
+            'sat_height_valid_fraction': mask.float().mean(),
+            'sat_height_mae_m': mae.detach(), 'sat_height_rmse_m': rmse.detach()}
 
 
 class Terra3RLoss(nn.Module):
@@ -64,6 +72,6 @@ class Terra3RLoss(nn.Module):
             geometry = self.geometry_loss(outputs, targets, canonical=canonical,
                                           canonical_options=self.canonical_options, **self.geometry_weights)
         total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
-        height = satellite_height_loss(outputs['geo_state']['satellite_height'], targets, self.height_weights)
+        height = satellite_height_loss(outputs['geo_state'], targets, self.height_weights)
         total = total + self.lambda_height * height['sat_height_total']
         return {'total': total, **geometry, **alignment, **height}

@@ -1,5 +1,6 @@
 """Independent MovingDrone windows with noisy-prior local DOP crops."""
 from collections import OrderedDict
+from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -31,26 +32,6 @@ def target_points(targets):
     return points, valid & torch.isfinite(points).all(-1)
 
 
-def rasterize_relative_height(points, valid, crop, reference_z):
-    """Rasterize observed world-Z values into a rotated crop with max pooling."""
-    height, width = crop.hw
-    pixels = crop.global_to_pixels(points[..., :2])
-    inside = (valid & torch.isfinite(points).all(-1) & torch.isfinite(pixels).all(-1)
-              & (pixels[..., 0] >= 0) & (pixels[..., 0] < width)
-              & (pixels[..., 1] >= 0) & (pixels[..., 1] < height))
-    xy = pixels.reshape(-1, 2)
-    values = ((points[..., 2] - reference_z) / crop.gsd).reshape(-1)
-    inside = inside.reshape(-1)
-    x = xy[:, 0].round().long().clamp(0, width - 1)
-    y = xy[:, 1].round().long().clamp(0, height - 1)
-    valid_source = crop.valid_mask[y, x].bool()
-    keep = inside & valid_source & torch.isfinite(values)
-    raster = values.new_full((height * width,), -torch.inf)
-    if keep.any():
-        raster.scatter_reduce_(0, y[keep] * width + x[keep], values[keep], reduce='amax', include_self=True)
-    mask = torch.isfinite(raster).reshape(height, width) & crop.valid_mask.bool()
-    return torch.where(mask, raster.reshape(height, width), torch.zeros_like(raster).reshape(height, width)), mask
-
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
@@ -77,6 +58,7 @@ class TerraDataset(Dataset):
         if len(self.reference_tilt) != 2:
             raise ValueError('reference_tilt_deg must contain roll and pitch')
         self._dop_cache = OrderedDict()
+        self._dsm_cache = OrderedDict()
 
     def __len__(self):
         return len(self.dataset)
@@ -91,6 +73,35 @@ class TerraDataset(Dataset):
         while len(self._dop_cache) > self.full_dop_cache_size:
             self._dop_cache.popitem(last=False)
         return cached
+
+    def _crop_dsm(self, sample, crop):
+        sequence = Path(sample['sequence'])
+        path = sequence / 'dsm_dop_view.npz'
+        if not path.is_file():
+            path = sequence / 'dsm.npz'
+        key = path.resolve()
+        cached = self._dsm_cache.pop(key, None)
+        if cached is None:
+            with np.load(path) as raster:
+                height = torch.from_numpy(raster['height'].astype(np.float32, copy=False))
+                bounds = raster['bounds'].tolist()
+            valid = torch.isfinite(height) & (height > -9000)
+            cached = torch.stack((torch.where(valid, height, 0.), valid.float())), bounds
+        self._dsm_cache[key] = cached
+        while len(self._dsm_cache) > self.full_dop_cache_size:
+            self._dsm_cache.popitem(last=False)
+        values, (left, bottom, right, top) = cached
+        rows, cols = torch.meshgrid(torch.arange(crop.hw[0], dtype=torch.float32),
+                                    torch.arange(crop.hw[1], dtype=torch.float32), indexing='ij')
+        xy = crop.pixels_to_global(torch.stack((cols, rows), dim=-1))
+        x = (xy[..., 0] - left) / (right - left)
+        y = (top - xy[..., 1]) / (top - bottom)
+        grid = (2 * torch.stack((x, y), dim=-1) - 1)[None]
+        # The aligned export shares the RGB grid, including its endpoint convention.
+        aligned = path.name == 'dsm_dop_view.npz'
+        dsm, support = F.grid_sample(values[None], grid, align_corners=aligned, padding_mode='border')[0]
+        mask = crop.valid_mask & (support > .9999) & (x >= 0) & (x <= 1) & (y >= 0) & (y <= 1)
+        return dsm, mask
 
     def __getitem__(self, index):
         sample = self.dataset[index]
@@ -111,7 +122,7 @@ class TerraDataset(Dataset):
         heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
         prior = InitialPosePrior(pose[:2, 3], heading, 0., 0.,
                                  max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
-        sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(index)
+        sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + (index[0] if isinstance(index, tuple) else index)
         initializer = PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m,
             heading_noise_std_deg=self.heading_noise_std_deg,
@@ -140,10 +151,7 @@ class TerraDataset(Dataset):
         sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
                                           & (point_pixels[..., 0] >= 0) & (point_pixels[..., 0] < sat_w)
                                           & (point_pixels[..., 1] >= 0) & (point_pixels[..., 1] < sat_h))
-        height_gt, height_mask = rasterize_relative_height(
-            points, valid, crop, sample['absolute_poses'][0, 2, 3])
-        sample['satellite_height_gt'] = height_gt
-        sample['satellite_height_mask'] = height_mask
+        sample['satellite_dsm_gt'], sample['satellite_dsm_mask'] = self._crop_dsm(sample, crop)
         sample['satellite_camera_pixels'] = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
         camera_pixels = sample['satellite_camera_pixels']
         sample['camera_mask'] = (torch.isfinite(camera_pixels).all(-1)
