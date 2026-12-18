@@ -1,37 +1,41 @@
 """Terra3R validation metrics, convergence tracing and ablations."""
 import math
+from pathlib import Path
 from itertools import zip_longest
 
 import torch
-from torch.utils.data import Subset
+import torch.nn.functional as F
 
 from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 
-class WrongSatellite:
-    def __init__(self, dataset):
-        base = dataset.dataset if isinstance(dataset, Subset) else dataset
-        self.dataset = base
-        windows = base.dataset
-        self.candidates = []
-        seen = set()
-        for index in range(len(base)):
-            sequence = windows.index[index][0]
-            path = windows.load_dop(sequence)['dop_path']
-            if path not in seen:
-                seen.add(path)
-                self.candidates.append((path, index))
-                if len(self.candidates) == 2:
-                    break
-        self.images = {}
+def satellite_ablation_inputs(dataset, sample, patch_size, seed):
+    """Replace only DOP RGB, retaining the original crop geometry and validity."""
+    image = sample['satellite']
+    height, width = image.shape[-2:]
+    valid = sample['satellite_crop'].valid_mask.to(image.device)
+    donors = [path for path in dataset.dataset.paths if path.parent.name != sample['scene']]
+    donor = donors[seed % len(donors)]
+    info = dataset.dataset.load_dop(donor)
+    source = dataset._full_dop(info['dop_path'])
+    source_h, source_w = source.shape[-2:]
+    left, bottom, right, top = info['dop_bounds'].tolist()
+    donor_gsd = ((right - left) / source_w + (top - bottom) / source_h) / 2
+    scale = min(float(sample['satellite_gsd']) / donor_gsd, source_h / height, source_w / width)
+    crop_h, crop_w = max(1, round(height * scale)), max(1, round(width * scale))
+    y, x = (source_h - crop_h) // 2, (source_w - crop_w) // 2
+    wrong = F.interpolate(source[None, :, y:y + crop_h, x:x + crop_w], (height, width),
+                          mode='bilinear', align_corners=False, antialias=True)[0].to(image.device)
+    wrong = torch.where(valid, wrong, image)
 
-    def image(self, dop_path):
-        for path, index in self.candidates:
-            if path != dop_path:
-                if path not in self.images:
-                    self.images[path] = self.dataset[index]['satellite']
-                return self.images[path]
-        return None
+    patches = F.pixel_unshuffle(image, patch_size)
+    complete = F.pixel_unshuffle(valid[None].float(), patch_size).bool().all(dim=0)
+    ids = complete.flatten().nonzero().flatten()
+    rng = torch.Generator(device=image.device).manual_seed(seed)
+    shuffled = patches.flatten(1).clone()
+    shuffled[:, ids] = shuffled[:, ids[torch.randperm(ids.numel(), device=image.device, generator=rng)]]
+    shuffle = F.pixel_shuffle(shuffled.reshape_as(patches), patch_size)
+    return {'wrong': wrong, 'shuffle': shuffle}
 
 
 def geometry_metrics(pred, sample):
@@ -274,8 +278,8 @@ def token_rms_delta(current, previous):
 DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_error_increase': .05}
 
 
-def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
-    """Evaluate one window at fixed calls and record a full convergence trace."""
+def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16, matching=None):
+    """Evaluate fixed calls, with optional extra evaluations for adaptive stopping."""
     features, x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
     if sat_features is None:
@@ -291,7 +295,9 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
     if patch_mask is None:
         patch_mask = torch.ones(gh * gw, dtype=torch.bool, device=x0.device)
     sat_mask = torch.cat((torch.ones(1, dtype=torch.bool, device=x0.device), patch_mask.bool())).unsqueeze(0)
-    required = set(fixed_calls) | {baseline_call} | set(range(adaptive['min_calls'], adaptive['max_calls'] + 1))
+    required = set(fixed_calls) | {baseline_call}
+    if adaptive is not None:
+        required.update(range(adaptive['min_calls'], adaptive['max_calls'] + 1))
     values, outputs, trace = {}, {}, []
     z = None
     for call in range(1, max(required) + 1):
@@ -299,18 +305,19 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
         cross = [] if call in (1, 4, 8, 12, 16) else None
         z, sat = model.solve_iterations(x0, pos, sat, sat_pos, sat_mask, calls=1, initial_z=z, satellite0=sat0,
                                         cross_metrics=cross)
-        entry = {'solver_call': call}
-        if previous_z is not None:
-            entry.update(sat_spatial_delta=token_rms_delta(sat[:, 1:], previous_sat[:, 1:]),
-                         sat_view_delta=token_rms_delta(sat[:, :1], previous_sat[:, :1]),
-                         uav_camera_delta=token_rms_delta(z[:, :1], previous_z[:, :1]),
-                         uav_spatial_delta=token_rms_delta(z[:, model.patch_start_idx:],
-                                                          previous_z[:, model.patch_start_idx:]))
-            entry['adaptive_delta'] = (entry['uav_camera_delta'] + entry['uav_spatial_delta']
-                                       + entry['sat_view_delta'])
-        if cross:
-            entry.update({key: float(value) for key, value in cross[0].items()})
-        trace.append(entry)
+        if adaptive is not None:
+            entry = {'solver_call': call}
+            if previous_z is not None:
+                entry.update(sat_spatial_delta=token_rms_delta(sat[:, 1:], previous_sat[:, 1:]),
+                             sat_view_delta=token_rms_delta(sat[:, :1], previous_sat[:, :1]),
+                             uav_camera_delta=token_rms_delta(z[:, :1], previous_z[:, :1]),
+                             uav_spatial_delta=token_rms_delta(z[:, model.patch_start_idx:],
+                                                              previous_z[:, model.patch_start_idx:]))
+                entry['adaptive_delta'] = (entry['uav_camera_delta'] + entry['uav_spatial_delta']
+                                           + entry['sat_view_delta'])
+            if cross:
+                entry.update({key: float(value) for key, value in cross[0].items()})
+            trace.append(entry)
         if call in required:
             geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), sat_mask,
                                           alignment_init=sample.get('alignment_init'))

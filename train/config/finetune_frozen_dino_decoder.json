@@ -1,5 +1,6 @@
 {
   "model": {"matching_head": true},
+  "model": {"matching_head": true},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
@@ -7,7 +8,6 @@
   "train": {
     "steps": 5000,
     "batch_size": 1,
-    "frames": 12,
     "frames": 12,
     "stride": 8,
     "image_size": [
@@ -40,6 +40,7 @@
     "validate_every": 1000,
     "val_stride": 24,
     "val_max_windows": 36,
+    "satellite_ablation": true,
     "adaptive": {
       "min_calls": 4,
       "max_calls": 16,
@@ -51,8 +52,7 @@
       8,
       12,
       16,
-      20,
-      32
+      20
     ]
   },
   "loss": {

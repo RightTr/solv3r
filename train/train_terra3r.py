@@ -15,9 +15,9 @@ from torch.utils.data.distributed import DistributedSampler
 
 from .validation import (se3_xy_trajectory_error, trajectory_metrics,
                          validation_rollout, geometry_metrics, alignment_metrics,
-                         average_metrics, DEFAULT_ADAPTIVE)
+                         average_metrics, satellite_ablation_inputs)
 from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs,
-                            TrainingStep, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
+                            TrainingStep, prepare_matching_labels, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
                             configure_trainable, make_args, build_optimizer)
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -51,15 +51,19 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
-                                         'loss': config['loss'],
-                                         'trainable': 'frozen_solver_trainable_satellite_and_geometry_heads'}, indent=2))
+                                         'loss': config['loss'], 'validation': config['validation'],
+                                         'trainable': 'frozen_solver_and_geometry_heads_trainable_satellite'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     crop_options = config.get('satellite_crop', {})
-    val_set = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
+    use_satellite_ablation = config['validation'].get('satellite_ablation', False)
+    if use_satellite_ablation and len({Path(path).parent.name for path in split['val']}) < 2:
+        raise ValueError('Wrong-satellite validation requires at least two validation scenes')
+    val_base = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_seed=args.seed, **crop_options,
                            )
+    val_set = val_base
     if args.val_max_windows is not None:
         count = min(len(val_set), args.val_max_windows)
         indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
@@ -196,24 +200,39 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
             save_state(output, model, criterion, optimizer, scheduler, step + 1, args,
                        rank_rng=rank_rng, best_score=best_score)
             model.eval()
-            eval_calls = config['validation'].get('eval_solver_calls', [args.solver_calls])
-            adaptive_options = config['validation'].get('adaptive', DEFAULT_ADAPTIVE)
+            eval_calls = sorted(set(config['validation'].get('eval_solver_calls', [])) | {args.solver_calls})
             records = {call: [] for call in eval_calls}
+            ablation_records = {name: [] for name in ('wrong', 'shuffle')} if use_satellite_ablation else {}
             with torch.no_grad():
-                for val in tqdm(val_loader, desc='Validation', unit='scene', leave=False):
+                match_rng = torch.Generator(device=device).manual_seed(args.seed)
+                for index, val in enumerate(tqdm(val_loader, desc='Validation', unit='window', leave=False)):
                     val = move(val, device)
+                    variants = satellite_ablation_inputs(val_base, val, model.patch_size, args.seed + index) \
+                        if use_satellite_ablation else {}
+                    if variants:
+                        val.pop('satellite_features', None)
                     with torch.autocast('cuda', dtype=torch.bfloat16):
-                        val_calls = args.solver_calls
+                        if variants:
+                            val['uav_features'] = model.encode_images(val['rgb'])
+                        matching = None
+                        if criterion.lambda_matching:
+                            matching = {'labels': prepare_matching_labels(model, val, criterion, match_rng)}
                         def ablation_metrics(prediction):
                             losses = criterion(prediction, val)
                             return {**{key: float(value) for key, value in losses.items()},
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
                         values_by_call, _, _ = validation_rollout(
-                            model, val, eval_calls, adaptive_options, ablation_metrics,
-                            uav_inputs, baseline_call=val_calls)
+                            model, val, eval_calls, None, ablation_metrics,
+                            uav_inputs, baseline_call=args.solver_calls, matching=matching)
                         for call in eval_calls:
                             records[call].append(values_by_call[call])
+                        for name, image in variants.items():
+                            val['satellite'] = image
+                            controls, _, _ = validation_rollout(
+                                model, val, [args.solver_calls], None, ablation_metrics,
+                                uav_inputs, baseline_call=args.solver_calls, matching=matching)
+                            ablation_records[name].append(controls[args.solver_calls])
             model.train()
             keep_frozen_eval(model)
             validation_results = []
@@ -228,10 +247,36 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                 tqdm.write(f"step={step+1} solver_calls={call} train={log['total']:.4f} val={metrics['total']:.4f}")
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
-            (val_dir / f'step_{step + 1:06d}.json').write_text(
-                json.dumps({'step': step + 1, 'results': validation_results}, indent=2) + '\n')
-            baseline_rows = records.get(args.solver_calls, [])
-            score = average_metrics(baseline_rows)['total'] if baseline_rows else None
+            report = {'step': step + 1, 'results': validation_results}
+            if ablation_records and records[args.solver_calls]:
+                correct = records[args.solver_calls]
+                satellite_metrics = {
+                    'correct': next(row for row in validation_results
+                                    if row['solver_calls'] == args.solver_calls),
+                    **{name: average_metrics(rows) for name, rows in ablation_records.items()},
+                }
+                rmse = 'camera_trajectory_satellite_xy_rmse_m'
+                gaps = {}
+                for name, rows in ablation_records.items():
+                    differences = [other[rmse] - reference[rmse]
+                                   for other, reference in zip(rows, correct)
+                                   if rmse in other and rmse in reference
+                                   and math.isfinite(other[rmse]) and math.isfinite(reference[rmse])]
+                    gaps[name] = {'paired_windows': len(differences),
+                                  'correct_wins': sum(value > 0 for value in differences),
+                                  'mean_rmse_increase_m': sum(differences) / len(differences) if differences else None}
+                ablation = {'solver_calls': args.solver_calls, 'windows': len(correct),
+                            'conditions': satellite_metrics, 'paired_xy_rmse': gaps}
+                report['satellite_ablation'] = ablation
+                with (output / 'train.log').open('a', encoding='utf-8') as handle:
+                    handle.write(json.dumps({'split': 'validation_satellite_ablation', 'step': step + 1,
+                                             **ablation}) + '\n')
+                scores = ', '.join(f'{name}={metrics[rmse]:.3f} m' for name, metrics in satellite_metrics.items()
+                                   if rmse in metrics)
+                tqdm.write(f'step={step+1} satellite ablation solver_calls={args.solver_calls} {scores}')
+            (val_dir / f'step_{step + 1:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
+            score = next((row['total'] for row in validation_results
+                          if row['solver_calls'] == args.solver_calls), None)
             improved = score is not None and math.isfinite(score) and score < best_score
             if improved:
                 best_score = score

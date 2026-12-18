@@ -26,7 +26,6 @@
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
-    "geometry_head_lr": 3e-06,
     "satellite_resize_range": [
       0.5,
       1.0
