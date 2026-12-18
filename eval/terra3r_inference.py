@@ -70,8 +70,8 @@ def export_result(out, satellite, state, names, title, html=False):
     gsd = state.satellite_gsd.float().cpu()
     origin = state.satellite_origin_xy.float().cpu()
     height_px, width_px = state.satellite_hw
-    bounds = torch.stack((origin[0], origin[1] - height_px * gsd[1],
-                          origin[0] + width_px * gsd[0], origin[1]))
+    bounds = torch.stack((origin[0] - .5 * gsd[0], origin[1] - (height_px - .5) * gsd[1],
+                          origin[0] + (width_px - .5) * gsd[0], origin[1] + .5 * gsd[1]))
     _, gravity, x_axis, y_axis = satellite_axes(phi)
     rotation = torch.stack((x_axis, -y_axis, gravity))
     scale = phi[5].exp() * gsd.mean()
@@ -321,8 +321,10 @@ def main():
     height, width = correct.shape[-2:]
     original_gsd = args.gsd if len(args.gsd) == 2 else args.gsd * 2
     gsd = resize_gsd(torch.tensor(original_gsd), (original_height, original_width), (height, width)).tolist()
-    origin = args.origin
-    bounds = (origin[0], origin[1] - height * gsd[1], origin[0] + width * gsd[0], origin[1])
+    # CLI origin is the raster's upper-left edge; the solver uses pixel centres.
+    origin = (args.origin[0] + .5 * gsd[0], args.origin[1] - .5 * gsd[1])
+    bounds = (args.origin[0], args.origin[1] - height * gsd[1],
+              args.origin[0] + width * gsd[0], args.origin[1])
     conditions = {'correct': correct}
     if args.wrong_dop:
         wrong = satellite_image(args.wrong_dop, model.patch_size)

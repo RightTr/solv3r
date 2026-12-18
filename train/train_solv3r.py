@@ -41,7 +41,7 @@ class GeometryDataset(MovingDroneDataset):
                 raise FileNotFoundError(path)
             depth = raw.astype(np.float32) * scale
             depth[raw == 0] = 0
-            depths.append(torch.from_numpy(cv2.resize(depth, (width, height), interpolation=cv2.INTER_NEAREST).copy()))
+            depths.append(torch.from_numpy(cv2.resize(depth, (width, height), interpolation=cv2.INTER_NEAREST_EXACT).copy()))
         depth = torch.stack(depths)
         return {'poses': torch.linalg.inv(poses[:1]) @ poses, 'depth': depth,
                 'depth_mask': torch.isfinite(depth) & (depth > 0),

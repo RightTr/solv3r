@@ -69,6 +69,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
     val_loader_options = {**loader_options, 'persistent_workers': False}
     val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **val_loader_options)
     model_config = config.get('model', {})
+    if config['loss'].get('lambda_matching', 0.) and not model_config.get('matching_head'):
+        raise ValueError('lambda_matching requires model.matching_head')
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
     configure_trainable(model)
@@ -77,6 +79,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
     model = model.to(device).train()
     keep_frozen_eval(model)
     loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
+                   'matching_patch_size': model.patch_size,
                    # Frozen base weights do not imply a monitoring-only geometry
                    # loss: it must still train the satellite-mediated injection.
                    'monitor_geometry': bool(config['loss'].get('monitor_geometry', False))}
@@ -99,7 +102,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         random.setstate(rng['python'])
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
     step_module = (training_step_factory(model, criterion, config) if training_step_factory
-                   else TrainingStep(model, criterion, rdd=config.get('rdd')))
+                   else TrainingStep(model, criterion, rdd=config.get('rdd'), backprop_mode=args.backprop_mode))
     training_step = DistributedDataParallel(step_module, device_ids=[local_rank],
                                             broadcast_buffers=False, find_unused_parameters=True)
     dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,

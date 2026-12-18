@@ -71,7 +71,7 @@ class SolverBlock(nn.Module):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
 class SatelliteMatchingBlock(nn.Module):
-    """Read UAV frame features with a dynamic view query and fixed spatial queries."""
+    """Update satellite from UAV features, then write satellite context to UAV."""
     def __init__(self, block):
         super().__init__()
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
@@ -98,21 +98,21 @@ class SatelliteMatchingBlock(nn.Module):
         previous = satellite0 if satellite_state is None else satellite_state
         sat_input = previous + self.satellite_inj(block.inj_norm(satellite0))
         sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
-        uav_crossed = self.uav_cross(uav, context=sat, mask=attention_mask)
-        uav_update = uav_crossed - uav
-        if metrics is not None:
-            metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
-        uav = uav_crossed
-        # The recurrent View token follows the current state, while Spatial
-        # correspondence queries remain anchored to the original DOP tokens.
-        query = torch.cat((sat[:, :1], satellite0[:, 1:]), dim=1)
-        crossed = self.satellite_cross(sat, context=uav, query=query)
+        # As in Cross-View Splatter, the complete current satellite state is
+        # the cross-attention query; there is no fixed/dynamic hybrid query.
+        crossed = self.satellite_cross(sat, context=uav)
         update = crossed - sat
         if metrics is not None:
             valid = satellite_mask[..., None] if satellite_mask is not None else 1
             metrics['sat_cross_update_ratio'] = ((update.float() * valid).norm() /
                                                   (sat.float() * valid).norm().clamp_min(1e-8)).detach()
         sat = crossed
+        # Write the satellite state updated from UAV features back into UAV.
+        uav_crossed = self.uav_cross(uav, context=sat, mask=attention_mask)
+        uav_update = uav_crossed - uav
+        if metrics is not None:
+            metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
+        uav = uav_crossed
         if satellite_mask is None:
             sat = block._rescale(sat)
         else:

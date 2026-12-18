@@ -50,10 +50,16 @@ class SatelliteCrop:
         return tuple(self.image.shape[-2:])
 
     def contains_global(self, xy):
-        pixels = self.global_to_pixels(xy)
+        return self.valid_pixels(self.global_to_pixels(xy))
+
+    def valid_pixels(self, pixels):
+        """Pixel-centre coordinates within the crop and its source-DOP support."""
         height, width = self.hw
-        return ((pixels[..., 0] >= 0) & (pixels[..., 0] < width) &
-                (pixels[..., 1] >= 0) & (pixels[..., 1] < height))
+        finite = torch.isfinite(pixels).all(-1)
+        inside = finite & ((pixels >= -.5) & (pixels < pixels.new_tensor((width, height)) - .5)).all(-1)
+        indices = (torch.where(finite[..., None], pixels, 0.) + .5).floor().long()
+        x, y = indices[..., 0].clamp(0, width - 1), indices[..., 1].clamp(0, height - 1)
+        return inside & self.valid_mask[y, x]
 
 
 class SatelliteCropManager:

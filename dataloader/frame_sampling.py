@@ -58,7 +58,7 @@ class MixedFrameSampler:
         if key not in self.geometry:
             centers, intrinsics, scale = self._sequence(sequence)
             raw = cv2.imread(str(sequence / 'depth' / f'depth_{frame:06d}.png'), cv2.IMREAD_UNCHANGED)
-            depth = torch.from_numpy(cv2.resize(raw, (32, 18), interpolation=cv2.INTER_NEAREST).astype(np.float32)) * scale
+            depth = torch.from_numpy(cv2.resize(raw, (32, 18), interpolation=cv2.INTER_NEAREST_EXACT).astype(np.float32)) * scale
             yy, xx = torch.meshgrid(torch.arange(18), torch.arange(32), indexing='ij')
             pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1).float()
             local = (pixels @ torch.linalg.inv(intrinsics).T) * depth[..., None]

@@ -103,8 +103,8 @@ def alignment_metrics(pred, sample, canonical_options=None):
     truth_points = sample['satellite_point_pixels'].float()
     h, w = sample['satellite'].shape[-2:]
     mask_points = (mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
-                   & (truth_points[..., 0] >= 0) & (truth_points[..., 0] < w)
-                   & (truth_points[..., 1] >= 0) & (truth_points[..., 1] < h))
+                   & (truth_points[..., 0] >= -.5) & (truth_points[..., 0] < w - .5)
+                   & (truth_points[..., 1] >= -.5) & (truth_points[..., 1] < h - .5))
     if mask_points.any():
         p, t = predicted_points[mask_points], truth_points[mask_points]
         result['point_pixel_error_px'] = float((p - t).norm(dim=-1).mean())
@@ -314,6 +314,8 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
         if call in required:
             geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), sat_mask,
                                           alignment_init=sample.get('alignment_init'))
+            if model.matching_head is not None:
+                geo['matching'] = model.decode_matching(z, sat, features, sat_features[0])
             output = {**model.decode(z, h, w, pos), 'geo_state': geo,
                       'uav_features': features, 'satellite_features': sat_features[0]}
             values[call] = evaluate(output)

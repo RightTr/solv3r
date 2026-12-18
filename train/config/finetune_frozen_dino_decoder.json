@@ -1,5 +1,5 @@
 {
-  "model": {},
+  "model": {"matching_head": true},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
@@ -22,6 +22,7 @@
     "num_workers": 4,
     "log_every": 25,
     "solver_calls": 16,
+    "backprop_mode": "full",
     "crop_jitter_patches": 16,
     "output": "experiments/terra3r_ortho_height",
     "satellite_lr": 2e-05,
@@ -56,16 +57,14 @@
   },
   "loss": {
     "lambda_geometry": 1.0,
-    "lambda_alignment": 0.2,
-    "lambda_height": 0.2,
+    "lambda_alignment": 1.0,
+    "lambda_height": 1.0,
+    "lambda_matching": 0.1,
+    "matching_queries": 128,
     "alignment_weights": {
       "camera_xy": 1.0,
       "point_xy": 1.0,
       "point_3d": 0.2
-    },
-    "height_weights": {
-      "centered": 1.0,
-      "gradient": 0.5
     },
     "geometry_weights": {
       "point_weight": 10.0,

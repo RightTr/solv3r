@@ -35,16 +35,14 @@ def rasterize_relative_height(points, valid, crop, reference_z):
     """Rasterize observed world-Z values into a rotated crop with max pooling."""
     height, width = crop.hw
     pixels = crop.global_to_pixels(points[..., :2])
-    inside = (valid & torch.isfinite(points).all(-1) & torch.isfinite(pixels).all(-1)
-              & (pixels[..., 0] >= 0) & (pixels[..., 0] < width)
-              & (pixels[..., 1] >= 0) & (pixels[..., 1] < height))
+    inside = valid & torch.isfinite(points).all(-1) & crop.valid_pixels(pixels)
     xy = pixels.reshape(-1, 2)
     values = ((points[..., 2] - reference_z) / crop.gsd).reshape(-1)
     inside = inside.reshape(-1)
-    x = xy[:, 0].round().long().clamp(0, width - 1)
-    y = xy[:, 1].round().long().clamp(0, height - 1)
-    valid_source = crop.valid_mask[y, x].bool()
-    keep = inside & valid_source & torch.isfinite(values)
+    xy = torch.where(torch.isfinite(xy), xy, 0.)
+    x = (xy[:, 0] + .5).floor().long().clamp(0, width - 1)
+    y = (xy[:, 1] + .5).floor().long().clamp(0, height - 1)
+    keep = inside & torch.isfinite(values)
     raster = values.new_full((height * width,), -torch.inf)
     if keep.any():
         raster.scatter_reduce_(0, y[keep] * width + x[keep], values[keep], reduce='amax', include_self=True)
@@ -96,13 +94,14 @@ class TerraDataset(Dataset):
         sample = self.dataset[index]
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
         h, w = sample['satellite_dop_size_hw'].tolist()
-        dx, dy = (xmax - xmin) / (w - 1), (ymax - ymin) / (h - 1)
+        # DOP bounds describe pixel edges; integer coordinates are centres.
+        dx, dy = (xmax - xmin) / w, (ymax - ymin) / h
         low, high = self.satellite_resize_range
         factor = low + (high - low) * torch.rand(()).item() if low != high else low
         gsd = ((dx + dy) / 2) / factor
         source = self._full_dop(sample['satellite_dop_path'])
-        pixel_to_global = torch.tensor(((dx, 0., xmin),
-                                        (0., -dy, ymax),
+        pixel_to_global = torch.tensor(((dx, 0., xmin + .5 * dx),
+                                        (0., -dy, ymax - .5 * dy),
                                         (0., 0., 1.)), dtype=torch.float32)
         manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd,
                                        expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
@@ -111,7 +110,8 @@ class TerraDataset(Dataset):
         heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
         prior = InitialPosePrior(pose[:2, 3], heading, 0., 0.,
                                  max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
-        sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(index)
+        sample_index = index[0] if isinstance(index, tuple) else index
+        sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(sample_index)
         initializer = PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m,
             heading_noise_std_deg=self.heading_noise_std_deg,
@@ -130,25 +130,20 @@ class TerraDataset(Dataset):
         translation = crop.global_to_pixels(initialization.noisy_prior.xy)
         sample['alignment_init'] = crop.image.new_tensor(
             (0., 0., 1., 1., 0., float(torch.log(torch.tensor(256.))), translation[0], translation[1]))
-        sat_h, sat_w = crop.hw
         patch_mask = F.max_pool2d(crop.valid_mask.float()[None, None], kernel_size=14, stride=14)[0, 0] > 0
         sample['satellite_patch_mask'] = patch_mask.reshape(-1)
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])
         sample['satellite_point_pixels'] = point_pixels
         sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / crop.gsd
-        sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
-                                          & (point_pixels[..., 0] >= 0) & (point_pixels[..., 0] < sat_w)
-                                          & (point_pixels[..., 1] >= 0) & (point_pixels[..., 1] < sat_h))
+        sample['satellite_point_mask'] = valid & crop.valid_pixels(point_pixels)
         height_gt, height_mask = rasterize_relative_height(
             points, valid, crop, sample['absolute_poses'][0, 2, 3])
         sample['satellite_height_gt'] = height_gt
         sample['satellite_height_mask'] = height_mask
         sample['satellite_camera_pixels'] = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
         camera_pixels = sample['satellite_camera_pixels']
-        sample['camera_mask'] = (torch.isfinite(camera_pixels).all(-1)
-                                 & (camera_pixels[:, 0] >= 0) & (camera_pixels[:, 0] < sat_w)
-                                 & (camera_pixels[:, 1] >= 0) & (camera_pixels[:, 1] < sat_h))
+        sample['camera_mask'] = crop.valid_pixels(camera_pixels)
         return sample
 
 

@@ -81,11 +81,11 @@ def predict(model, sample, steps=16):
             'uav_features': features, 'satellite_features': sat_features[0]}
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, rdd=None):
+    def __init__(self, model, criterion, rdd=None, backprop_mode=None):
         super().__init__()
         self.model = model
         self.criterion = criterion
-        self.rdd = rdd
+        self.rdd = None if backprop_mode == 'full' else rdd
         self.rollout_info = {}
 
     def forward(self, samples, calls):
@@ -94,11 +94,15 @@ class TrainingStep(torch.nn.Module):
 
     def solve_states(self, x0, pos, tokens, positions, mask, calls):
         if self.rdd is None:
+            # Keep the recurrent UAV and satellite graphs through every call.
+            self.rollout_info = {'backprop_mode': 'full', 'train_solver_calls': calls,
+                                 'pre_calls': 0, 'grad_calls': calls}
             return self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=calls)
         total = random.choice(self.rdd['train_calls'])
         grad_calls = self.rdd['grad_calls']
         pre_calls = total - grad_calls
-        self.rollout_info = {'train_solver_calls': total, 'pre_calls': pre_calls, 'grad_calls': grad_calls}
+        self.rollout_info = {'backprop_mode': 'rdd', 'train_solver_calls': total,
+                             'pre_calls': pre_calls, 'grad_calls': grad_calls}
         if pre_calls:
             with torch.no_grad():
                 z, satellite = self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=pre_calls)
@@ -153,6 +157,9 @@ class TrainingStep(torch.nn.Module):
                 satellite[i:i + 1, :token_count], positions[i:i + 1, :token_count], height, width)[0]
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
                    'view_state': view[i], 'satellite_height': satellite_height}
+            if model.matching_head is not None:
+                geo['matching'] = model.decode_matching(
+                    z[i], satellite[i:i + 1, :token_count], features[i], sat_features[i][0])
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
             losses.append(self.criterion(pred, sample))
@@ -243,6 +250,8 @@ def configure_trainable(model):
     model.ray_head.requires_grad_(True)
     model.depth_head.requires_grad_(True)
     model.camera_head.requires_grad_(True)
+    if model.matching_head is not None:
+        model.matching_head.requires_grad_(True)
 
 
 
@@ -259,6 +268,9 @@ def make_args(default_config=None):
     parser.add_argument('--steps', type=int)
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--solver-calls', type=int)
+    parser.add_argument('--backprop-mode', choices=('full', 'rdd'),
+                        default='rdd' if config.get('rdd') else 'full',
+                        help='full: backpropagate through every solver call; rdd: use truncated RDD')
     parser.add_argument('--frames', type=int)
     parser.add_argument('--min-frames', type=int)
     parser.add_argument('--stride', type=int)
@@ -288,6 +300,8 @@ def make_args(default_config=None):
     args.frame_sampling = config.get('frame_sampling')
     args.solver_dynamics = config.get('solver_dynamics')
     args.rdd = config.get('rdd')
+    if args.backprop_mode == 'rdd' and args.rdd is None:
+        parser.error('--backprop-mode rdd requires an rdd configuration')
     return args, config
 
 
@@ -305,6 +319,9 @@ def build_optimizer(model, criterion, args):
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
         {'params': list(model.satellite_height_head.parameters()), 'lr': args.height_lr, 'name': 'satellite_height'},
     ]
+    if model.matching_head is not None:
+        groups.append({'params': list(model.matching_head.parameters()),
+                       'lr': args.qkv_lr, 'name': 'matching_head'})
     for group in groups:
         group['params'] = [p for p in group['params'] if p.requires_grad]
     groups = [group for group in groups if group['params']]

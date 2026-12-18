@@ -70,9 +70,9 @@ class MovingDroneDataset(BaseSequenceDataset):
         mask = (raw > 0) & np.isfinite(ray)
         ray[~mask] = 0
         out_h, out_w = self.image_size
-        ray = cv2.resize(ray, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+        ray = cv2.resize(ray, (out_w, out_h), interpolation=cv2.INTER_NEAREST_EXACT)
         mask = cv2.resize(mask.astype(np.uint8), (out_w, out_h),
-                          interpolation=cv2.INTER_NEAREST).astype(bool)
+                          interpolation=cv2.INTER_NEAREST_EXACT).astype(bool)
         return torch.from_numpy(ray.copy()), torch.from_numpy(mask)
 
     def load_images(self, sequence, frame_ids):
@@ -112,7 +112,8 @@ class MovingDroneDataset(BaseSequenceDataset):
                                  cv2.IMREAD_UNCHANGED)
                 depth = raw.astype(np.float32) * float(depth_info["scale_m_per_unit"])
                 depth[raw == 0] = 0
-                depth = cv2.resize(depth, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+                # Use the same half-pixel resize convention as RGB and K.
+                depth = cv2.resize(depth, (out_w, out_h), interpolation=cv2.INTER_NEAREST_EXACT)
                 depths.append(torch.from_numpy(depth.copy()))
             depths = torch.stack(depths)
             dop = self.load_dop(sequence)
@@ -171,9 +172,9 @@ class MovingDroneDataset(BaseSequenceDataset):
         dop = self.load_dop(sequence)
         xmin, ymin, xmax, ymax = dop["dop_bounds"].tolist()
         dop_h, dop_w = dop["dop_size_hw"].tolist()
-        sx, sy = (dop_w - 1) / (xmax - xmin), (dop_h - 1) / (ymax - ymin)
-        world_to_dop = torch.tensor([[sx, 0, -xmin * sx],
-                                     [0, -sy, ymax * sy], [0, 0, 1]], dtype=torch.float32)
+        sx, sy = dop_w / (xmax - xmin), dop_h / (ymax - ymin)
+        world_to_dop = torch.tensor([[sx, 0, -xmin * sx - .5],
+                                     [0, -sy, ymax * sy - .5], [0, 0, 1]], dtype=torch.float32)
         values.update(
             depth_ray_m=ray_depths,
             depth_z_m=z_depths,

@@ -28,5 +28,5 @@ class SatelliteEnc(nn.Module):
             with torch.no_grad():
                 features = self.backbone((images - self._mean) / self._std)
         static = self.output_projection(features[0])
-        return {"features": static, "grid_size": (grid_h, grid_w)}
+        return {"features": static, "anchor_features": features[0], "grid_size": (grid_h, grid_w)}
 
