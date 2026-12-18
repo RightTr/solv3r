@@ -320,7 +320,9 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
             trace.append(entry)
         if call in required:
             geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), sat_mask,
-                                          alignment_init=sample.get('alignment_init'))
+                                          alignment_init=sample.get('alignment_init'),
+                                          satellite_gsd=sample.get('satellite_gsd'),
+                                          satellite_valid_mask=sample.get('satellite_valid_mask'))
             if matching is not None:
                 geo['matching'] = model.matching_output(z, sat, matching['labels'])
             output = {**model.decode(z, h, w, pos), 'geo_state': geo,

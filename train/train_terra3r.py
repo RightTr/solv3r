@@ -52,7 +52,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
                                          'loss': config['loss'], 'validation': config['validation'],
-                                         'trainable': 'frozen_solver_trainable_satellite_and_geometry_heads'}, indent=2))
+                                         'trainable': 'frozen_solver_and_geometry_heads_trainable_satellite'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     crop_options = config.get('satellite_crop', {})

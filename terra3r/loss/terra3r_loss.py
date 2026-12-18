@@ -13,8 +13,8 @@ from ..network.cameras import canonicalize_geometry
 
 
 def satellite_height_loss(geo, targets, weights=None):
-    """Metric orthographic height, surface-normal and confidence supervision."""
-    weights = {'height': 1., 'normal': 1., 'confidence': .05,
+    """Supervise relative metric heights using a shared valid-pixel mask."""
+    weights = {'height': 1., 'normal': .5, 'confidence': .05,
                'confidence_threshold_m': 1., **(weights or {})}
     pred = geo['satellite_dsm'].float()
     logits = geo['satellite_dsm_conf_logits'].float()
@@ -23,12 +23,9 @@ def satellite_height_loss(geo, targets, weights=None):
     zero = (pred.sum() + logits.sum()) * 0.
     height = normal = confidence = mae = rmse = zero
     if mask.any():
-        valid_target = target[mask]
-        residual = (pred[mask] - valid_target).abs()
-        # Orthographic camera depth gives a positive weighting distance.
-        depth = valid_target.max() + 150. - valid_target
-        depth_weight = depth.reciprocal()
-        height = (residual * depth_weight).sum() / depth_weight.sum()
+        residual = pred[mask] - target[mask]
+        residual = (residual - residual.mean()).abs()
+        height = residual.mean()
         label = (residual.detach() < weights['confidence_threshold_m']).float()
         confidence = F.binary_cross_entropy_with_logits(logits[mask], label)
         mae = residual.detach().mean()
@@ -39,7 +36,7 @@ def satellite_height_loss(geo, targets, weights=None):
             def surface_normal(z):
                 dx = (z[:-1, 1:] - z[:-1, :-1])[cells] / gsd
                 dy = (z[1:, :-1] - z[:-1, :-1])[cells] / gsd
-                return F.normalize(torch.stack((-dx, -dy, torch.ones_like(dx)), dim=-1), dim=-1)
+                return F.normalize(torch.stack((-dx, dy, torch.ones_like(dx)), dim=-1), dim=-1)
             normal = (1. - (surface_normal(pred) * surface_normal(target)).sum(dim=-1)).clamp_min(0).mean()
     return {'sat_height_total': weights['height'] * height + weights['normal'] * normal
                                 + weights['confidence'] * confidence,
