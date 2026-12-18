@@ -147,8 +147,12 @@ class TrainingStep(torch.nn.Module):
         decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
         losses = []
         for i, sample in enumerate(samples):
+            token_count = int(lengths[i])
+            height, width = sample['satellite'].shape[-2:]
+            satellite_height = model.decode_satellite_height(
+                satellite[i:i + 1, :token_count], positions[i:i + 1, :token_count], height, width)[0]
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
-                   'view_state': view[i]}
+                   'view_state': view[i], 'satellite_height': satellite_height}
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
             losses.append(self.criterion(pred, sample))
@@ -187,7 +191,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_dual_state_full_cross_v1', sah_parameterization='pixel_v1',
+                 architecture='terra_ortho_height_v2', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
                  sah_single_initialization='initial_correction_view_v1')
     path = output / 'latest.pt'
@@ -201,21 +205,21 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def load_training_state(state, model, criterion, optimizer, scheduler, args):
-    if state.get('architecture') != 'terra_dual_state_full_cross_v1':
-        raise ValueError('Resume requires a compatible bidirectional checkpoint; use --init-checkpoint')
+    if state.get('architecture') != 'terra_ortho_height_v2':
+        raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
-        raise ValueError('Old SAH uses normalized coordinates; use --init-checkpoint to reinitialize its pixel readout')
+        raise ValueError('Resume checkpoint uses incompatible SAH coordinates')
     if state.get('sah_single_initialization') != 'initial_correction_view_v1':
-        raise ValueError('Single SAH architecture changed; use --init-checkpoint to start a new run')
+        raise ValueError('Resume checkpoint uses incompatible SAH initialization')
     old_args = state.get('args', {})
     if old_args.get('geometry_loss_mode', 'solv3r') != args.geometry_loss_mode:
-        raise ValueError('Resume requires the same geometry loss; use --init-checkpoint')
+        raise ValueError('Resume requires the same geometry loss')
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
-        raise ValueError('Resume requires the same RDD settings; use --init-checkpoint')
+        raise ValueError('Resume requires the same RDD settings')
     if old_args.get('solver_dynamics') != args.solver_dynamics:
-        raise ValueError('Resume requires the same solver dynamics settings; use --init-checkpoint')
+        raise ValueError('Resume requires the same solver dynamics settings')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -223,13 +227,22 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 
 
 def configure_trainable(model):
-    """Fine-tune every model parameter except both DINO encoders and geometry heads."""
-    model.requires_grad_(True)
+    """Freeze pretrained Solver; train Satellite adapters, SAH, Height and geometry heads."""
+    model.requires_grad_(False)
     model.encoder.requires_grad_(False)
     model.satellite_encoder.backbone.requires_grad_(False)
-    model.ray_head.requires_grad_(False)
-    model.depth_head.requires_grad_(False)
-    model.camera_head.requires_grad_(False)
+    model.satellite_encoder.output_projection.requires_grad_(True)
+    model.satellite_encoder.view_token.requires_grad_(True)
+    model.refiner.satellite_inj.requires_grad_(True)
+    model.refiner.satellite_frame.requires_grad_(True)
+    model.refiner.satellite_gates.requires_grad_(True)
+    model.refiner.satellite_cross.requires_grad_(True)
+    model.refiner.uav_cross.requires_grad_(True)
+    model.alignment_head.requires_grad_(True)
+    model.satellite_height_head.requires_grad_(True)
+    model.ray_head.requires_grad_(True)
+    model.depth_head.requires_grad_(True)
+    model.camera_head.requires_grad_(True)
 
 
 
@@ -252,11 +265,10 @@ def make_args(default_config=None):
     parser.add_argument('--warmup', type=int)
     parser.add_argument('--validate-every', type=int)
     parser.add_argument('--resume')
-    parser.add_argument('--init-checkpoint')
     parser.add_argument('--satellite-lr', type=float)
     parser.add_argument('--qkv-lr', type=float)
     parser.add_argument('--alignment-lr', type=float)
-    parser.add_argument('--solver-lr', type=float)
+    parser.add_argument('--height-lr', type=float, default=1e-4)
     parser.add_argument('--geometry-head-lr', type=float)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=25)
@@ -279,65 +291,20 @@ def make_args(default_config=None):
     return args, config
 
 
-def initialize_checkpoint(model, args, rank):
-    if args.init_checkpoint:
-        state = torch.load(args.init_checkpoint, map_location='cpu', weights_only=False)
-        old_sah = (state.get('sah_parameterization') != 'pixel_v1' or
-                   state.get('sah_single_initialization') != 'initial_correction_view_v1')
-        checkpoint_model = dict(state['model'])
-        sah_prefix = 'alignment_head.'
-        sah_new = {sah_prefix + key: value for key, value in model.alignment_head.state_dict().items()
-                   if key.startswith('readout.')}
-        sah_changed = old_sah or any(key not in checkpoint_model or checkpoint_model[key].shape != value.shape
-                                     for key, value in sah_new.items())
-        if sah_changed:
-            checkpoint_model = {key: value for key, value in checkpoint_model.items()
-                                if not key.startswith((sah_prefix + 'readout.', sah_prefix + 'prior_encoder.'))}
-        ignored = [key for key in checkpoint_model
-                   if key.startswith(('refiner.qkv.', 'refiner.cross_projection.', 'refiner.cross_gate',
-                                      'refiner.cross_gates', 'refiner.cross_mlp.',
-                                      'satellite_encoder.position_projection.'))]
-        for key in ignored:
-            del checkpoint_model[key]
-        if ignored and rank == 0:
-            print(f'Ignored obsolete checkpoint parameters: {ignored}', flush=True)
-        initialized = []
-        if 'refiner.satellite_cross_gate' not in checkpoint_model:
-            initialized.append('Solv3R-style bidirectional cross blocks')
-        if initialized and rank == 0:
-            print(f'Initialized new parameters: {initialized}', flush=True)
-        missing, unexpected = model.load_state_dict(checkpoint_model, strict=False)
-        allowed_missing = set()
-        if sah_changed:
-            allowed_missing.update(sah_new)
-        if 'refiner.satellite_cross_gate' not in checkpoint_model:
-            allowed_missing.update(key for key in model.state_dict() if key.startswith(
-                ('refiner.satellite_cross', 'refiner.uav_cross')))
-        if unexpected or (missing and not set(missing) <= allowed_missing):
-            raise RuntimeError(f'Checkpoint mismatch: missing={missing}, unexpected={unexpected}')
-        if sah_changed:
-            if rank == 0:
-                print('Initialized correction SAH readout; retained the remaining checkpoint weights.', flush=True)
-
-
 def build_optimizer(model, criterion, args):
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
     groups = [
-        {'params': list(model.block.parameters()) + [model.camera_token, model.register_token],
-         'lr': args.solver_lr, 'name': 'solver'},
         {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
                    list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
         {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
-        {'params': list(model.refiner.satellite_cross.parameters()) + list(model.refiner.uav_cross.parameters()) +
-                   [model.refiner.satellite_cross_gates, model.refiner.uav_cross_gates],
+        {'params': list(model.refiner.satellite_cross.parameters()) + list(model.refiner.uav_cross.parameters()),
          'lr': args.qkv_lr, 'name': 'bidirectional_cross'},
         {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
                    list(model.satellite_encoder.parameters()),
          'lr': args.satellite_lr, 'name': 'satellite'},
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
+        {'params': list(model.satellite_height_head.parameters()), 'lr': args.height_lr, 'name': 'satellite_height'},
     ]
-    gates = [model.refiner.satellite_cross_gate, model.refiner.uav_cross_gate]
-    groups.append({'params': gates, 'lr': 1e-4, 'weight_decay': 0., 'name': 'cross_scalar_gates'})
     for group in groups:
         group['params'] = [p for p in group['params'] if p.requires_grad]
     groups = [group for group in groups if group['params']]

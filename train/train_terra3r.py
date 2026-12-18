@@ -18,7 +18,7 @@ from .validation import (se3_xy_trajectory_error, trajectory_metrics,
                          average_metrics, DEFAULT_ADAPTIVE)
 from .terra3r_utils import (keep_frozen_eval, load_base, uav_inputs,
                             TrainingStep, RandomFrameBatchSampler, window_batch, move, save_state, load_training_state,
-                            configure_trainable, make_args, initialize_checkpoint, build_optimizer)
+                            configure_trainable, make_args, build_optimizer)
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
@@ -26,12 +26,14 @@ from terra3r.loss import Terra3RLoss
 from terra3r.network import Terra3RNetwork
 
 
-def main(default_config=None, training_step_factory=None, configure_extra=None, require_init=False):
+def module_grad_norm(module):
+    gradients = [parameter.grad.detach().float().norm() for parameter in module.parameters()
+                 if parameter.grad is not None]
+    return float(torch.stack(gradients).norm()) if gradients else 0.
+
+
+def main(default_config=None, training_step_factory=None, configure_extra=None):
     args, config = make_args(default_config)
-    if require_init and not (args.init_checkpoint or args.resume):
-        raise ValueError('Supply --init-checkpoint with a joint Terra3R checkpoint, or --resume')
-    if args.resume and args.init_checkpoint:
-        raise ValueError('Use either --resume or --init-checkpoint')
     output = Path(args.output)
     if not output.is_absolute():
         output = Path(__file__).resolve().parent.parent / output
@@ -50,7 +52,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
         output.mkdir(parents=True, exist_ok=True)
         (output / 'resolved_config.json').write_text(json.dumps({'args': vars(args), 'model': config.get('model', {}),
                                          'loss': config['loss'],
-                                         'trainable': 'all_except_dino_and_geometry_decoder'}, indent=2))
+                                         'trainable': 'frozen_solver_trainable_satellite_and_geometry_heads'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
     crop_options = config.get('satellite_crop', {})
@@ -69,7 +71,6 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
-    initialize_checkpoint(model, args, rank)
     configure_trainable(model)
     if configure_extra is not None:
         configure_extra(model, config)
@@ -149,6 +150,9 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
             if measure:
                 events[2].record()
         loss_sums = {key: value.detach() for key, value in losses.items()}
+        cross_grad_norm = (module_grad_norm(model.refiner.uav_cross) ** 2 +
+                           module_grad_norm(model.refiner.satellite_cross) ** 2) ** .5
+        height_grad_norm = module_grad_norm(model.satellite_height_head)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -170,11 +174,10 @@ def main(default_config=None, training_step_factory=None, configure_extra=None, 
                    'frame_sampling_metrics': [item.get('frame_sampling_metrics', {}) for item in samples],
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
+                   'cross_grad_norm': cross_grad_norm, 'sat_height_grad_norm': height_grad_norm,
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
             log.update(alignment_metrics(pred, sample, config.get('canonical')))
             log.update(se3_xy_trajectory_error(pred, sample))
-            log['sat_cross_gate'] = float(model.refiner.satellite_cross_gate.tanh().detach())
-            log['uav_cross_gate'] = float(model.refiner.uav_cross_gate.tanh().detach())
             with (output / 'train.log').open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps({'split': 'train', **log}) + '\n')
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")

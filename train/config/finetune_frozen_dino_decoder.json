@@ -5,9 +5,9 @@
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
   },
   "train": {
-    "steps": 15000,
+    "steps": 5000,
     "batch_size": 1,
-    "frames": 6,
+    "frames": 12,
     "stride": 8,
     "image_size": [
       252,
@@ -22,11 +22,11 @@
     "log_every": 25,
     "solver_calls": 16,
     "crop_jitter_patches": 16,
-    "output": "experiments/terra3r_bidirectional_relative_geometry",
+    "output": "experiments/terra3r_ortho_height",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
-    "solver_lr": 1e-06,
+    "height_lr": 0.0001,
     "geometry_head_lr": 3e-06,
     "satellite_resize_range": [
       0.5,
@@ -49,16 +49,22 @@
       8,
       12,
       16,
-      20
+      20,
+      32
     ]
   },
   "loss": {
     "lambda_geometry": 1.0,
     "lambda_alignment": 0.2,
+    "lambda_height": 0.2,
     "alignment_weights": {
       "camera_xy": 1.0,
       "point_xy": 1.0,
       "point_3d": 0.2
+    },
+    "height_weights": {
+      "centered": 1.0,
+      "gradient": 0.5
     },
     "geometry_weights": {
       "point_weight": 10.0,

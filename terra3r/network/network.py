@@ -13,6 +13,7 @@ from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
+from .satellite_height import SatelliteHeightHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -23,25 +24,11 @@ class Terra3RNetwork(nn.Module):
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
     block        the UAV Solv3R block
-    refiner      satellite matching after each UAV solver call
+    refiner      recurrent satellite/UAV cross-adapters after each solver call
     ray_head     dense rays (direction, origin) per pixel     \
     depth_head   dense depth and its confidence per pixel      } output heads (from DVLT)
     camera_head  pose encoding from the camera token          /
     """
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        target = prefix + 'alignment_head.final_frame.'
-        if not any(key.startswith(target) for key in state_dict):
-            for key in self.alignment_head.final_frame.state_dict():
-                sources = (prefix + 'refiner.satellite_frame.' + key, prefix + 'block.frame_attn.' + key)
-                source = next((name for name in sources if name in state_dict), None)
-                if source is not None:
-                    state_dict[target + key] = state_dict[source]
-            for source in (prefix + 'refiner.satellite_gates', prefix + 'block.g_frame'):
-                if source in state_dict:
-                    state_dict[prefix + 'alignment_head.final_gates'] = state_dict[source]
-                    break
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8):
@@ -75,6 +62,9 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates)
+        self.satellite_height_head = SatelliteHeightHead(
+            in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
+            patch_size=patch_size, rope=self.rope)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -125,12 +115,18 @@ class Terra3RNetwork(nn.Module):
                                                     satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
                                                     alignment_init=alignment_init, previous_view=previous_view,
                                                     return_steps=True)
-        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0]}
+        height = self.decode_satellite_height(sat, sat_pos, grid_h * self.patch_size, grid_w * self.patch_size)
+        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0],
+               'satellite_height': height[0]}
         if alignment_init is not None:
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
         if return_satellite_state:
             geo['satellite_spatial'] = sat[:, 1:]
         return geo
+
+    def decode_satellite_height(self, satellite, satellite_pos, height, width):
+        """Decode signed relative height from final Satellite Spatial Tokens."""
+        return self.satellite_height_head(satellite[:, 1:], height, width, satellite_pos[:, 1:])
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""
@@ -177,8 +173,6 @@ class Terra3RNetwork(nn.Module):
                     metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
                                                       (valid.sum() * dim)).sqrt().detach()
                     metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
-                    metrics['sat_cross_gate'] = self.refiner.satellite_cross_gate.tanh().detach()
-                    metrics['uav_cross_gate'] = self.refiner.uav_cross_gate.tanh().detach()
                     cross_metrics.append(metrics)
         return (z[0] if single else z), satellite
 

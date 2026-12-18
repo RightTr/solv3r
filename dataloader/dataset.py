@@ -30,6 +30,27 @@ def target_points(targets):
     points = torch.einsum('nij,nhwj->nhwi', pose[:, :3, :3], local) + pose[:, None, None, :3, 3]
     return points, valid & torch.isfinite(points).all(-1)
 
+
+def rasterize_relative_height(points, valid, crop, reference_z):
+    """Rasterize observed world-Z values into a rotated crop with max pooling."""
+    height, width = crop.hw
+    pixels = crop.global_to_pixels(points[..., :2])
+    inside = (valid & torch.isfinite(points).all(-1) & torch.isfinite(pixels).all(-1)
+              & (pixels[..., 0] >= 0) & (pixels[..., 0] < width)
+              & (pixels[..., 1] >= 0) & (pixels[..., 1] < height))
+    xy = pixels.reshape(-1, 2)
+    values = ((points[..., 2] - reference_z) / crop.gsd).reshape(-1)
+    inside = inside.reshape(-1)
+    x = xy[:, 0].round().long().clamp(0, width - 1)
+    y = xy[:, 1].round().long().clamp(0, height - 1)
+    valid_source = crop.valid_mask[y, x].bool()
+    keep = inside & valid_source & torch.isfinite(values)
+    raster = values.new_full((height * width,), -torch.inf)
+    if keep.any():
+        raster.scatter_reduce_(0, y[keep] * width + x[keep], values[keep], reduce='amax', include_self=True)
+    mask = torch.isfinite(raster).reshape(height, width) & crop.valid_mask.bool()
+    return torch.where(mask, raster.reshape(height, width), torch.zeros_like(raster).reshape(height, width)), mask
+
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
@@ -119,6 +140,10 @@ class TerraDataset(Dataset):
         sample['satellite_point_mask'] = (valid & torch.isfinite(point_pixels).all(-1)
                                           & (point_pixels[..., 0] >= 0) & (point_pixels[..., 0] < sat_w)
                                           & (point_pixels[..., 1] >= 0) & (point_pixels[..., 1] < sat_h))
+        height_gt, height_mask = rasterize_relative_height(
+            points, valid, crop, sample['absolute_poses'][0, 2, 3])
+        sample['satellite_height_gt'] = height_gt
+        sample['satellite_height_mask'] = height_mask
         sample['satellite_camera_pixels'] = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
         camera_pixels = sample['satellite_camera_pixels']
         sample['camera_mask'] = (torch.isfinite(camera_pixels).all(-1)

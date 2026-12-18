@@ -26,12 +26,6 @@ class SatelliteAlignmentHead(nn.Module):
         nn.init.zeros_(self.readout[-1].bias)
         self.register_buffer('phi0', torch.tensor((0., 0., 1., 1., 0., math.log(256.), 0., 0.)))
 
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        for key in list(state_dict):
-            if key == prefix + 'gates' or key.startswith(prefix + 'frame_attention.'):
-                del state_dict[key]
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
     def initialize_from(self, satellite_frame, satellite_gates):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         with torch.no_grad():

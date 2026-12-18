@@ -308,6 +308,8 @@ def main():
     device = torch.device(args.device)
     model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    if checkpoint.get('architecture') != 'terra_ortho_height_v2':
+        raise ValueError('Checkpoint is not a Terra3R Ortho Height checkpoint')
     if checkpoint.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('This checkpoint uses the old SAH coordinate units; initialize pixel-scale SAH and fine-tune first')
     if checkpoint.get('sah_single_initialization') != 'initial_correction_view_v1':
