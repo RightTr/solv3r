@@ -14,6 +14,7 @@ from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
 from .satellite_height import SatelliteHeightHead
+from .matching_head import SatelliteMatchingHead
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -31,7 +32,7 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8):
+                 head_heads=6, decode_chunk_size=8, matching_head=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -63,6 +64,7 @@ class Terra3RNetwork(nn.Module):
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates)
         self.satellite_height_head = SatelliteHeightHead(embed_dim, patch_size)
+        self.matching_head = SatelliteMatchingHead(embed_dim) if matching_head else None
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -126,6 +128,13 @@ class Terra3RNetwork(nn.Module):
         dsm, logits = self.satellite_height_head(satellite[:, 1:], height, width)
         return {'satellite_dsm': dsm[0], 'satellite_dsm_conf_logits': logits[0],
                 'satellite_dsm_confidence': logits[0].sigmoid()}
+
+    def matching_output(self, uav, satellite, labels):
+        result = {'labels': labels}
+        if labels is not None:
+            result['output_logits_u2s'] = self.matching_head(
+                uav[:, self.patch_start_idx:], satellite[:, 1:], labels)
+        return result
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""

@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .satellite import satellite_loss
+from .matching import uav_to_satellite_loss
 from .solv3r_loss import solv3r_loss
 from .geometry import relative_geometry_loss
 from ..network.cameras import canonicalize_geometry
@@ -51,11 +52,14 @@ def satellite_height_loss(geo, targets, weights=None):
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_alignment=.2, lambda_height=.2, lambda_geometry=1., alignment_weights=None,
                  canonical_options=None, monitor_geometry=False,
-                 geometry_weights=None, geometry_loss_mode="solv3r", height_weights=None):
+                 geometry_weights=None, geometry_loss_mode="solv3r", height_weights=None,
+                 lambda_matching=0., matching_queries=128):
         super().__init__()
         self.lambda_alignment = lambda_alignment
         self.lambda_geometry = lambda_geometry
         self.lambda_height = lambda_height
+        self.lambda_matching = lambda_matching
+        self.matching_queries = matching_queries
         self.monitor_geometry = monitor_geometry
         self.geometry_weights = geometry_weights or {}
         self.geometry_loss_mode = geometry_loss_mode
@@ -74,4 +78,9 @@ class Terra3RLoss(nn.Module):
         total = self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
         height = satellite_height_loss(outputs['geo_state'], targets, self.height_weights)
         total = total + self.lambda_height * height['sat_height_total']
-        return {'total': total, **geometry, **alignment, **height}
+        matching = {}
+        if self.lambda_matching:
+            geo = outputs['geo_state']
+            matching = uav_to_satellite_loss(geo['matching'], geo['phi'])
+            total = total + self.lambda_matching * matching['match_loss']
+        return {'total': total, **geometry, **alignment, **height, **matching}

@@ -11,6 +11,7 @@ import torch
 from safetensors.torch import load_file
 
 from solv3r.model import remap_checkpoint
+from terra3r.loss.matching import direct_matching_labels
 
 
 def keep_frozen_eval(model):
@@ -79,6 +80,12 @@ def predict(model, sample, steps=16):
                          alignment_init=alignment_init(sample, x0.device))
     return {**model.decode(z, h, w, pos), 'geo_state': geo,
             'uav_features': features, 'satellite_features': sat_features[0]}
+
+def prepare_matching_labels(model, sample, criterion, generator=None):
+    grid = tuple(size // model.patch_size for size in sample['satellite'].shape[-2:])
+    return direct_matching_labels(sample, model.patch_size, grid,
+                                  max_queries=criterion.matching_queries, generator=generator)
+
 
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, rdd=None):
@@ -152,6 +159,9 @@ class TrainingStep(torch.nn.Module):
             geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
                    'view_state': view[i]}
             geo.update(model.decode_satellite_dsm(satellite[i:i + 1, :token_count], height, width))
+            if self.criterion.lambda_matching:
+                labels = prepare_matching_labels(model, sample, self.criterion)
+                geo['matching'] = model.matching_output(z[i], satellite[i:i + 1, :token_count], labels)
             pred = {key: value[i] for key, value in decoded.items()}
             pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
             losses.append(self.criterion(pred, sample))
@@ -239,6 +249,8 @@ def configure_trainable(model):
     model.refiner.uav_cross.requires_grad_(True)
     model.alignment_head.requires_grad_(True)
     model.satellite_height_head.requires_grad_(True)
+    if model.matching_head is not None:
+        model.matching_head.requires_grad_(True)
     model.ray_head.requires_grad_(True)
     model.depth_head.requires_grad_(True)
     model.camera_head.requires_grad_(True)
@@ -304,6 +316,9 @@ def build_optimizer(model, criterion, args):
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
         {'params': list(model.satellite_height_head.parameters()), 'lr': args.height_lr, 'name': 'satellite_height'},
     ]
+    if model.matching_head is not None and criterion.lambda_matching:
+        groups.append({'params': list(model.matching_head.parameters()),
+                       'lr': args.satellite_lr, 'name': 'matching_head'})
     for group in groups:
         group['params'] = [p for p in group['params'] if p.requires_grad]
     groups = [group for group in groups if group['params']]
