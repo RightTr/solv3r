@@ -30,7 +30,7 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8):
+                 head_heads=6, decode_chunk_size=8, tile_size=0):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -43,7 +43,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = SatelliteCrossBlock(self.block)
+        self.refiner = SatelliteCrossBlock(self.block, tile_size // patch_size)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -58,9 +58,11 @@ class Terra3RNetwork(nn.Module):
         self.depth_head.requires_grad_(False)
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
-                                               num_register_tokens=num_register_tokens)
+                                               num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
-                                                     self.refiner.satellite_gates)
+                                                     self.refiner.satellite_gates, absolute_xy=bool(tile_size))
+        if tile_size:
+            self.alignment_head.final_frame.attn.rope.sparse = True
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
     # ------------------------------------------------------------------ inputs
@@ -68,8 +70,8 @@ class Terra3RNetwork(nn.Module):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder((images - self._mean) / self._std)
 
-    def encode_satellite(self, images, features=None):
-        return self.satellite_encoder(images, features=features)
+    def encode_satellite(self, images, features=None, **kwargs):
+        return self.satellite_encoder(images, features=features, **kwargs)
 
     def view_tokens(self, S):
         """Camera and register tokens (S, 5, C); view 0 is the reference."""
@@ -86,6 +88,8 @@ class Terra3RNetwork(nn.Module):
 
     def satellite_tokens(self, satellite):
         """Prepend the view token and reserve RoPE position zero for it."""
+        if self.satellite_encoder.side:
+            return self.satellite_encoder.tile_tokens(satellite, self.position_getter)
         features = satellite['features']
         tokens = torch.cat((self.satellite_encoder.view_token, features[None]), dim=1)
         pos = self.position_getter(1, *satellite['grid_size'], features.device) + 1
@@ -95,7 +99,14 @@ class Terra3RNetwork(nn.Module):
               initial_z=None, satellite_mask=None, alignment_init=None):
         """Solve one window with recurrent UAV and satellite states."""
         sat0, sat_pos = self.satellite_tokens(satellite)
-        z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, satellite_mask, calls=calls, initial_z=initial_z)
+        encoder = self.satellite_encoder
+        if encoder.side and satellite_mask is None:
+            satellite_mask = encoder.tile_mask(satellite, None)
+        initial = encoder.restore(satellite, sat0) if encoder.side else sat0
+        z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
+                                       initial_z=initial_z, satellite0=sat0)
+        if encoder.side:
+            encoder.remember(satellite, sat, satellite_mask)
         geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], satellite_mask, alignment_init)
         return z, geo
 
@@ -103,10 +114,14 @@ class Terra3RNetwork(nn.Module):
         """Decode the final alignment and relative height from satellite tokens."""
         grid_h, grid_w = grid_hw
         height, width = grid_h * self.patch_size, grid_w * self.patch_size
+        if self.satellite_encoder.side:
+            sat, sat_pos, satellite_mask, height_map = self.satellite_encoder.readout(
+                sat, sat_pos, satellite_mask, grid_hw, self.decode_satellite_height)
+        else:
+            height_map = self.decode_satellite_height(sat, sat_pos, height, width)[0]
         phi = self.alignment_head(sat, sat_pos, satellite_mask,
                                   satellite_hw=[(height, width)], alignment_init=alignment_init)
-        geo = {'phi': phi[0],
-               'satellite_height': self.decode_satellite_height(sat, sat_pos, height, width)[0]}
+        geo = {'phi': phi[0], 'satellite_height': height_map}
         if alignment_init is not None:
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
         return geo

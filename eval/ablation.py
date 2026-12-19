@@ -20,11 +20,14 @@ from train.validation import first_camera_metrics, satellite_ablation_inputs
 MODES = ('offline', 'incremental', 'streaming')
 
 
-def sliding(model, sample, manager, prior, dataset, index, mode, name, options, calls, updates):
+def sliding(model, sample, manager, prior, dataset, index, mode, name, options, calls, updates, tile_history=True):
     """Project every window into the first crop's pixels. Newer overlap predictions win."""
     first = sample['satellite_crop']
 
     def infer(model, window, steps):
+        if name != 'correct' and 'tile_memory' in window:
+            # Substitutions are generated per window, so their source pixels can change.
+            window['tile_memory'].features.clear()
         if window['satellite_crop'] is first:
             window['satellite'] = sample['satellite']
         elif name != 'correct':
@@ -32,7 +35,8 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
             window['satellite'] = satellite_ablation_inputs(dataset, window, model.patch_size, index)[name]
         return predict(model, window, steps, overlap=2)
 
-    kwargs = dict(initial_crop=first, canonical_options=options, infer=infer, bootstrap_calls=calls)
+    kwargs = dict(initial_crop=first, canonical_options=options, infer=infer, bootstrap_calls=calls,
+                  tile_history=tile_history)
     if mode == 'incremental':
         runner = TerraIncrementalAlignment(model, manager, prior, incremental_calls=updates, **kwargs)
     else:
@@ -91,7 +95,7 @@ def render(model, dataset, index, config, args, out):
                 records = []
             else:
                 cameras, points, records = sliding(model, variant, manager, prior, dataset, index, mode, name,
-                                                   options, calls, args.incremental_calls)
+                                                   options, calls, args.incremental_calls, not args.no_tile_history)
             results[mode][name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()
@@ -119,6 +123,7 @@ def main():
     parser.add_argument('--mode', nargs='+', choices=MODES, default=MODES)
     parser.add_argument('--frames', type=int, help='Frames per sample. Use 14 or 20 to run two or three chunks')
     parser.add_argument('--incremental-calls', type=int, default=8)
+    parser.add_argument('--no-tile-history', action='store_true')
     args = parser.parse_args()
     resolved = json.loads((args.experiment / 'resolved_config.json').read_text())
     config = resolved['args']
@@ -140,14 +145,15 @@ def main():
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
                            **config.get('satellite_crop', resolved.get('satellite_crop', {})))
     state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
-    model = load_inference_model(state['model'], resolved.get('model', {}))
+    model = load_inference_model(state['model'], resolved.get('model', {}), state.get('sah_single_initialization'))
     step = state.get('step', 0)
     del state
     model.to(args.device).eval()
     out = args.out or args.experiment / f'satellite_ablation_step{step}'
     out.mkdir(parents=True, exist_ok=True)
     rows = [render(model, dataset, i, config, args, out) for i in args.indices]
-    summary = dict(checkpoint_step=step, windows=rows)
+    summary = dict(checkpoint_step=step, tile_history=bool(model.satellite_encoder.side and not args.no_tile_history),
+                   windows=rows)
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 

@@ -36,18 +36,31 @@ use `terra3r`; the retained viewer uses `terra3r.viewer`.
 
 ```bash
 torchrun --standalone --nproc_per_node=1 -m train.train_terra3r \
-  --config train/config/default.json
+  --config train/config/tiles.json
 ```
 
 Set the data split and released base checkpoint paths in the configuration.
 Base-weight name remapping lives in `train/terra3r_utils.py`; loading those
 weights does not require the original Solv3R Python implementation.
 
-The default configuration uses 8 frames and 16 solver calls. The loss combines
+The default training configuration uses 55,000 optimizer steps, 8 frames
+per chunk and 16 solver calls. The loss combines
 relative geometry, satellite alignment and relative satellite height; there is
-no explicit matching head/loss. Full backpropagation and RDD are supported.
+no explicit matching head/loss. Tile training uses full backpropagation
+through the supervised calls. Non-tiled models also support RDD.
 The finetune configuration retains its variable frame counts and additional
 camera XY / point-3D alignment supervision.
+
+With `--config train/config/tiles.json`, each sample uses one 8-frame chunk
+and one crop. The default `--joint-mask-prob 0.5` selects half the samples
+on average for joint UAV and tile masking. For these samples, calls 1–8 run
+without gradients on frames 0–3 and the active tiles intersecting their
+estimated ground footprints. Training uses relative camera motion anchored
+to the noisy first pose to select these tiles. Calls 9–16 use all 8 frames
+and the full crop. Frames 2–3 retain their UAV residuals and returning tiles
+start from `S0 + history_proj(H)` using the detached history. All other tokens
+start fresh. The loss uses the full final output. Validation and training
+with `--joint-mask-prob 0` use the full inputs for all 16 calls.
 
 Training and validation share one satellite crop per UAV window. Following
 [MoM Appendix B.2](https://arxiv.org/html/2612.28885v1#A2.SS2), each sequence
@@ -55,9 +68,16 @@ gets a uniform XY shift plus Ornstein–Uhlenbeck drift. Each window reads the
 offset at its first frame using the original video FPS. The defaults here are
 20 m per-axis standard deviation for the uniform shift, 5 m for the drift and
 a 5 s correlation time. Training resamples the trajectory each epoch.
-Validation keeps it fixed. The same noisy position drives cropping and SAH
-initialization. Labels use the resulting crop transform. Validation and
-ablation report first-camera errors for the crop center, prior and prediction.
+Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
+adds one row or column on a random side of the crop. Validation and inference
+skip this augmentation. Labels use the resulting crop transform.
+
+The tiled SAH predicts the first camera's XY directly in the mosaic.
+The two unbounded outputs start at zero and map to pixel centres via
+`xy = (raw_xy + 0.5) * (width, height) - 0.5`. The XY prior selects tiles
+and serves as an evaluation baseline. Gravity, yaw and log scale retain their
+residuals. Inference preserves the XY residual for older checkpoints.
+Start a fresh training run from the base weights when switching XY conventions.
 
 ## Satellite ablation
 
@@ -108,6 +128,10 @@ source `image_hw`. XY uses the DOP's projected metric CRS; heading is the camera
 right-axis angle from projected +X; AGL is in metres. The DOP must contain three
 uint8 RGB bands. Intrinsics are scaled with the image resize.
 
+The tile grid covers the requested footprint at fixed GSD with no minimum
+row or column count. Only intersecting tiles with valid pixels are encoded.
+Incremental inference without a camera prior starts with the supplied raster.
+
 Every chunk contains exactly 8 frames, overlaps the previous chunk by 2 frames,
 and extracts a fresh DOP crop. Frame ranges are 0–7, 6–13, 12–19, etc. Solver
 calls default to 16. A trailing incomplete chunk is skipped. The first window
@@ -115,7 +139,8 @@ uses the input prior without adding noise. Streaming and incremental inference b
 use the last two predicted point clouds to size and position the next crop.
 The first overlapping camera supplies heading and an XY prior in the new crop.
 Each overlapping view starts from its new input tokens plus its previous
-`z - x0` residual. All eight views are solved together with fresh satellite tokens.
+`z - x0` residual. All eight views are solved together. Tiled models reuse
+cached DINO features and add projected history for previously seen tile IDs.
 The latest estimates replace earlier results for overlapping frames.
 All three inference noise arguments default to zero; nonzero values are only
 needed for explicit noise robustness experiments. Training retains crop noise.

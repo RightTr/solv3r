@@ -134,12 +134,14 @@ ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', da
 
 
 def run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history):
-    """Use the full input raster first, then reproject each chunk into the bootstrap frame."""
+    """Bootstrap at the supplied raster center and project every chunk into its frame."""
     h, w = satellite.shape[-2:]
     # Work in raster units (x right, y up). Export applies the two original GSDs.
     manager = SatelliteCropManager(satellite, torch.diag(torch.tensor([1., -1., 1.])),
+                                   tile_size=model.satellite_encoder.tile_size, tile_gsd=args.tile_gsd / np.mean(gsd),
                                    patch_size=model.patch_size, max_side=max(h, w), padding_m=10 / np.mean(gsd))
     center = torch.tensor([(w - 1) / 2, -(h - 1) / 2], dtype=torch.float64)
+    # Without a pose prior the supplied crop defines the initial footprint.
     crop = manager.crop(center, 0., (w, h))
     prior = InitialPosePrior(center, 0., 0., 0., 1., torch.eye(3))
     solver = TerraIncrementalAlignment(model, manager, prior, initial_crop=crop, bootstrap_calls=args.bootstrap_calls,
@@ -155,7 +157,11 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
         scale = phi[5].exp() * crop.gsd
         center = crop.pixels_to_global(phi[6:8]).to(phi)
         if ids[0] == 0:
-            base = TerraOfflineState(geo['origin'], geo['scale'], phi, torch.tensor(gsd),
+            # The first tile mosaic may be larger than the original input raster.
+            raster_phi = phi.clone()
+            raster_phi[5] += float(np.log(crop.gsd))
+            raster_phi[6:8] = center * center.new_tensor([1., -1.])
+            base = TerraOfflineState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
                                      torch.tensor(origin, dtype=torch.float64), (h, w))
             base_rotation, base_scale, base_center = rotation, scale, center
         offset = torch.cat((center - base_center, phi.new_tensor([height])))
@@ -282,9 +288,10 @@ def main():
         raise ValueError('Checkpoint is not a Terra3R Ortho Height checkpoint')
     if checkpoint.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('This checkpoint uses the old SAH coordinate units; initialize pixel-scale SAH and fine-tune first')
-    if checkpoint.get('sah_single_initialization') != 'initial_correction_view_v1':
-        raise ValueError('Checkpoint uses a different Single SAH; reinitialize and train first')
-    model = load_inference_model(checkpoint['model'], config.get('model', {})).to(device).eval()
+    saved = checkpoint.get('args', {})
+    args.tile_gsd = saved.get('satellite_crop', {}).get('tile_gsd', .2)
+    model = load_inference_model(checkpoint['model'], saved.get('model', config.get('model', {})),
+                                 checkpoint.get('sah_single_initialization')).to(device).eval()
     del checkpoint
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size

@@ -31,6 +31,7 @@ class RotaryPositionEmbedding2D(nn.Module):
         self.base_frequency = frequency
         self.scaling_factor = scaling_factor
         self.frequency_cache = {}
+        self.sparse = False
 
     def _compute_frequency_components(self, dim, seq_len, device, dtype):
         key = (dim, seq_len, device, dtype)
@@ -52,10 +53,17 @@ class RotaryPositionEmbedding2D(nn.Module):
     def forward(self, tokens, positions, key=None):
         """Rotate both axes together, sharing the grid lookup between queries and keys."""
         feature_dim = tokens.size(-1) // 2
-        # A full H x W grid has 1-based coordinates <= H*W. Bucket sizes without a GPU readback.
-        size = 1 << positions.size(1).bit_length()
-        tables = self._compute_frequency_components(feature_dim, size, tokens.device, tokens.dtype)
-        cos, sin = (F.embedding(positions, table)[:, None] for table in tables)
+        if self.sparse:
+            # In a sparse mosaic a patch coordinate can exceed the number of active tokens.
+            exponent = torch.arange(0, feature_dim, 2, device=tokens.device).float() / feature_dim
+            phase = (positions[..., None] * (1. / self.base_frequency**exponent)).to(tokens.dtype)
+            phase = torch.cat((phase, phase), -1)[:, None]
+            cos, sin = phase.cos(), phase.sin()
+        else:
+            # A full H x W grid has 1-based coordinates <= H*W.
+            size = 1 << positions.size(1).bit_length()
+            tables = self._compute_frequency_components(feature_dim, size, tokens.device, tokens.dtype)
+            cos, sin = (F.embedding(positions, table)[:, None] for table in tables)
 
         def rotate(x):
             x = x.unflatten(-1, (2, feature_dim))

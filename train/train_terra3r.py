@@ -101,12 +101,14 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
         del state
     step_module = (training_step_factory(model, criterion, config) if training_step_factory
-                   else TrainingStep(model, criterion, rdd=config.get('rdd'), backprop_mode=args.backprop_mode))
+                   else TrainingStep(model, criterion, rdd=config.get('rdd'), backprop_mode=args.backprop_mode,
+                                     joint_mask_prob=args.joint_mask_prob))
     training_step = step_module
     if world_size > 1:
         training_step = DistributedDataParallel(step_module, device_ids=[local_rank], broadcast_buffers=False,
                                                 gradient_as_bucket_view=True, find_unused_parameters=True)
     dataset = TerraDataset(split['train'], stride=args.stride, crop_jitter_patches=args.crop_jitter_patches,
+                           tile_expand_prob=config['train'].get('tile_expand_prob', 0.),
                            satellite_resize_range=args.satellite_resize_range, frame_sampling=args.frame_sampling,
                            **data_options)
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)

@@ -1,0 +1,71 @@
+{
+  "model": {
+    "tile_size": 252
+  },
+  "paths": {
+    "split": "train/config/movingdrone.json",
+    "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
+  },
+  "train": {
+    "steps": 55000,
+    "batch_size": 1,
+    "frames": 8,
+    "stride": 6,
+    "image_size": [
+      252,
+      448
+    ],
+    "crop_max_side": 1036,
+    "warmup": 500,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "seed": 42,
+    "num_workers": 4,
+    "log_every": 25,
+    "solver_calls": 16,
+    "joint_mask_prob": 0.5,
+    "tile_expand_prob": 0.5,
+    "output": "experiments/terra3r_tiles",
+    "satellite_lr": 2e-05,
+    "qkv_lr": 0.0001,
+    "alignment_lr": 0.0001,
+    "satellite_resize_range": [
+      1.0,
+      1.0
+    ]
+  },
+  "validation": {
+    "validate_every": 1000,
+    "val_stride": 24,
+    "val_max_windows": 36
+  },
+  "loss": {
+    "lambda_geometry": 1.0,
+    "lambda_alignment": 1.0,
+    "lambda_height": 1.0,
+    "alignment_weights": {
+      "point_xy": 1.0,
+      "camera_xy": 1.0
+    },
+    "geometry_weights": {
+      "point_weight": 10.0,
+      "relative_weight": 10.0,
+      "ray_weight": 1.0,
+      "translation_weight": 1.0,
+      "rotation_weight": 1.0,
+      "normal_weight": 0.1,
+      "canonical_weight": 1.0,
+      "normal_depth_threshold": 0.05
+    }
+  },
+  "canonical": {
+    "min_scale": 0.0001
+  },
+  "satellite_crop": {
+    "xy_noise_std_m": 20.0,
+    "ou_sigma_m": 5.0,
+    "ou_tau_s": 5.0,
+    "tile_gsd": 0.2,
+    "tile_angle_deg": 0.0
+  }
+}

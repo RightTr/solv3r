@@ -76,15 +76,6 @@ def uav_inputs(model, sample):
     return x0, pos, h, w
 
 
-def satellite_features(model, sample):
-    features = sample.get('satellite_features')
-    if features is None:
-        with torch.no_grad():
-            encoder = model.satellite_encoder
-            features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-    return features
-
-
 def satellite_token_mask(sample, features):
     """View-token plus patch validity for a single satellite crop."""
     patch = sample.get('satellite_patch_mask')
@@ -94,14 +85,18 @@ def satellite_token_mask(sample, features):
 
 
 def alignment_init(sample, device):
-    """Noisy crop-frame alignment; it is corrected by SAH, never by the solver."""
+    """Keep the crop-frame prior for heading and alignment metrics."""
     value = sample.get('alignment_init')
     return None if value is None else torch.as_tensor(value, device=device, dtype=torch.float32)
 
 
 def satellite_inputs(model, sample):
-    features = satellite_features(model, sample)
-    return model.encode_satellite(sample['satellite'][None], features=features), satellite_token_mask(sample, features)
+    ids = tuple(map(tuple, sample.get('tile_ids', ())))
+    sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'),
+                                 ids=ids, slots=sample.get('tile_slots'), memory=sample.get('tile_memory'))
+    if model.satellite_encoder.side:
+        return sat, model.satellite_encoder.tile_mask(sat, sample.get('satellite_patch_mask'))
+    return sat, satellite_token_mask(sample, sat['features'])
 
 
 def predict(model, sample, steps=16, *, overlap=0):
@@ -122,11 +117,12 @@ def predict(model, sample, steps=16, *, overlap=0):
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, rdd=None, backprop_mode=None):
+    def __init__(self, model, criterion, rdd=None, backprop_mode=None, joint_mask_prob=0.5):
         super().__init__()
         self.model = model
         self.criterion = criterion
         self.rdd = None if backprop_mode == 'full' else rdd
+        self.joint_mask_prob = joint_mask_prob
         self.rollout_info = {}
 
     def solve_states(self, x0, pos, tokens, positions, mask, calls):
@@ -139,13 +135,54 @@ class TrainingStep(torch.nn.Module):
         z, satellite = None, tokens
         if pre_calls:
             with torch.no_grad():
-                z, satellite = self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=pre_calls)
+                z, satellite = self.model.solve_iterations(x0, pos, satellite, positions, mask, calls=pre_calls,
+                                                            initial_z=z, satellite0=tokens)
             z, satellite = z.detach(), satellite.detach()
         return self.model.solve_iterations(x0, pos, satellite, positions, mask, calls=grad_calls,
                                            initial_z=z, satellite0=tokens)
 
+    def _tile_window(self, sample, calls):
+        """Use a partial UAV/map view to initialize the full chunk, keeping the first camera fixed."""
+        model = self.model
+        x0, pos, h, w = uav_inputs(model, sample)
+        encoded, mask = satellite_inputs(model, sample)
+        base, positions = model.satellite_tokens(encoded)
+        prefix = len(x0) // 2
+        tiles = sample.get('prefix_tiles', ())
+        warmup = 0
+        z, sat = None, base
+        if model.training and tiles and prefix >= 2 and calls >= 2 and random.random() < self.joint_mask_prob:
+            warmup = calls // 2
+            # Keep the original mosaic coordinates, even when active tiles are non-contiguous.
+            indices = torch.arange(base.size(1), device=base.device).view(len(encoded['slots']), -1)
+            visible = indices[tiles].flatten()
+            with torch.no_grad():
+                uav, history = model.solve_iterations(x0[:prefix], pos[:prefix], base[:, visible],
+                                                       positions[:, visible], mask[:, visible], calls=warmup)
+            # Rebuild autocast weights with gradients for the supervised phase.
+            torch.clear_autocast_cache()
+            overlap = slice(prefix - 2, prefix)
+            z = x0.clone()
+            z[overlap] += uav[-2:] - x0[overlap]
+            sat = base.clone()
+            sat[:, visible] = model.satellite_encoder.with_history(base[:, visible], history)
+        self.rollout_info = dict(backprop_mode='full', train_solver_calls=calls, pre_calls=warmup,
+                                 grad_calls=calls - warmup, active_tiles=len(encoded['slots']),
+                                 history_tiles=len(tiles) if warmup else 0, history_frames=prefix if warmup else 0)
+        calls -= warmup
+        z, sat = model.solve_iterations(x0, pos, sat, positions, mask, calls=calls, initial_z=z, satellite0=base)
+        geo = model.satellite_readout(sat, positions, encoded['grid_size'], mask, sample['alignment_init'])
+        pred = dict(model.decode(z, h, w, pos), geo_state=geo)
+        return pred, self.criterion(pred, sample)
+
     def forward(self, samples, calls):
         model = self.model
+        if model.satellite_encoder.side:
+            # A different number of active tiles per window would make global padding quadratic.
+            rows = [self._tile_window(sample, calls) for sample in samples]
+            if len(rows) == 1:
+                return rows[0]
+            return rows[-1][0], {k: torch.stack([loss[k] for _, loss in rows]).mean() for k in rows[0][1]}
         x0, pos, h, w = zip(*(uav_inputs(model, sample) for sample in samples))
         tokens, positions, masks = [], [], []
         for sample in samples:
@@ -216,7 +253,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
                  architecture='terra_ortho_height_v2', sah_parameterization='pixel_v1',
                  rank_rng=rank_rng, best_score=best_score,
-                 sah_single_initialization='initial_correction_view_v1')
+                 sah_single_initialization=model.alignment_head.initialization)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -232,8 +269,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Resume checkpoint uses incompatible SAH coordinates')
-    if state.get('sah_single_initialization') != 'initial_correction_view_v1':
-        raise ValueError('Resume checkpoint uses incompatible SAH initialization')
+    if state.get('sah_single_initialization') != model.alignment_head.initialization:
+        raise ValueError('Cannot resume across different SAH XY parameterizations. Start from the base checkpoint.')
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
@@ -252,11 +289,13 @@ def configure_trainable(model):
                    model.refiner, model.alignment_head, model.satellite_height_head,
                    model.ray_head, model.depth_head, model.camera_head):
         module.requires_grad_(True)
+    if model.satellite_encoder.side:
+        model.satellite_encoder.history_proj.requires_grad_(True)
 
 
 def make_args(default_config=None):
     seed_parser = argparse.ArgumentParser(add_help=False)
-    seed_parser.add_argument('--config', default=default_config or str(Path(__file__).parent / 'config' / 'default.json'))
+    seed_parser.add_argument('--config', default=default_config or str(Path(__file__).parent / 'config' / 'tiles.json'))
     seed, _ = seed_parser.parse_known_args()
     config = json.loads(Path(seed.config).read_text())
     defaults = {**config['paths'], **config['train'], **config['validation']}
@@ -270,6 +309,8 @@ def make_args(default_config=None):
     for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
         parser.add_argument('--' + name, type=float)
     parser.add_argument('--image-size', type=int, nargs=2)
+    parser.add_argument('--joint-mask-prob', type=float, default=0.5)
+    parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
     parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
     parser.add_argument('--backprop-mode', choices=('full', 'rdd'), default='rdd' if config.get('rdd') else 'full',
                         help='full: backpropagate through every solver call; rdd: use truncated RDD')
@@ -279,6 +320,13 @@ def make_args(default_config=None):
     args.canonical_options = config.get('canonical', {})
     args.frame_sampling = config.get('frame_sampling')
     args.satellite_crop = config.get('satellite_crop', {})
+    args.model = config.setdefault('model', {})
+    if args.model.get('tile_size'):
+        args.satellite_crop['tile_size'] = args.model['tile_size']
+        if args.tile_angle_deg is not None:
+            args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
+        if args.backprop_mode == 'rdd':
+            parser.error('Use full backpropagation to train the tile history projection')
     args.rdd = config.get('rdd')
     if args.backprop_mode == 'rdd' and args.rdd is None:
         parser.error('--backprop-mode rdd requires an rdd configuration')
@@ -301,6 +349,8 @@ def build_optimizer(model, criterion, args):
         group('alignment', args.alignment_lr, model.alignment_head),
         group('satellite_height', args.height_lr, model.satellite_height_head),
     ]
+    if refiner.tile_length:
+        groups.append(group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates))
     optimizer = torch.optim.AdamW([g for g in groups if g['params']], weight_decay=args.weight_decay,
                                   fused=params[0].is_cuda)
     return optimizer, params

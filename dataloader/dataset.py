@@ -1,6 +1,7 @@
 """MovingDrone windows with noisy-prior local DOP crops."""
 from collections import OrderedDict
 from pathlib import Path
+from random import Random
 from zlib import crc32
 import numpy as np
 import torch
@@ -55,6 +56,23 @@ def _height_raster(crop, pixels, heights, valid):
     return raster.masked_fill(~mask, 0.), mask
 
 
+def _visible_tiles(crop, tile_size, corners):
+    """Indices in the active token list intersected by any projected camera footprint."""
+    # Work in tile units with integer coordinates at tile boundaries.
+    polygons = (crop.global_to_pixels(corners) + .5) / tile_size
+    cols = crop.hw[1] // tile_size
+    centers = polygons.new_tensor([(s % cols + .5, s // cols + .5) for s in crop.tile_slots])
+    # Separating axes of the tile square and the four edges of each camera footprint.
+    edges = polygons.roll(-1, 1) - polygons
+    normals = torch.stack((-edges[..., 1], edges[..., 0]), -1)
+    axes = torch.cat((torch.eye(2, dtype=polygons.dtype).expand(len(polygons), -1, -1), normals), 1)
+    bounds = polygons @ axes.transpose(1, 2)
+    middle = centers @ axes.transpose(1, 2)
+    radius = .5 * axes.abs().sum(-1)[:, None]
+    hit = (middle + radius > bounds.amin(1, keepdim=True)) & (middle - radius < bounds.amax(1, keepdim=True))
+    return hit.all(-1).any(0).nonzero().flatten().tolist()
+
+
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
@@ -62,13 +80,15 @@ class TerraDataset(Dataset):
                  full_dop_cache_size=2, xy_noise_std_m=20., heading_noise_std_deg=10.,
                  agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.), xy_noise_mode=None,
-                 ou_sigma_m=5., ou_tau_s=5.):
+                 ou_sigma_m=5., ou_tau_s=5., tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
                                           satellite_crop_jitter_patches=crop_jitter_patches,
                                           frame_sampling=frame_sampling)
         self.satellite_resize_range = satellite_resize_range
+        self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg)
+        self.tile_expand_prob = tile_expand_prob
         self.crop_max_side = int(crop_max_side)
         self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
         self.full_dop_cache_size = int(full_dop_cache_size)
@@ -135,7 +155,7 @@ class TerraDataset(Dataset):
                                         (0., 0., 1.)), dtype=torch.float64)
         manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd,
                                        expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
-                                       max_side=self.crop_max_side)
+                                       max_side=self.crop_max_side, **self.tile_options)
         pose = sample['absolute_poses'][0]
         heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
         prior = InitialPosePrior(pose[:2, 3], heading, 0., 0.,
@@ -143,6 +163,11 @@ class TerraDataset(Dataset):
         sample_index = index[0] if isinstance(index, tuple) else index
         sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
                        else self.crop_seed + epoch * len(self) + int(sample_index))
+        # Sample independently of pose noise and the joint mask, reproducibly per window.
+        if self.tile_expand_prob:
+            rng = Random(sample_seed)
+            if rng.random() < self.tile_expand_prob:
+                manager.tile_extension = rng.choice(((-1, 0), (1, 0), (0, -1), (0, 1)))
         offset = self._map_offset(sample['sequence'], int(sample['frame_ids'][0]), epoch)
         initializer = PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m, xy_noise_mode=self.xy_noise_mode,
@@ -154,6 +179,13 @@ class TerraDataset(Dataset):
         if crop is None:
             raise RuntimeError('Noisy-prior crop initialization failed')
         sample.update(crop_sample(sample['rgb'], crop, initialization.noisy_prior, manager.patch_size))
+        if manager.tile_size:
+            # Anchor relative motion to the noisy prior. Never select tiles from absolute GT positions.
+            prefix = len(sample['rgb']) // 2
+            poses = initialization.pose @ sample['poses'][:prefix].double()
+            corners, valid = manager.ground_corners(poses, sample['K'][:prefix].double(),
+                                                    self.dataset.image_size, self.ground_z)
+            sample['prefix_tiles'] = _visible_tiles(crop, manager.tile_size, corners[valid.all(-1)])
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
 

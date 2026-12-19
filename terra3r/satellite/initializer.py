@@ -24,14 +24,17 @@ class InitializationResult:
     source: str
     confidence: float | None = None
     noisy_prior: InitialPosePrior | None = None
+    pose: torch.Tensor | None = None
 
 
 def crop_sample(images, crop, prior, patch_size):
     device = images.device
     translation = crop.global_to_pixels(prior.xy).tolist()
-    initial = images.new_tensor((0., 0., 1., 1., 0., math.log(256.), *translation))
+    yaw = crop.heading_rad - prior.heading if crop.tile_ids else 0.
+    initial = images.new_tensor((0., 0., 1., math.cos(yaw), math.sin(yaw), math.log(256.), *translation))
     mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
     return {'rgb': images, 'satellite': crop.image.to(device), 'satellite_crop': crop,
+            'tile_ids': crop.tile_ids, 'tile_slots': crop.tile_slots,
             'satellite_gsd': crop.gsd,
             'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
 
@@ -82,4 +85,4 @@ class PriorAssistedInitializer:
         crop = self.manager.crop_from_pose(pose, prior.intrinsics, image_hw, self.ground_z,
                                            heading_rad=heading, extra_padding_m=self.initial_padding_m)
         noisy = InitialPosePrior(xy, heading, roll, pitch, agl, prior.intrinsics)
-        return InitializationResult(True, crop, 'prior_assisted', None, noisy)
+        return InitializationResult(True, crop, 'prior_assisted', None, noisy, pose)
