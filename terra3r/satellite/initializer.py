@@ -17,6 +17,17 @@ class InitialPosePrior:
     agl: float
     intrinsics: torch.Tensor
 
+    @property
+    def up(self):
+        """World +Z in camera coordinates for Rz(heading) Ry(pitch) Rx(roll) diag(1,-1,-1)."""
+        cp = math.cos(self.pitch)
+        return -math.sin(self.pitch), -cp * math.sin(self.roll), -cp * math.cos(self.roll)
+
+
+def roll_pitch_from_up(up):
+    x, y, z = up.tolist()
+    return math.atan2(-y, -z), math.atan2(-x, math.hypot(y, z))
+
 @dataclass(frozen=True)
 class InitializationResult:
     success: bool
@@ -30,8 +41,12 @@ class InitializationResult:
 def crop_sample(images, crop, prior, patch_size):
     device = images.device
     translation = crop.global_to_pixels(prior.xy).tolist()
-    yaw = crop.heading_rad - prior.heading if crop.tile_ids else 0.
-    initial = images.new_tensor((0., 0., 1., math.cos(yaw), math.sin(yaw), math.log(256.), *translation))
+    yaw = crop.heading_rad - prior.heading
+    up = prior.up
+    if abs(up[0]) >= .9:
+        # satellite_axes uses camera Y as the horizontal reference at steep pitch.
+        yaw -= math.atan2(-math.cos(prior.roll), -math.sin(prior.pitch) * math.sin(prior.roll))
+    initial = images.new_tensor((*up, math.cos(yaw), math.sin(yaw), math.log(256.), *translation))
     mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
     return {'rgb': images, 'satellite': crop.image.to(device), 'satellite_crop': crop,
             'tile_ids': crop.tile_ids, 'tile_slots': crop.tile_slots,
@@ -43,13 +58,13 @@ class PriorAssistedInitializer:
     """Choose a satellite crop from a prior; noise is opt-in for training."""
     def __init__(self, manager: SatelliteCropManager, *, seed=42, xy_noise_std_m=0.,
                  heading_noise_std_deg=0., agl_relative_noise_std=0.,
-                 reference_tilt=(0., 0.), ground_z=0., initial_padding_m=None, xy_noise_mode="gaussian"):
+                 tilt_noise_std_deg=0., ground_z=0., initial_padding_m=None, xy_noise_mode="gaussian"):
         self.manager, self.ground_z = manager, float(ground_z)
         self.generator = torch.Generator(device='cpu').manual_seed(int(seed))
         self.xy_noise_mode = xy_noise_mode
         self.xy_noise_std_m, self.heading_noise_std = float(xy_noise_std_m), math.radians(float(heading_noise_std_deg))
         self.agl_relative_noise_std = float(agl_relative_noise_std)
-        self.reference_tilt = tuple(float(x) for x in reference_tilt)
+        self.tilt_noise_std = math.radians(tilt_noise_std_deg)
         self.initial_padding_m = 2 * self.xy_noise_std_m if initial_padding_m is None else float(initial_padding_m)
 
     def _normal(self):
@@ -78,7 +93,8 @@ class PriorAssistedInitializer:
         xy = xy + xy_offset_m.to(xy)
         heading = float(prior.heading) + self._normal() * self.heading_noise_std
         agl = max(1e-3, float(prior.agl) * (1 + self._normal() * self.agl_relative_noise_std))
-        roll, pitch = self.reference_tilt
+        roll = prior.roll + self._normal() * self.tilt_noise_std
+        pitch = prior.pitch + self._normal() * self.tilt_noise_std
         pose = torch.eye(4, device=xy.device, dtype=xy.dtype)
         pose[:3, :3] = self._rotation(heading, roll, pitch, device=xy.device, dtype=xy.dtype)
         pose[:2, 3], pose[2, 3] = xy, self.ground_z + agl

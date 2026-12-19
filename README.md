@@ -67,9 +67,12 @@ Training and validation share one satellite crop per UAV window. Following
 gets a uniform XY shift plus Ornstein–Uhlenbeck drift. Each window reads the
 offset at its first frame using the original video FPS. The defaults here are
 20 m per-axis standard deviation for the uniform shift, 5 m for the drift and
-a 5 s correlation time. Training resamples the trajectory each epoch.
+a 5 s correlation time. Each window starts from its first ground-truth camera
+rotation. Independent Gaussian errors have standard deviations of 20° for
+heading and 10° each for roll and pitch. The same noisy orientation drives
+the crop, prefix tile mask and SAH initialization. Training resamples each epoch.
 Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
-adds one row or column on a random side of the crop. Validation and inference
+extends the crop by one tile on a random side before coverage filtering. Validation and inference
 skip this augmentation. Labels use the resulting crop transform.
 
 The tiled SAH predicts the first camera's XY directly in the mosaic.
@@ -124,12 +127,16 @@ python eval/streaming.py \
 ```
 
 The prior JSON contains the first frame's `xy`, `heading_rad`, `agl`, `K` and
-source `image_hw`. XY uses the DOP's projected metric CRS; heading is the camera
-right-axis angle from projected +X; AGL is in metres. The DOP must contain three
+source `image_hw`. Supply `roll_rad` and `pitch_rad` for a tilted camera.
+Both default to zero for older files. The camera-to-world rotation is
+`Rz(heading) Ry(pitch) Rx(roll) diag(1,-1,-1)`. XY uses the projected CRS.
+Heading is the camera right-axis angle from projected +X. AGL is in metres. The DOP must contain three
 uint8 RGB bands. Intrinsics are scaled with the image resize.
 
-The tile grid covers the requested footprint at fixed GSD with no minimum
-row or column count. Only intersecting tiles with valid pixels are encoded.
+The tile grid uses fixed GSD. The crop must cover at least half of each
+tile (`satellite_crop.tile_min_coverage`), measured by polygon intersection.
+If no valid tile qualifies, the most covered valid tile is retained.
+The mosaic bounds follow the retained tiles, keeping their geographic IDs.
 Incremental inference without a camera prior starts with the supplied raster.
 
 Every chunk contains exactly 8 frames, overlaps the previous chunk by 2 frames,
@@ -137,7 +144,7 @@ and extracts a fresh DOP crop. Frame ranges are 0–7, 6–13, 12–19, etc. Sol
 calls default to 16. A trailing incomplete chunk is skipped. The first window
 uses the input prior without adding noise. Streaming and incremental inference both
 use the last two predicted point clouds to size and position the next crop.
-The first overlapping camera supplies heading and an XY prior in the new crop.
+The first overlapping camera supplies the predicted orientation and XY prior in the new crop.
 Each overlapping view starts from its new input tokens plus its previous
 `z - x0` residual. All eight views are solved together. Tiled models reuse
 cached DINO features and add projected history for previously seen tile IDs.

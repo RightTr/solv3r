@@ -21,7 +21,7 @@ from terra3r.network import Terra3RNetwork
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.sah import project_to_satellite, satellite_axes
-from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample, roll_pitch_from_up
 from terra3r.satellite.geotiff import GeoTIFFCropManager
 from train.terra3r_utils import predict
 
@@ -79,6 +79,7 @@ def predicted_prior(output, crop, index, previous, canonical_options=None):
     if not torch.isfinite(xy).all():
         raise ValueError('non-finite predicted camera locations; recursive localization stopped')
     pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
+    roll, pitch = roll_pitch_from_up(gravity @ pose[index, :3, :3])
     right = pose[index, :3, 0]
     right_pixel = torch.stack((right @ x_axis, right @ y_axis)).double().cpu()
     right_world = crop.pixel_to_global[:2, :2] @ right_pixel
@@ -87,7 +88,7 @@ def predicted_prior(output, crop, index, previous, canonical_options=None):
     height = ((centers[index] - canonical['points'][index]) * gravity).sum(-1) * phi[5].exp() * crop.gsd
     valid = torch.isfinite(height) & (height > 1e-3)
     agl = float(height[valid].median()) if valid.any() else previous.agl
-    return replace(previous, xy=xy[index].clone(), heading=heading, agl=agl), xy, canonical
+    return replace(previous, xy=xy[index].clone(), heading=heading, roll=roll, pitch=pitch, agl=agl), xy, canonical
 
 
 class TerraStreamingAlignment:
@@ -96,7 +97,7 @@ class TerraStreamingAlignment:
     def __init__(self, model, manager, prior, *, calls=16,
                  canonical_options=None, seed=42, xy_noise_std_m=0.,
                  heading_noise_std_deg=0., agl_relative_noise_std=0., infer=None,
-                 initial_crop=None, bootstrap_calls=None, tile_history=True, tile_cache=None):
+                 initial_crop=None, bootstrap_calls=None, tile_history=True, tile_cache=None, initial_padding_m=None):
         if calls < 1 or (bootstrap_calls is not None and bootstrap_calls < 1):
             raise ValueError('calls must be positive')
         self.model, self.manager, self.prior = model, manager, prior
@@ -109,6 +110,7 @@ class TerraStreamingAlignment:
         self.overlap_offset = None
         self.options = canonical_options or {}
         self.initializer = PriorAssistedInitializer(manager, seed=seed, xy_noise_std_m=xy_noise_std_m,
+                            initial_padding_m=initial_padding_m,
                             heading_noise_std_deg=heading_noise_std_deg, agl_relative_noise_std=agl_relative_noise_std)
         self.infer = infer or partial(predict, overlap=2)
         self.trajectory = {}
@@ -155,14 +157,16 @@ class TerraStreamingAlignment:
         record = {'window': self.windows - 1, 'frame_ids': frame_ids, 'calls': calls,
                   'warm_start_ids': frame_ids[:2] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
-                  'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl},
+                  'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl,
+                            'roll_rad': prior.roll, 'pitch_rad': prior.pitch},
                   'crop_id': candidate.crop_id, 'crop_hw': list(candidate.hw),
                   'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
                   'alignment_init': sample['alignment_init'].cpu().tolist(),
                   'phi': output['geo_state']['phi'].float().cpu().tolist(), 'camera_xy_m': xy.tolist(),
                   'overlap_error_m': errors,
                   'next_prior': {'frame_id': self.next_frame, 'xy': next_prior.xy.tolist(),
-                                 'heading_rad': next_prior.heading, 'agl_m': next_prior.agl}}
+                                 'heading_rad': next_prior.heading, 'agl_m': next_prior.agl,
+                                 'roll_rad': next_prior.roll, 'pitch_rad': next_prior.pitch}}
         if self.tile_memory is not None:
             record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                           encoded_tiles=self.tile_memory.encoded_last,
@@ -186,7 +190,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--images', required=True)
     parser.add_argument('--dop', required=True)
-    parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, agl, K, image_hw (source RGB dimensions)')
+    parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, optional roll_rad/pitch_rad, agl, K, image_hw')
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--out', required=True)
     parser.add_argument('--calls', type=int, default=16)
@@ -218,7 +222,7 @@ def main():
     K[0] *= sx; K[1] *= sy
     K[0, 2] += (sx - 1) * .5; K[1, 2] += (sy - 1) * .5
     prior = InitialPosePrior(torch.tensor(data['xy'], dtype=torch.float64), float(data['heading_rad']),
-                             0., 0., float(data['agl']), K)
+                             float(data.get('roll_rad', 0.)), float(data.get('pitch_rad', 0.)), float(data['agl']), K)
     if not torch.isfinite(prior.xy).all() or not math.isfinite(prior.heading) or not math.isfinite(prior.agl) or prior.agl <= 0:
         parser.error('prior must contain finite XY, heading and positive AGL')
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
@@ -234,10 +238,12 @@ def main():
     grid = config.get('satellite_crop', {})
     angle = grid.get('tile_angle_deg', 0.) if args.tile_angle_deg is None else args.tile_angle_deg
     with GeoTIFFCropManager(args.dop, max_side=args.crop_max_side, output_gsd=args.gsd,
+                            expansion_ratio=grid.get('crop_expansion_ratio', 1.3), padding_m=grid.get('crop_padding_m', 10.),
                             patch_size=model.patch_size, tile_size=model.satellite_encoder.tile_size,
                             tile_gsd=grid.get('tile_gsd', .2) if args.gsd is None else args.gsd,
-                            tile_angle_deg=angle) as manager:
+                            tile_angle_deg=angle, tile_min_coverage=grid.get('tile_min_coverage', .5)) as manager:
         runner = TerraStreamingAlignment(model, manager, prior,
+                    initial_padding_m=grid.get('initial_padding_m'),
                     tile_history=not args.no_tile_history,
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
                     calls=args.calls, canonical_options=config.get('canonical_options', {}), seed=args.seed,

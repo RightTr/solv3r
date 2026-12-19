@@ -139,7 +139,8 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
     # Work in raster units (x right, y up). Export applies the two original GSDs.
     manager = SatelliteCropManager(satellite, torch.diag(torch.tensor([1., -1., 1.])),
                                    tile_size=model.satellite_encoder.tile_size, tile_gsd=args.tile_gsd / np.mean(gsd),
-                                   patch_size=model.patch_size, max_side=max(h, w), padding_m=10 / np.mean(gsd))
+                                   patch_size=model.patch_size, max_side=max(h, w), tile_min_coverage=args.tile_min_coverage,
+                                   expansion_ratio=args.crop_expansion_ratio, padding_m=args.crop_padding_m / np.mean(gsd))
     center = torch.tensor([(w - 1) / 2, -(h - 1) / 2], dtype=torch.float64)
     # Without a pose prior the supplied crop defines the initial footprint.
     crop = manager.crop(center, 0., (w, h))
@@ -289,7 +290,11 @@ def main():
     if checkpoint.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('This checkpoint uses the old SAH coordinate units; initialize pixel-scale SAH and fine-tune first')
     saved = checkpoint.get('args', {})
-    args.tile_gsd = saved.get('satellite_crop', {}).get('tile_gsd', .2)
+    grid = saved.get('satellite_crop', {})
+    args.tile_gsd = grid.get('tile_gsd', .2)
+    args.tile_min_coverage = grid.get('tile_min_coverage', .5)
+    args.crop_expansion_ratio = grid.get('crop_expansion_ratio', 1.3)
+    args.crop_padding_m = grid.get('crop_padding_m', 10.)
     model = load_inference_model(checkpoint['model'], saved.get('model', config.get('model', {})),
                                  checkpoint.get('sah_single_initialization')).to(device).eval()
     del checkpoint

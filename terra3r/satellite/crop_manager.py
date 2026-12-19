@@ -1,6 +1,8 @@
 """Rotated metric crops; integer pixel coordinates identify pixel centres."""
 from dataclasses import dataclass
 import math
+import cv2
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -55,7 +57,7 @@ class SatelliteCrop:
 class SatelliteCropManager:
     def __init__(self, dop_image, pixel_to_global, *, patch_size=14, output_gsd=None,
                  expansion_ratio=1.3, padding_m=10., use_valid_mask=True, max_side=None,
-                 tile_size=0, tile_gsd=.2, tile_angle_deg=0.):
+                 tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_min_coverage=.5):
         self.image = torch.as_tensor(dop_image).float()
         self.patch_size = int(patch_size)
         self.pixel_to_global = torch.as_tensor(pixel_to_global, device=self.image.device, dtype=torch.float64)
@@ -69,6 +71,7 @@ class SatelliteCropManager:
         self.max_side = None if max_side is None else int(max_side) // self.patch_size * self.patch_size
         self._next_crop_id = 0
         self.tile_size = tile_size
+        self.tile_min_coverage = tile_min_coverage
         self.tile_extension = (0, 0)
         if tile_size:
             if tile_size < 0 or tile_size % patch_size or not math.isfinite(tile_gsd) or tile_gsd <= 0:
@@ -129,7 +132,7 @@ class SatelliteCropManager:
                              p2g, torch.linalg.inv(p2g), identifier, ids, slots)
 
     def _tile_crop(self, center_xy, heading_rad, size_m, crop_id):
-        """Enclose all four rotated corners. Only the footprint rotates between windows."""
+        """Select fixed-grid tiles by the fraction covered by the rotated crop."""
         origin, axes = self.tile_origin, self.tile_axes
         n, gsd, angle = self.tile_size, self.output_gsd, self.tile_angle
         side = n * gsd
@@ -138,47 +141,50 @@ class SatelliteCropManager:
         signs = origin.new_tensor([[-1, -1], [-1, 1], [1, -1], [1, 1]])
         corners = center + (signs * origin.new_tensor(size_m) * .5) @ rotation.T
         grid = (corners - origin) @ axes / side
-        # Avoid adding an adjacent tile for roundoff at a shared grid edge.
-        low, high = (grid.amin(0) + 1e-10).floor().long(), (grid.amax(0) - 1e-10).ceil().long()
-        # Training may add a single strip on one side of the fixed grid.
-        left, top = low.tolist()
-        right, bottom = high.tolist()
-        dx, dy = self.tile_extension
-        x0, y0 = left + min(dx, 0), top + min(dy, 0)
-        cols, rows = right - left + abs(dx), bottom - top + abs(dy)
-        # Separating axes: low/high already cover the grid axes. Test the two
-        # footprint axes too, so an oblique swath doesn't activate its empty corners.
-        reach = .5 * (origin.new_tensor(size_m) + side * (axes.T @ rotation).abs().sum(0))
+        # In grid units each tile has area 1. Extend the footprint before filtering.
+        grid = grid.cpu().numpy()
+        footprint = np.vstack((grid, grid + self.tile_extension))
+        left, top = np.floor(footprint.min(0)).astype(int).tolist()
+        right, bottom = np.ceil(footprint.max(0)).astype(int).tolist()
+        polygon = cv2.convexHull((footprint - (left, top)).astype(np.float32))
+        square = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+        coverage = {}
+        for r in range(top, bottom):
+            for c in range(left, right):
+                tile = square + np.array([c - left, r - top], dtype=np.float32)
+                area, _ = cv2.intersectConvexConvex(polygon, tile)
+                if area > 0:
+                    coverage[r, c] = area
+
+        # For a small footprint with no qualifying tile, keep the best valid one.
+        tiles = {}
+        for r, c in sorted(coverage, key=coverage.get, reverse=True):
+            if tiles and coverage[r, c] + 1e-6 < self.tile_min_coverage:
+                break
+            tile_center = origin + (origin.new_tensor([c + .5, r + .5]) * side) @ axes.T
+            p2g = self._pixel_to_global(tile_center, angle, gsd, n, n)
+            source = self._source(tile_center, angle, (side, side), gsd)
+            image, mask = self._sample_rect(source, p2g, n, n)
+            if mask.any():
+                tiles[r, c] = image, mask
+        if not tiles:
+            raise ValueError('No valid DOP tiles intersect the predicted footprint')
+
+        # Keep geographic IDs stable and rebase the mosaic on the retained tiles.
+        ids = tuple(sorted(tiles))
+        ys, xs = zip(*ids)
+        x0, y0 = min(xs), min(ys)
+        cols, rows = max(xs) - x0 + 1, max(ys) - y0 + 1
         rgb = self.image.new_zeros((3, rows * n, cols * n))
         valid = torch.zeros((rows * n, cols * n), device=origin.device, dtype=torch.bool)
-        ids, extended = [], False
-        for r in range(y0, y0 + rows):
-            for c in range(x0, x0 + cols):
-                tile_center = origin + (origin.new_tensor([c + .5, r + .5]) * side) @ axes.T
-                inside = left <= c < right and top <= r < bottom
-                if inside and (((tile_center - center) @ rotation).abs() >= reach).any():
-                    continue
-                p2g = self._pixel_to_global(tile_center, angle, gsd, n, n)
-                source = self._source(tile_center, angle, (side, side), gsd)
-                image, mask = self._sample_rect(source, p2g, n, n)
-                if not mask.any():
-                    continue
-                i, j = r - y0, c - x0
-                rgb[:, i*n:(i+1)*n, j*n:(j+1)*n] = image
-                valid[i*n:(i+1)*n, j*n:(j+1)*n] = mask
-                ids.append((r, c))
-                extended |= not inside
-        if not ids:
-            raise ValueError('No valid DOP tiles intersect the predicted footprint')
-        if (dx or dy) and not extended:
-            # A strip entirely outside the DOP must not move the crop centre.
-            ys, xs = slice((top-y0)*n, (bottom-y0)*n), slice((left-x0)*n, (right-x0)*n)
-            rgb, valid = rgb[:, ys, xs], valid[ys, xs]
-            x0, y0, cols, rows = left, top, right - left, bottom - top
+        for (r, c), (image, mask) in tiles.items():
+            i, j = (r - y0) * n, (c - x0) * n
+            rgb[:, i:i+n, j:j+n] = image
+            valid[i:i+n, j:j+n] = mask
         slots = tuple((r - y0) * cols + c - x0 for r, c in ids)
         center = origin + (origin.new_tensor([x0 + cols / 2, y0 + rows / 2]) * side) @ axes.T
         p2g = self._pixel_to_global(center, angle, gsd, rows * n, cols * n)
-        return self._make_crop(rgb, valid, center, angle, gsd, p2g, crop_id, tuple(ids), slots)
+        return self._make_crop(rgb, valid, center, angle, gsd, p2g, crop_id, ids, slots)
 
     def _points(self, points, message):
         points = torch.as_tensor(points, device=self.image.device, dtype=torch.float64).reshape(-1, 2)

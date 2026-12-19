@@ -11,7 +11,7 @@ from torch.utils.data import Dataset
 from .map_noise import sequence_offsets
 from .movingdrone import MovingDroneDataset
 from terra3r.satellite import SatelliteCropManager
-from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample, roll_pitch_from_up
 
 
 def target_points(targets):
@@ -77,20 +77,23 @@ class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
                  satellite_resize_range=(1., 1.), frame_sampling=None,
-                 full_dop_cache_size=2, xy_noise_std_m=20., heading_noise_std_deg=10.,
+                 full_dop_cache_size=2, xy_noise_std_m=20., heading_noise_std_deg=20.,
                  agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
-                 crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.), xy_noise_mode=None,
-                 ou_sigma_m=5., ou_tau_s=5., tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.):
+                 crop_seed=None, ground_z=0., tilt_noise_std_deg=10., xy_noise_mode=None,
+                 ou_sigma_m=5., ou_tau_s=5., tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
+                 initial_padding_m=None, tile_min_coverage=.5):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
                                           satellite_crop_jitter_patches=crop_jitter_patches,
                                           frame_sampling=frame_sampling)
         self.satellite_resize_range = satellite_resize_range
-        self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg)
+        self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
+                                 tile_min_coverage=tile_min_coverage)
         self.tile_expand_prob = tile_expand_prob
         self.crop_max_side = int(crop_max_side)
         self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
+        self.initial_padding_m = initial_padding_m
         self.full_dop_cache_size = int(full_dop_cache_size)
         self.crop_seed = None if crop_seed is None else int(crop_seed)
         self._noise_seed = torch.initial_seed() if crop_seed is None else self.crop_seed
@@ -99,9 +102,7 @@ class TerraDataset(Dataset):
         self.heading_noise_std_deg = float(heading_noise_std_deg)
         self.agl_relative_noise_std = float(agl_relative_noise_std)
         self.ground_z = float(ground_z)
-        self.reference_tilt = tuple(float(value) * torch.pi / 180 for value in reference_tilt_deg)
-        if len(self.reference_tilt) != 2:
-            raise ValueError('reference_tilt_deg must contain roll and pitch')
+        self.tilt_noise_std_deg = float(tilt_noise_std_deg)
         self._offsets, self._dop_cache = {}, OrderedDict()
 
     def __len__(self):
@@ -158,7 +159,8 @@ class TerraDataset(Dataset):
                                        max_side=self.crop_max_side, **self.tile_options)
         pose = sample['absolute_poses'][0]
         heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
-        prior = InitialPosePrior(pose[:2, 3], heading, 0., 0.,
+        roll, pitch = roll_pitch_from_up(pose[2, :3])
+        prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
                                  max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
         sample_index = index[0] if isinstance(index, tuple) else index
         sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
@@ -171,9 +173,9 @@ class TerraDataset(Dataset):
         offset = self._map_offset(sample['sequence'], int(sample['frame_ids'][0]), epoch)
         initializer = PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m, xy_noise_mode=self.xy_noise_mode,
-            heading_noise_std_deg=self.heading_noise_std_deg,
+            heading_noise_std_deg=self.heading_noise_std_deg, tilt_noise_std_deg=self.tilt_noise_std_deg,
             agl_relative_noise_std=self.agl_relative_noise_std, ground_z=self.ground_z,
-            reference_tilt=self.reference_tilt)
+            initial_padding_m=self.initial_padding_m)
         initialization = initializer.initialize(prior, self.dataset.image_size, xy_offset_m=offset)
         crop = initialization.crop
         if crop is None:

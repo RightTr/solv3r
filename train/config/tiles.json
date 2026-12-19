@@ -62,10 +62,16 @@
     "min_scale": 0.0001
   },
   "satellite_crop": {
+    "crop_expansion_ratio": 1.1,
+    "crop_padding_m": 0.0,
+    "initial_padding_m": 20.0,
     "xy_noise_std_m": 20.0,
+    "heading_noise_std_deg": 20.0,
+    "tilt_noise_std_deg": 10.0,
     "ou_sigma_m": 5.0,
     "ou_tau_s": 5.0,
     "tile_gsd": 0.2,
+    "tile_min_coverage": 0.5,
     "tile_angle_deg": 0.0
   }
 }
