@@ -29,7 +29,7 @@ class TerraOfflineAlignment:
         self.model = model
         self.satellite_image = satellite_image
         self.satellite_gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2)
-        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32)
+        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float64)
         self.calls = calls
         self.canonical_options = canonical_options or {}
         self.state = None

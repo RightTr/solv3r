@@ -12,15 +12,15 @@ from terra3r.satellite import SatelliteCropManager, PriorAssistedInitializer, In
 
 def target_points(targets):
     if 'world_points' in targets:
-        points = targets['world_points'].float()
+        points = targets['world_points'].double()
         valid = torch.isfinite(points).all(-1)
         if 'point_mask' in targets:
             valid = valid & targets['point_mask'].bool()
         return points, valid
-    depth, intr, pose = targets['depth'].float(), targets['K'].float(), targets['absolute_poses'].float()
+    depth, intr, pose = targets['depth'].double(), targets['K'].double(), targets['absolute_poses'].double()
     _, h, w = depth.shape
-    yy, xx = torch.meshgrid(torch.arange(h, device=depth.device, dtype=torch.float32),
-                            torch.arange(w, device=depth.device, dtype=torch.float32), indexing='ij')
+    yy, xx = torch.meshgrid(torch.arange(h, device=depth.device, dtype=torch.float64),
+                            torch.arange(w, device=depth.device, dtype=torch.float64), indexing='ij')
     pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
     rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(intr), pixels)
     valid = torch.isfinite(depth) & (depth > 0)
@@ -102,7 +102,7 @@ class TerraDataset(Dataset):
         source = self._full_dop(sample['satellite_dop_path'])
         pixel_to_global = torch.tensor(((dx, 0., xmin + .5 * dx),
                                         (0., -dy, ymax - .5 * dy),
-                                        (0., 0., 1.)), dtype=torch.float32)
+                                        (0., 0., 1.)), dtype=torch.float64)
         manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd,
                                        expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
                                        max_side=self.crop_max_side)
@@ -134,15 +134,15 @@ class TerraDataset(Dataset):
         sample['satellite_patch_mask'] = patch_mask.reshape(-1)
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])
-        sample['satellite_point_pixels'] = point_pixels
-        sample['satellite_point_height_px'] = (points[..., 2] - sample['absolute_poses'][0, 2, 3]) / crop.gsd
+        sample['satellite_point_pixels'] = point_pixels.float()
+        sample['satellite_point_height_px'] = ((points[..., 2] - sample['absolute_poses'][0, 2, 3]) / crop.gsd).float()
         sample['satellite_point_mask'] = valid & crop.valid_pixels(point_pixels)
         height_gt, height_mask = rasterize_relative_height(
             points, valid, crop, sample['absolute_poses'][0, 2, 3])
-        sample['satellite_height_gt'] = height_gt
+        sample['satellite_height_gt'] = height_gt.float()
         sample['satellite_height_mask'] = height_mask
-        sample['satellite_camera_pixels'] = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
-        camera_pixels = sample['satellite_camera_pixels']
+        camera_pixels = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
+        sample['satellite_camera_pixels'] = camera_pixels.float()
         sample['camera_mask'] = crop.valid_pixels(camera_pixels)
         return sample
 

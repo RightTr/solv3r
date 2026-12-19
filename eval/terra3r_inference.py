@@ -68,7 +68,7 @@ def export_result(out, satellite, state, names, title, html=False):
     """Reproject archived canonical geometry with the final shared alignment."""
     phi = state.global_phi.float().cpu()
     gsd = state.satellite_gsd.float().cpu()
-    origin = state.satellite_origin_xy.float().cpu()
+    origin = state.satellite_origin_xy.double().cpu()
     height_px, width_px = state.satellite_hw
     bounds = torch.stack((origin[0] - .5 * gsd[0], origin[1] - (height_px - .5) * gsd[1],
                           origin[0] + (width_px - .5) * gsd[0], origin[1] + .5 * gsd[1]))
@@ -88,7 +88,7 @@ def export_result(out, satellite, state, names, title, html=False):
             camera_pixels = project_to_satellite(pose[:3, 3], phi)
             camera_pixel_positions.append(camera_pixels.numpy())
             camera_xy = pixels_to_world_xy(camera_pixels, origin, gsd)
-            camera = torch.zeros(3, 4)
+            camera = torch.zeros(3, 4, dtype=torch.float64)
             camera[:, :3] = rotation @ pose[:3, :3]
             camera[:, 3] = torch.cat((camera_xy, (pose[:3, 3] @ gravity * scale).view(1)))
             poses.append(camera.numpy())

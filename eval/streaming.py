@@ -85,7 +85,7 @@ class TerraStreamingAlignment:
             raise ValueError('dynamic crop streaming requires an initialized SatelliteCrop')
         self.model, self.satellite_image = model, satellite_image.detach().clone()
         self.gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
-        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32).clone()
+        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float64).clone()
         self.anchors, self.recent_limit, self.memory_limit = anchors, recent, memory
         self.memory_stride, self.bootstrap_calls, self.calls = memory_stride, bootstrap_calls, calls
         self.enable_refresh, self.refresh_check, self.refresh_tau = enable_refresh, refresh_check, refresh_tau

@@ -82,12 +82,14 @@ def project_to_satellite(points, phi):
 
 
 def world_xy_to_pixels(xy, origin, gsd):
+    xy = xy.double()
     origin = torch.as_tensor(origin, device=xy.device, dtype=xy.dtype)
     gsd = torch.as_tensor(gsd, device=xy.device, dtype=xy.dtype)
     return (xy - origin) / gsd * xy.new_tensor((1., -1.))
 
 
 def pixels_to_world_xy(pixels, origin, gsd):
+    pixels = pixels.double()
     origin = torch.as_tensor(origin, device=pixels.device, dtype=pixels.dtype)
     gsd = torch.as_tensor(gsd, device=pixels.device, dtype=pixels.dtype)
     return origin + pixels * gsd * pixels.new_tensor((1., -1.))
