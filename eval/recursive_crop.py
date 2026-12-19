@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from solv3r import list_images, load_images
+from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.sah import project_to_satellite, satellite_axes

@@ -4,13 +4,43 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import shutil
 from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
 
-from solv3r.model import remap_checkpoint
+# Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
+_CHECKPOINT_KEYS = [
+    (r"base\.patch_embed_encoder\.mask_token", None),       # DINOv2's masked-training token, unused at inference
+    (r"base\.patch_embed_encoder\.(?!mask_token$)", "net.encoder."),
+    (r"base\.camera_token", "net.camera_token"),
+    (r"base\.register_token", "net.register_token"),
+    (r"base\.ray_decoder\.", "net.ray_head."),
+    (r"base\.depth_decoder\.", "net.depth_head."),
+    (r"base\.camera_head\.", "net.camera_head."),
+    (r"block\.", "net.block."),
+    (r"(g_frame|g_global|inj\.weight|inj\.bias|target_rms)$", r"net.block.\1"),
+]
+
+
+def remap_checkpoint(state_dict):
+    """Released checkpoint -> Solv3R state dict. Every key must match exactly one rule (a rule mapping to None drops
+    the key), and every rule must be used."""
+    out, used = {}, set()
+    for key, value in state_dict.items():
+        hits = [i for i, (pat, _) in enumerate(_CHECKPOINT_KEYS) if re.match(pat, key)]
+        if len(hits) != 1:
+            raise KeyError(f"checkpoint key {key} matches {len(hits)} remapping rules")
+        pat, repl = _CHECKPOINT_KEYS[hits[0]]
+        used.add(hits[0])
+        if repl is not None:
+            out[re.sub("^" + pat, repl, key)] = value
+    if len(used) != len(_CHECKPOINT_KEYS):
+        raise KeyError(f"unused remapping rules: {[_CHECKPOINT_KEYS[i][0] for i in sorted(set(range(len(_CHECKPOINT_KEYS))) - used)]}")
+    return out
+
 
 
 def keep_frozen_eval(model):

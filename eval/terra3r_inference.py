@@ -24,8 +24,8 @@ import matplotlib.patheffects as path_effects
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from solv3r import list_images, load_images  # noqa: E402
-from solv3r.export import write_html, write_ply  # noqa: E402
+from terra3r.images import list_images, load_images  # noqa: E402
+from terra3r.export import write_html, write_ply  # noqa: E402
 from eval.incremental import TerraIncrementalAlignment, animate_history  # noqa: E402
 from terra3r.network import Terra3RNetwork  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402

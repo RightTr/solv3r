@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "solv3r"
 version = "0.1.0"
-description = "Solv3R: 3D Looped Transformer as a Multi-view Solver"
+description = "Terra3R: UAV reconstruction and satellite alignment"
 readme = "README.md"
 requires-python = ">= 3.11, < 3.13"
 license = "Apache-2.0"
@@ -24,7 +24,6 @@ dependencies = [
 
 [project.optional-dependencies]
 eval = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@f59bb18259ab446a7585c4f47731a77cfdefa426"]
-demo = ["gradio>=6"]
 movingdrone = ["rasterio"]
 dvlt-loss = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
 train = ["rasterio", "einops", "dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
@@ -34,7 +33,7 @@ Homepage = "https://ubc-vision.github.io/solv3r/"
 Repository = "https://github.com/ubc-vision/solv3r"
 
 [tool.setuptools]
-packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader", "terra3r", "terra3r.network", "terra3r.loss", "terra3r.satellite"]
+packages = ["terra3r.viewer", "dataloader", "terra3r", "terra3r.network", "terra3r.loss", "terra3r.satellite"]
 
 [tool.setuptools.package-data]
-"solv3r.viewer" = ["*.js", "*.css"]
+"terra3r.viewer" = ["*.js", "*.css"]
