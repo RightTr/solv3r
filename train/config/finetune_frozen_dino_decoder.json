@@ -1,5 +1,5 @@
 {
-  "model": {"matching_head": true},
+  "model": {},
   "paths": {
     "split": "train/config/movingdrone_tiles_split.json",
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
@@ -58,8 +58,6 @@
     "lambda_geometry": 1.0,
     "lambda_alignment": 1.0,
     "lambda_height": 1.0,
-    "lambda_matching": 0.1,
-    "matching_queries": 128,
     "alignment_weights": {
       "camera_xy": 1.0,
       "point_xy": 1.0,
@@ -74,15 +72,21 @@
       "normal_weight": 0.1,
       "canonical_weight": 1.0,
       "normal_depth_threshold": 0.05
-    },
-    "geometry_loss_mode": "relative"
+    }
   },
   "canonical": {
     "min_scale": 0.0001
   },
   "frame_sampling": {
-    "weights": [0.4, 0.4, 0.2],
-    "stride_range": [2, 8],
+    "weights": [
+      0.4,
+      0.4,
+      0.2
+    ],
+    "stride_range": [
+      2,
+      8
+    ],
     "min_overlap": 0.1,
     "min_gap": 16,
     "candidates": 12

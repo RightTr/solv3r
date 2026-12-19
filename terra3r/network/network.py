@@ -7,9 +7,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .block import SolverBlock, SatelliteMatchingBlock
+from .block import SolverBlock, SatelliteCrossBlock
 from .dinov2 import DinoV2Encoder
-from .heads import CameraHead, DecoderHead, SatelliteMatchingHead
+from .heads import CameraHead, DecoderHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
@@ -30,7 +30,7 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, matching_head=False):
+                 head_heads=6, decode_chunk_size=8):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -43,7 +43,7 @@ class Terra3RNetwork(nn.Module):
         self.camera_token = nn.Parameter(torch.zeros(1, 2, 1, embed_dim))     # [reference view, other views]
         self.register_token = nn.Parameter(torch.zeros(1, 1, num_register_tokens, embed_dim))
         self.block = SolverBlock(embed_dim, num_heads, rope=self.rope)
-        self.refiner = SatelliteMatchingBlock(self.block)
+        self.refiner = SatelliteCrossBlock(self.block)
         head_kw = dict(in_dim=embed_dim, embed_dim=head_dim, depth=head_depth, num_heads=head_heads,
                        patch_size=patch_size, rope=self.rope)
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
@@ -62,7 +62,6 @@ class Terra3RNetwork(nn.Module):
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
                                                      self.refiner.satellite_gates)
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
-        self.matching_head = SatelliteMatchingHead(embed_dim) if matching_head else None
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -86,16 +85,8 @@ class Terra3RNetwork(nn.Module):
         return torch.cat([special, pos], dim=1)
 
     def solve(self, x0, pos, satellite, calls=16,
-              initial_z=None, satellite_spatial=None, satellite_mask=None,
-              alignment_init=None, previous_view=None, return_satellite_state=False,
-              return_matches=False):
-        """Solve with recurrent UAV and satellite states.
-
-        ``satellite_spatial`` is accepted only for call-site compatibility and
-        ignored. Satellite state recurs within this solve only.
-        With a matching head, ``return_matches`` adds per-frame patch-centre
-        correspondences in resized UAV/crop pixels to ``geo['matches']``.
-        """
+              initial_z=None, satellite_mask=None, alignment_init=None):
+        """Solve one window with recurrent UAV and satellite states."""
         sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
         sat = sat0
         grid_h, grid_w = satellite['grid_size']
@@ -103,35 +94,20 @@ class Terra3RNetwork(nn.Module):
         sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
         z, sat = self.solve_iterations(x0, pos, sat, sat_pos, satellite_mask, calls=calls,
                                        initial_z=initial_z, satellite0=sat0)
-        geo = self.satellite_readout(z, sat, sat0, sat_pos, (grid_h, grid_w),
-                                     satellite_mask, alignment_init=alignment_init, previous_view=previous_view,
-                                     return_satellite_state=return_satellite_state)
-        if self.matching_head is not None:
-            geo['matching'] = self.decode_matching(z, sat, x0[:, self.patch_start_idx:],
-                                                   satellite['anchor_features'])
-            if return_matches:
-                uav_grid = tuple(pos[0, self.patch_start_idx:].amax(0).tolist())
-                patch_mask = (satellite_mask[0, 1:] if satellite_mask is not None else
-                              torch.ones(grid_h * grid_w, dtype=torch.bool, device=z.device))
-                geo['matches'] = self.matching_head.matches(
-                    geo['matching'], uav_grid, (grid_h, grid_w), patch_mask, self.patch_size)
+        geo = self.satellite_readout(sat, sat_pos, (grid_h, grid_w),
+                                     satellite_mask, alignment_init=alignment_init)
         return z, geo
 
-    def satellite_readout(self, z, sat, sat0, sat_pos, grid_hw, satellite_mask=None,
-                         alignment_init=None, previous_view=None, return_satellite_state=False):
-        """Read alignment and optional recurrent state from an existing solver state."""
+    def satellite_readout(self, sat, sat_pos, grid_hw, satellite_mask=None, alignment_init=None):
+        """Decode the final alignment and relative height from satellite tokens."""
         grid_h, grid_w = grid_hw
-        phi, view, phi_steps = self.alignment_head(sat, sat_pos, satellite_mask,
-                                                    satellite_hw=(grid_h * self.patch_size, grid_w * self.patch_size),
-                                                    alignment_init=alignment_init, previous_view=previous_view,
-                                                    return_steps=True)
-        height = self.decode_satellite_height(sat, sat_pos, grid_h * self.patch_size, grid_w * self.patch_size)
-        geo = {'phi': phi[0], 'phi_steps': phi_steps[0], 'alignment_view': view[0], 'view_state': view[0],
-               'satellite_height': height[0]}
+        height, width = grid_h * self.patch_size, grid_w * self.patch_size
+        phi = self.alignment_head(sat, sat_pos, satellite_mask,
+                                  satellite_hw=[(height, width)], alignment_init=alignment_init)
+        geo = {'phi': phi[0],
+               'satellite_height': self.decode_satellite_height(sat, sat_pos, height, width)[0]}
         if alignment_init is not None:
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
-        if return_satellite_state:
-            geo['satellite_spatial'] = sat[:, 1:]
         return geo
 
     def decode_satellite_height(self, satellite, satellite_pos, height, width):
@@ -139,11 +115,6 @@ class Terra3RNetwork(nn.Module):
         height_map, _ = self.satellite_height_head(
             satellite[:, 1:], height, width, patch_start_idx=0, pos=satellite_pos[:, 1:])
         return height_map[:, 0]
-
-    def decode_matching(self, z, satellite, uav_features, satellite_features):
-        """Separate matching descriptors; geometry heads keep using original tokens."""
-        return self.matching_head(z[:, self.patch_start_idx:], satellite[0, 1:],
-                                  uav_features, satellite_features)
 
     def solve_uav_only(self, x0, pos, calls=16):
         """Run the original solver without a satellite state."""

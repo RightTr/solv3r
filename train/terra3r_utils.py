@@ -43,7 +43,7 @@ def uav_inputs(model, sample):
             features = model.encode_images(images)
     x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
     pos = model.rope_positions(len(images), h, w, images.device)
-    return features, x0, pos, h, w
+    return x0, pos, h, w
 
 
 def satellite_features(model, sample):
@@ -71,14 +71,13 @@ def alignment_init(sample, device):
 
 def predict(model, sample, steps=16):
     """Run UAV geometry and predict satellite alignment."""
-    features, x0, pos, h, w = uav_inputs(model, sample)
+    x0, pos, h, w = uav_inputs(model, sample)
     sat_features = satellite_features(model, sample)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
     z, geo = model.solve(x0, pos, sat, calls=steps,
                          satellite_mask=satellite_token_mask(sample, sat_features),
                          alignment_init=alignment_init(sample, x0.device))
-    return {**model.decode(z, h, w, pos), 'geo_state': geo,
-            'uav_features': features, 'satellite_features': sat_features[0]}
+    return {**model.decode(z, h, w, pos), 'geo_state': geo}
 
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, rdd=None, backprop_mode=None):
@@ -87,10 +86,6 @@ class TrainingStep(torch.nn.Module):
         self.criterion = criterion
         self.rdd = None if backprop_mode == 'full' else rdd
         self.rollout_info = {}
-
-    def forward(self, samples, calls):
-        pred, losses, _ = self.run_windows(samples, calls)
-        return pred, losses
 
     def solve_states(self, x0, pos, tokens, positions, mask, calls):
         if self.rdd is None:
@@ -110,10 +105,10 @@ class TrainingStep(torch.nn.Module):
                                                initial_z=z.detach(), satellite0=tokens)
         return self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=grad_calls)
 
-    def run_windows(self, samples, calls):
+    def forward(self, samples, calls):
         model = self.model
         inputs = [uav_inputs(model, sample) for sample in samples]
-        features, x0, pos, h, w = zip(*inputs)
+        x0, pos, h, w = zip(*inputs)
         sat_features = [satellite_features(model, sample) for sample in samples]
         satellites = [model.encode_satellite(sample['satellite'][None], features=raw)
                       for sample, raw in zip(samples, sat_features)]
@@ -142,10 +137,9 @@ class TrainingStep(torch.nn.Module):
         inits = [alignment_init(sample, tokens.device) for sample in samples]
         if any(value is None for value in inits):
             raise ValueError('Initialization-correction SAH requires alignment_init for every training sample')
-        phi, view, phi_steps = model.alignment_head(satellite, positions, mask,
+        phi = model.alignment_head(satellite, positions, mask,
                                                     satellite_hw=[sample['satellite'].shape[-2:] for sample in samples],
-                                                    alignment_init=torch.stack(inits),
-                                                    return_steps=True)
+                                                    alignment_init=torch.stack(inits))
         batch, views = z.shape[:2]
         decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
         decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
@@ -155,16 +149,12 @@ class TrainingStep(torch.nn.Module):
             height, width = sample['satellite'].shape[-2:]
             satellite_height = model.decode_satellite_height(
                 satellite[i:i + 1, :token_count], positions[i:i + 1, :token_count], height, width)[0]
-            geo = {'phi': phi[i], 'phi_steps': phi_steps[i], 'alignment_init': inits[i],
-                   'view_state': view[i], 'satellite_height': satellite_height}
-            if model.matching_head is not None:
-                geo['matching'] = model.decode_matching(
-                    z[i], satellite[i:i + 1, :token_count], features[i], sat_features[i][0])
+            geo = {'phi': phi[i], 'alignment_init': inits[i], 'satellite_height': satellite_height}
             pred = {key: value[i] for key, value in decoded.items()}
-            pred.update(geo_state=geo, uav_features=features[i], satellite_features=sat_features[i][0])
+            pred['geo_state'] = geo
             losses.append(self.criterion(pred, sample))
         mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
-        return pred, mean, view
+        return pred, mean
 
 
 class RandomFrameBatchSampler:
@@ -219,14 +209,10 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     if state.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Resume checkpoint uses incompatible SAH initialization')
     old_args = state.get('args', {})
-    if old_args.get('geometry_loss_mode', 'solv3r') != args.geometry_loss_mode:
-        raise ValueError('Resume requires the same geometry loss')
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
         raise ValueError('Resume requires the same RDD settings')
-    if old_args.get('solver_dynamics') != args.solver_dynamics:
-        raise ValueError('Resume requires the same solver dynamics settings')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -250,8 +236,6 @@ def configure_trainable(model):
     model.ray_head.requires_grad_(True)
     model.depth_head.requires_grad_(True)
     model.camera_head.requires_grad_(True)
-    if model.matching_head is not None:
-        model.matching_head.requires_grad_(True)
 
 
 
@@ -296,9 +280,7 @@ def make_args(default_config=None):
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
-    args.geometry_loss_mode = config['loss'].get('geometry_loss_mode', 'solv3r')
     args.frame_sampling = config.get('frame_sampling')
-    args.solver_dynamics = config.get('solver_dynamics')
     args.rdd = config.get('rdd')
     if args.backprop_mode == 'rdd' and args.rdd is None:
         parser.error('--backprop-mode rdd requires an rdd configuration')
@@ -319,9 +301,6 @@ def build_optimizer(model, criterion, args):
         {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
         {'params': list(model.satellite_height_head.parameters()), 'lr': args.height_lr, 'name': 'satellite_height'},
     ]
-    if model.matching_head is not None:
-        groups.append({'params': list(model.matching_head.parameters()),
-                       'lr': args.qkv_lr, 'name': 'matching_head'})
     for group in groups:
         group['params'] = [p for p in group['params'] if p.requires_grad]
     groups = [group for group in groups if group['params']]

@@ -70,7 +70,7 @@ class SolverBlock(nn.Module):
     def _rescale_with_rms(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
 
-class SatelliteMatchingBlock(nn.Module):
+class SatelliteCrossBlock(nn.Module):
     """Update satellite from UAV features, then write satellite context to UAV."""
     def __init__(self, block):
         super().__init__()

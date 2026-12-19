@@ -32,35 +32,18 @@ class SatelliteAlignmentHead(nn.Module):
             self.final_gates.copy_(satellite_gates)
 
     def forward(self, satellite_tokens, satellite_pos, satellite_mask=None, satellite_hw=None,
-                alignment_init=None, previous_view=None, return_steps=False):
+                alignment_init=None):
+        """Read alignment with one satellite_hw and optional alignment_init per batch item."""
         mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         batch = satellite_tokens.shape[0]
-        if previous_view is not None:
-            previous_view = torch.as_tensor(previous_view, device=satellite_tokens.device, dtype=satellite_tokens.dtype)
-            if previous_view.ndim == 2:
-                previous_view = previous_view[:, None]
-            if previous_view.shape != (batch, 1, satellite_tokens.shape[-1]):
-                raise ValueError('previous_view must be [batch, embed_dim] or [batch, 1, embed_dim]')
-            satellite_tokens = torch.cat((previous_view, satellite_tokens[:, 1:]), dim=1)
-        hw = torch.as_tensor(satellite_hw, device=satellite_tokens.device, dtype=torch.float32).reshape(-1, 2)
-        if len(hw) == 1 and batch != 1:
-            hw = hw.expand(batch, -1)
-        if len(hw) != batch:
-            raise ValueError('satellite_hw batch size must match satellite tokens')
+        hw = torch.as_tensor(satellite_hw, device=satellite_tokens.device, dtype=torch.float32).reshape(batch, 2)
         base = self.phi0.expand(batch, -1).clone()
         base[:, 6:8] = hw.flip(-1) / 2.
         if alignment_init is not None:
-            base = torch.as_tensor(alignment_init, device=satellite_tokens.device, dtype=torch.float32).reshape(-1, 8)
-            if len(base) == 1 and batch != 1:
-                base = base.expand(batch, -1)
-            if len(base) != batch:
-                raise ValueError('alignment_init batch size must match satellite tokens')
+            base = torch.as_tensor(alignment_init, device=satellite_tokens.device, dtype=torch.float32).reshape(batch, 8)
         view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
-        steps = []
         raw = base + self.readout(self.norm(view)).float()
-        steps.append(activate_phi(raw))
-        phi_steps = torch.stack(steps, dim=1)
-        return (phi_steps[:, -1], view, phi_steps) if return_steps else (phi_steps[:, -1], view)
+        return activate_phi(raw)
 
 
 def satellite_axes(phi):

@@ -17,6 +17,13 @@
 
 [![One Solv3R solver for offline, streaming, and any-order reconstruction](assets/teaser.gif)](https://ubc-vision.github.io/solv3r/)
 
+## Terra3R Ortho branch
+
+The Ortho training objective uses relative geometry, satellite alignment and
+relative height, with bidirectional cross attention and no explicit matching
+head or loss. For prediction-driven satellite crop recursion, see
+[the recursive crop entry point](eval/recursive_crop.py).
+
 ## News
 
 - **[2026-11-10]** An interactive demo is now available on [🤗 HuggingFace Space](https://huggingface.co/spaces/jgkwak/solv3r)!

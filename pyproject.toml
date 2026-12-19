@@ -34,7 +34,7 @@ Homepage = "https://ubc-vision.github.io/solv3r/"
 Repository = "https://github.com/ubc-vision/solv3r"
 
 [tool.setuptools]
-packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader", "terra3r", "terra3r.network", "terra3r.loss"]
+packages = ["solv3r", "solv3r.network", "solv3r.viewer", "dataloader", "terra3r", "terra3r.network", "terra3r.loss", "terra3r.satellite"]
 
 [tool.setuptools.package-data]
 "solv3r.viewer" = ["*.js", "*.css"]

@@ -20,7 +20,7 @@ from dataloader.movingdrone import MovingDroneDataset
 from solv3r.model import Solv3R, _CHECKPOINT_KEYS
 from solv3r.network.cameras import pose_enc_to_extri_intri
 from solv3r.streaming import run_stream, PRESETS
-from terra3r.loss.solv3r_loss import solv3r_loss
+from terra3r.loss.geometry import relative_geometry_loss
 
 
 class GeometryDataset(MovingDroneDataset):
@@ -162,7 +162,7 @@ def validate(model, dataset, calls, device, amp, loss_weights):
                 z = model.net.block(z, ctx.x0, ctx.pos)
                 if step in results:
                     pred = model.net.decode(z, ctx.H, ctx.W, ctx.pos)
-                    losses = solv3r_loss(pred, sample, **loss_weights)
+                    losses = relative_geometry_loss(pred, sample, **loss_weights)
                     next_z = model.net.block(z, ctx.x0, ctx.pos)
                     residual = (next_z.float() - z.float()).norm() / z.float().norm().clamp_min(1e-9)
                     values = {k: float(v) for k, v in losses.items()}
@@ -268,7 +268,7 @@ def main():
                     z = rollout(model, ctx, random.randint(train['random_pre_min'], train['random_pre_max']))
                 z = rollout(model, ctx, train['random_grad_calls'], train['gradient_checkpointing'], z.detach())
                 pred = model.net.decode(z, ctx.H, ctx.W, ctx.pos)
-                losses = solv3r_loss(pred, sample, **loss_weights)
+                losses = relative_geometry_loss(pred, sample, **loss_weights)
                 (losses['geo_total'] / len(samples)).backward()
             for key, value in losses.items():
                 sums[key] = sums.get(key, 0.) + float(value.detach()) / len(samples)

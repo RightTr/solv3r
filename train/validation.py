@@ -116,19 +116,6 @@ def alignment_metrics(pred, sample, canonical_options=None):
         gt_span = (t.max(0).values - t.min(0).values).norm()
         if gt_span > 1e-8:
             result['pixel_scale_ratio'] = float(pred_span / gt_span)
-    phi_steps = pred['geo_state'].get('phi_steps', [])
-    for index, step_phi in enumerate(phi_steps if len(phi_steps) > 1 else []):
-        step_phi = step_phi.detach().float()
-        step_camera = project_to_satellite(canonical['cameras'], step_phi)
-        step_points = project_to_satellite(canonical['points'][mask_points], step_phi)
-        prefix = f'sah_step{index + 1}'
-        result[f'{prefix}_camera_error_px'] = float((step_camera[mask] - truth[mask]).norm(dim=-1).mean())
-        if mask_points.any():
-            result[f'{prefix}_point_error_px'] = float((step_points - truth_points[mask_points]).norm(dim=-1).mean())
-        result[f'{prefix}_scale'] = float(step_phi[5].exp())
-        result[f'{prefix}_yaw'] = float(torch.atan2(step_phi[4], step_phi[3]))
-        result[f'{prefix}_translation_u'] = float(step_phi[6])
-        result[f'{prefix}_translation_v'] = float(step_phi[7])
     return result
 
 
@@ -281,7 +268,7 @@ DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_
 
 def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
     """Evaluate fixed calls, with optional extra evaluations for adaptive stopping."""
-    features, x0, pos, h, w = uav_inputs(model, sample)
+    x0, pos, h, w = uav_inputs(model, sample)
     sat_features = sample.get('satellite_features')
     if sat_features is None:
         encoder = model.satellite_encoder
@@ -320,12 +307,9 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
                 entry.update({key: float(value) for key, value in cross[0].items()})
             trace.append(entry)
         if call in required:
-            geo = model.satellite_readout(z, sat, sat0, sat_pos, (gh, gw), sat_mask,
+            geo = model.satellite_readout(sat, sat_pos, (gh, gw), sat_mask,
                                           alignment_init=sample.get('alignment_init'))
-            if model.matching_head is not None:
-                geo['matching'] = model.decode_matching(z, sat, features, sat_features[0])
-            output = {**model.decode(z, h, w, pos), 'geo_state': geo,
-                      'uav_features': features, 'satellite_features': sat_features[0]}
+            output = {**model.decode(z, h, w, pos), 'geo_state': geo}
             values[call] = evaluate(output)
             if cross:
                 values[call].update({key: float(value) for key, value in cross[0].items()})

@@ -314,7 +314,10 @@ def main():
         raise ValueError('This checkpoint uses the old SAH coordinate units; initialize pixel-scale SAH and fine-tune first')
     if checkpoint.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Checkpoint uses a different Single SAH; reinitialize and train first')
-    model.load_state_dict(checkpoint['model'], strict=True)
+    # Older checkpoints may still contain the removed matching head.
+    state = {key: value for key, value in checkpoint['model'].items()
+             if not key.startswith('matching_head.')}
+    model.load_state_dict(state, strict=True)
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size
     correct = satellite_image(args.satellite, model.patch_size)

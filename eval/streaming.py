@@ -169,16 +169,6 @@ class TerraStreamingAlignment:
             tokens = tokens[1:]
         return torch.cat((tokens, features), dim=1).float(), self.model.rope_positions(n, height, width, images.device)
 
-    def _satellite(self, features, spatial=None):
-        model = self.model
-        static = model.encode_satellite(self.satellite_image[None], features=features)
-        sat0 = torch.cat((model.satellite_encoder.view_token, static['features'][None]), dim=1)
-        height, width = static['grid_size']
-        pos = model.position_getter(1, height, width, sat0.device) + 1
-        pos = torch.cat((pos.new_zeros(1, 1, 2), pos), dim=1)
-        sat = sat0 if spatial is None else torch.cat((sat0[:, :1], spatial), dim=1)
-        return sat0, sat, pos
-
     @torch.inference_mode()
     def bootstrap(self, images):
         if self.state is not None or len(images) != self.anchors:

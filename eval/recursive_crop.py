@@ -1,0 +1,208 @@
+"""Independent feed-forward windows with causal satellite crop recursion."""
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import replace
+import json
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from solv3r import list_images, load_images
+from terra3r.network import Terra3RNetwork
+from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
+from terra3r.network.sah import project_to_satellite, satellite_axes
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
+from terra3r.satellite.geotiff import GeoTIFFCropManager
+from train.terra3r_utils import predict
+
+
+def window_indices(count, frames=8, overlap=2):
+    if frames < 2 or not 1 <= overlap < frames:
+        raise ValueError('require frames >= 2 and 1 <= overlap < frames')
+    start = 0
+    while start < count:
+        end = min(start + frames, count)
+        yield list(range(start, end))
+        if end == count:
+            break
+        start += frames - overlap
+
+
+def crop_sample(images, crop, prior, patch_size):
+    device = images.device
+    translation = crop.global_to_pixels(prior.xy).tolist()
+    initial = images.new_tensor((0., 0., 1., 1., 0., math.log(256.), *translation))
+    mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
+    return {'rgb': images, 'satellite': crop.image.to(device),
+            'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
+
+
+def predicted_prior(output, crop, index, previous, canonical_options=None):
+    """Recover XY, camera-right heading and surface-relative height without GT."""
+    canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **(canonical_options or {}))
+    phi, gravity, x_axis, y_axis = satellite_axes(output['geo_state']['phi'])
+    centers = canonical['cameras']
+    xy = crop.pixels_to_global(project_to_satellite(centers, phi).cpu())
+    if not torch.isfinite(xy).all():
+        raise ValueError('non-finite predicted camera locations; recursive localization stopped')
+    pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
+    right = pose[index, :3, 0]
+    right_pixel = torch.stack((right @ x_axis, right @ y_axis)).double().cpu()
+    right_world = crop.pixel_to_global[:2, :2] @ right_pixel
+    heading = (float(torch.atan2(right_world[1], right_world[0]))
+               if torch.isfinite(right_world).all() and right_world.norm() > 1e-8 else previous.heading)
+    height = ((centers[index] - canonical['points'][index]) * gravity).sum(-1) * phi[5].exp() * crop.gsd
+    valid = torch.isfinite(height) & (height > 1e-3)
+    agl = float(height[valid].median()) if valid.any() else previous.agl
+    return replace(previous, xy=xy[index].clone(), heading=heading, agl=agl), xy, canonical
+
+
+class RecursiveCropInference:
+    """Only a pose prior crosses windows; solver and alignment states restart."""
+
+    def __init__(self, model, manager, prior, *, frames=8, overlap=2, calls=16,
+                 canonical_options=None, seed=42, xy_noise_std_m=10.,
+                 heading_noise_std_deg=10., agl_relative_noise_std=.2, infer=None):
+        list(window_indices(0, frames, overlap))
+        if calls < 1:
+            raise ValueError('calls must be positive')
+        self.model, self.manager, self.prior = model, manager, prior
+        self.frames, self.overlap, self.calls = frames, overlap, calls
+        self.options = canonical_options or {}
+        self.initializer = PriorAssistedInitializer(manager, seed=seed, xy_noise_std_m=xy_noise_std_m,
+                            heading_noise_std_deg=heading_noise_std_deg, agl_relative_noise_std=agl_relative_noise_std)
+        self.infer = infer or predict
+        self.crop = None
+        self.trajectory = {}
+        self.windows = 0
+
+    @torch.inference_mode()
+    def process(self, images, frame_ids):
+        if len(images) != len(frame_ids) or not len(images):
+            raise ValueError('non-empty images and frame_ids must have equal lengths')
+        if len(images) > self.frames or len(set(frame_ids)) != len(frame_ids):
+            raise ValueError('window exceeds configured frames or repeats frame IDs')
+        if self.windows and frame_ids[0] != self.next_frame:
+            raise ValueError('next window must start at the frame used for its predicted prior')
+        fallback = False
+        if self.crop is None:
+            initial = self.initializer.initialize(self.prior, images.shape[-2:])
+            candidate, prior = initial.crop, initial.noisy_prior
+            if candidate is None or not candidate.valid_mask.any():
+                raise ValueError('initial crop is entirely outside the DOP')
+        else:
+            prior = self.prior
+            pose = torch.eye(4, dtype=torch.float64)
+            pose[:3, :3] = self.initializer._rotation(prior.heading, 0., 0., device=pose.device, dtype=pose.dtype)
+            pose[:2, 3], pose[2, 3] = prior.xy, prior.agl
+            candidate = self.manager.crop_from_pose(pose, prior.intrinsics, images.shape[-2:], heading_rad=prior.heading)
+            if not candidate.valid_mask.any():
+                candidate, fallback = self.crop, True
+        sample = crop_sample(images, candidate, prior, self.model.patch_size)
+        output = self.infer(self.model, sample, self.calls)
+        next_index = min(self.frames - self.overlap, len(images) - 1)
+        next_prior, xy, canonical = predicted_prior(output, candidate, next_index, prior, self.options)
+        errors = [(xy[i] - self.trajectory[frame]).norm().item()
+                  for i, frame in enumerate(frame_ids) if frame in self.trajectory]
+        for frame, position in zip(frame_ids, xy):
+            self.trajectory[frame] = position.clone()
+        self.prior, self.crop = next_prior, candidate
+        self.next_frame = frame_ids[next_index]
+        self.windows += 1
+        record = {'window': self.windows - 1, 'frame_ids': list(frame_ids),
+                  'prior_source': 'initial_noisy_prior' if self.windows == 1 else 'prediction',
+                  'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl},
+                  'crop_id': candidate.crop_id, 'crop_fallback': fallback, 'crop_hw': list(candidate.hw),
+                  'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
+                  'alignment_init': sample['alignment_init'].cpu().tolist(),
+                  'phi': output['geo_state']['phi'].float().cpu().tolist(), 'camera_xy_m': xy.tolist(),
+                  'overlap_error_m': errors,
+                  'next_prior': {'frame_id': self.next_frame, 'xy': next_prior.xy.tolist(),
+                                 'heading_rad': next_prior.heading, 'agl_m': next_prior.agl}}
+        return {'record': record, 'output': output, 'canonical': canonical, 'crop': candidate}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--images', required=True)
+    parser.add_argument('--dop', required=True)
+    parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, agl, K, image_hw (source RGB dimensions)')
+    parser.add_argument('--checkpoint', required=True)
+    parser.add_argument('--out', required=True)
+    parser.add_argument('--frames', type=int, default=8)
+    parser.add_argument('--overlap', type=int, default=2)
+    parser.add_argument('--calls', type=int, default=16)
+    parser.add_argument('--image-size', type=int, nargs=2, default=(252, 448))
+    parser.add_argument('--stride', type=int, default=1)
+    parser.add_argument('--crop-max-side', type=int, default=1036)
+    parser.add_argument('--gsd', type=float)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--xy-noise-std-m', type=float, default=10.)
+    parser.add_argument('--heading-noise-std-deg', type=float, default=10.)
+    parser.add_argument('--agl-relative-noise-std', type=float, default=.2)
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    args = parser.parse_args()
+    if args.stride < 1 or any(n < 14 or n % 14 for n in args.image_size):
+        parser.error('stride must be positive; image dimensions must be multiples of 14')
+    paths = list_images(args.images, stride=args.stride)
+    indices = list(window_indices(len(paths), args.frames, args.overlap))
+    data = json.loads(Path(args.prior).read_text())
+    K = torch.tensor(data['K'], dtype=torch.float64)
+    sy, sx = (new / old for new, old in zip(args.image_size, data['image_hw']))
+    K[0] *= sx; K[1] *= sy
+    K[0, 2] += (sx - 1) * .5; K[1, 2] += (sy - 1) * .5
+    prior = InitialPosePrior(torch.tensor(data['xy'], dtype=torch.float64), float(data['heading_rad']),
+                             0., 0., float(data['agl']), K)
+    if not torch.isfinite(prior.xy).all() or not math.isfinite(prior.heading) or not math.isfinite(prior.agl) or prior.agl <= 0:
+        parser.error('prior must contain finite XY, heading and positive AGL')
+    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    config = checkpoint.get('args', {})
+    model_config = dict(config.get('model', {}))
+    model_config.pop('matching_head', None)
+    model = Terra3RNetwork(**model_config)
+    # Older checkpoints may still contain the removed matching head.
+    state = {key: value for key, value in checkpoint['model'].items()
+             if not key.startswith('matching_head.')}
+    model.load_state_dict(state, strict=True)
+    model = model.to(args.device).eval()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError('output directory must be empty')
+    (out / 'geometry').mkdir()
+    with GeoTIFFCropManager(args.dop, max_side=args.crop_max_side, output_gsd=args.gsd) as manager:
+        runner = RecursiveCropInference(model, manager, prior, frames=args.frames, overlap=args.overlap,
+                    calls=args.calls, canonical_options=config.get('canonical_options', {}), seed=args.seed,
+                    xy_noise_std_m=args.xy_noise_std_m, heading_noise_std_deg=args.heading_noise_std_deg,
+                    agl_relative_noise_std=args.agl_relative_noise_std)
+        with (out / 'windows.jsonl').open('w') as log:
+            for ids in indices:
+                images = load_images([paths[i] for i in ids], tuple(args.image_size)).to(args.device)
+                result = runner.process(images, ids)
+                log.write(json.dumps(result['record'], allow_nan=False) + '\n'); log.flush()
+                crop, canonical = result['crop'], result['canonical']
+                phi, gravity, _, _ = satellite_axes(result['output']['geo_state']['phi'])
+                pixels = project_to_satellite(canonical['points'], phi).cpu()
+                xy = crop.pixels_to_global(pixels)
+                z = (canonical['points'] * gravity).sum(-1).cpu().double() * float(phi[5].exp()) * crop.gsd
+                # Z is relative to this window's first predicted camera, not absolute altitude.
+                for i, frame in enumerate(ids):
+                    np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
+                        xy_m=xy[i].numpy(), z_relative_m=z[i].numpy(),
+                        rgb=images[i].permute(1, 2, 0).cpu().numpy(), window=result['record']['window'])
+                print(f"window {runner.windows}: frames {ids[0]}–{ids[-1]}, fallback={result['record']['crop_fallback']}")
+        with (out / 'trajectory.csv').open('w', newline='') as handle:
+            writer = csv.writer(handle); writer.writerow(['frame_id', 'image', 'x_m', 'y_m'])
+            for frame, xy in sorted(runner.trajectory.items()):
+                writer.writerow([frame, Path(paths[frame]).name, *xy.tolist()])
+
+
+if __name__ == '__main__':
+    main()
