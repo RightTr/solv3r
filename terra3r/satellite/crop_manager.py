@@ -134,9 +134,16 @@ class SatelliteCropManager:
         return self.crop_from_footprint(camera[:2] + distance[valid, None] * rays[valid, :2], heading,
                                         gsd=gsd, extra_padding_m=extra_padding_m)
 
-    def crop_from_points(self, points_xy, heading_rad, *, gsd=None, quantile=.02):
+    def crop_from_points(self, points_xy, heading_rad, *, center_xy=None, gsd=None, quantile=.02):
+        """Size the crop from robust point bounds, optionally centered on the overlap camera."""
         points = self._points(points_xy, 'no finite global point predictions available for crop update')
         rotation = self._rotation(heading_rad, device=points.device, dtype=points.dtype)
-        local = points @ rotation
-        bounds = torch.stack((torch.quantile(local, quantile, dim=0), torch.quantile(local, 1 - quantile, dim=0)))
-        return self.crop_from_footprint(bounds @ rotation.T, heading_rad, gsd=gsd)
+        if center_xy is not None:
+            center_xy = torch.as_tensor(center_xy, device=points.device, dtype=points.dtype)
+            points = points - center_xy
+        bounds = torch.quantile(points @ rotation, points.new_tensor([quantile, 1 - quantile]), dim=0)
+        if center_xy is None:
+            return self.crop_from_footprint(bounds @ rotation.T, heading_rad, gsd=gsd)
+        # Cover both sides even when the ground footprint is off the camera axis.
+        extent = 2 * (bounds.abs().amax(0) * self.expansion_ratio + self.padding_m)
+        return self.crop(center_xy, heading_rad, extent.tolist(), gsd=gsd)

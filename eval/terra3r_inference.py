@@ -27,11 +27,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from terra3r.images import list_images, load_images  # noqa: E402
 from terra3r.export import write_html, write_ply  # noqa: E402
 from eval.incremental import TerraIncrementalAlignment, animate_history  # noqa: E402
-from terra3r.network import Terra3RNetwork  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
 from terra3r.network.sah import project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
 from eval.offline import TerraOfflineAlignment, TerraOfflineState
-from eval.streaming import chunk_indices
+from eval.streaming import chunk_indices, load_inference_model
 from terra3r.satellite import InitialPosePrior, SatelliteCropManager
 
 
@@ -278,7 +277,6 @@ def main():
         parser.error('strides must be positive')
     config = json.loads(Path(args.config).read_text())
     device = torch.device(args.device)
-    model = Terra3RNetwork(**config.get('model', {})).to(device).eval()
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     if checkpoint.get('architecture') != 'terra_ortho_height_v2':
         raise ValueError('Checkpoint is not a Terra3R Ortho Height checkpoint')
@@ -286,10 +284,8 @@ def main():
         raise ValueError('This checkpoint uses the old SAH coordinate units; initialize pixel-scale SAH and fine-tune first')
     if checkpoint.get('sah_single_initialization') != 'initial_correction_view_v1':
         raise ValueError('Checkpoint uses a different Single SAH; reinitialize and train first')
-    # Older checkpoints may still contain the removed matching head.
-    state = {key: value for key, value in checkpoint['model'].items()
-             if not key.startswith('matching_head.')}
-    model.load_state_dict(state, strict=True)
+    model = load_inference_model(checkpoint['model'], config.get('model', {})).to(device).eval()
+    del checkpoint
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size
     correct = satellite_image(args.satellite, model.patch_size)

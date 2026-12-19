@@ -24,6 +24,18 @@ from terra3r.satellite.geotiff import GeoTIFFCropManager
 from train.terra3r_utils import predict
 
 
+def load_inference_model(weights, config):
+    config = dict(config)
+    config.pop('matching_head', None)
+    model = Terra3RNetwork(**config)
+    state = {k: v for k, v in weights.items() if not k.startswith('matching_head.')}
+    # Earlier checkpoints passed the satellite residual directly to the UAV solver.
+    if not any(k.startswith('refiner.uav_proj.') for k in state):
+        model.refiner.uav_proj = torch.nn.Identity()
+    model.load_state_dict(state, strict=True)
+    return model
+
+
 def chunk_indices(count):
     """Only complete chunks: 0–7, 6–13, 12–19, ..."""
     for start in range(0, count - 7, 6):
@@ -51,7 +63,7 @@ def predicted_prior(output, crop, index, previous, canonical_options=None):
 
 
 class TerraStreamingAlignment:
-    """Re-crop from both overlapping views and warm-start their UAV tokens."""
+    """Anchor XY on the first overlapping camera and warm-start both overlapping views."""
 
     def __init__(self, model, manager, prior, *, calls=16,
                  canonical_options=None, seed=42, xy_noise_std_m=0.,
@@ -82,7 +94,7 @@ class TerraStreamingAlignment:
             raise ValueError('the six trailing frames must be new')
         candidate, prior = self.initial_crop, self.prior
         if self.windows:
-            candidate = self.manager.crop_from_points(self.footprint, prior.heading)
+            candidate = self.manager.crop_from_points(self.footprint, prior.heading, center_xy=prior.xy)
         elif candidate is None:
             initial = self.initializer.initialize(prior, images.shape[-2:])
             candidate, prior = initial.crop, initial.noisy_prior
@@ -92,6 +104,9 @@ class TerraStreamingAlignment:
         sample.update(overlap_offset=self.overlap_offset, uav_features=features)
         calls = self.calls if self.windows else self.bootstrap_calls
         output = self.infer(self.model, sample, calls)
+        if self.windows:
+            # Keep the first overlapping camera fixed in the new crop.
+            output['geo_state']['phi'][6:8] = sample['alignment_init'][6:8]
         next_prior, xy, canonical = predicted_prior(output, candidate, 6, prior, self.options)
         pixels = project_to_satellite(canonical['points'][-2:], output['geo_state']['phi'])
         self.footprint = candidate.pixels_to_global(pixels)
@@ -167,13 +182,8 @@ def main():
         parser.error('prior must contain finite XY, heading and positive AGL')
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     config = checkpoint.get('args', {})
-    model_config = dict(config.get('model', {}))
-    model_config.pop('matching_head', None)
-    model = Terra3RNetwork(**model_config)
-    # Older checkpoints may still contain the removed matching head.
-    state = {key: value for key, value in checkpoint['model'].items()
-             if not key.startswith('matching_head.')}
-    model.load_state_dict(state, strict=True)
+    model = load_inference_model(checkpoint['model'], config.get('model', {}))
+    del checkpoint
     model = model.to(args.device).eval()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

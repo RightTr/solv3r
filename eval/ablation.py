@@ -11,8 +11,7 @@ sys.path.insert(0, str(ROOT))
 from dataloader import TerraDataset
 from eval.incremental import TerraIncrementalAlignment
 from eval.plot_utils import plot_ablation
-from eval.streaming import TerraStreamingAlignment, chunk_indices
-from terra3r.network import Terra3RNetwork
+from eval.streaming import TerraStreamingAlignment, chunk_indices, load_inference_model
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.sah import project_to_satellite
 from train.terra3r_utils import move, predict
@@ -141,15 +140,15 @@ def main():
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
                            **config.get('satellite_crop', resolved.get('satellite_crop', {})))
     state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
-    model = Terra3RNetwork(**resolved.get('model', {}))
-    model.load_state_dict({k: v for k, v in state['model'].items() if not k.startswith('matching_head.')})
+    model = load_inference_model(state['model'], resolved.get('model', {}))
     step = state.get('step', 0)
     del state
     model.to(args.device).eval()
     out = args.out or args.experiment / f'satellite_ablation_step{step}'
     out.mkdir(parents=True, exist_ok=True)
     rows = [render(model, dataset, i, config, args, out) for i in args.indices]
-    (out / 'summary.json').write_text(json.dumps(dict(checkpoint_step=step, windows=rows), indent=2) + '\n')
+    summary = dict(checkpoint_step=step, windows=rows)
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 
 if __name__ == '__main__':
