@@ -221,7 +221,8 @@ def _pairs(pred, gt, mask, pred_scale, gt_scale):
 def se3_xy_trajectory_error(outputs, targets):
     """Rigidly align camera centers in 3D, then report horizontal RMSE in meters."""
     predicted = pose_enc_to_extri_intri(outputs['pose_enc'].detach().float())[0][:, :3, 3]
-    truth = targets['absolute_poses'].float()[:, :3, 3]
+    truth = targets['absolute_poses'].double()[:, :3, 3]
+    truth = (truth - truth[0]).float()
     valid = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
     p, q = predicted[valid], truth[valid]
     if len(p) < 3:

@@ -43,7 +43,7 @@ class GeometryDataset(MovingDroneDataset):
             depth[raw == 0] = 0
             depths.append(torch.from_numpy(cv2.resize(depth, (width, height), interpolation=cv2.INTER_NEAREST_EXACT).copy()))
         depth = torch.stack(depths)
-        return {'poses': torch.linalg.inv(poses[:1]) @ poses, 'depth': depth,
+        return {'poses': (torch.linalg.inv(poses[:1]) @ poses).float(), 'depth': depth,
                 'depth_mask': torch.isfinite(depth) & (depth > 0),
                 'K': self.scaled_intrinsics(sequence).expand(len(frame_ids), -1, -1).clone()}
 
@@ -126,7 +126,7 @@ def validate_streaming(model, paths, image_size, preset):
         result = run_stream(model, frames, config=preset)
         pred = torch.from_numpy(result.c2w).float()
         gt = torch.stack([torch.from_numpy(dataset.load_poses(sequence)[i][0].copy()) for i in ids])
-        gt = torch.linalg.inv(gt[:1]) @ gt
+        gt = (torch.linalg.inv(gt[:1]) @ gt).float()
         pr, gr = pred[:, :3, :3], gt[:, :3, :3]
         diff = (pr[:-1].transpose(-1, -2) @ pr[1:]).transpose(-1, -2) @ (gr[:-1].transpose(-1, -2) @ gr[1:])
         angle = torch.acos(((diff.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1))

@@ -57,7 +57,7 @@ class PriorAssistedInitializer:
         return axis(heading, 'z') @ axis(pitch, 'y') @ axis(roll, 'x') @ down_camera
 
     def initialize(self, prior: InitialPosePrior, image_hw):
-        xy = torch.as_tensor(prior.xy, device=self.manager.image.device, dtype=torch.float32)
+        xy = torch.as_tensor(prior.xy, device=self.manager.image.device, dtype=torch.float64)
         xy = xy + xy.new_tensor((self._normal(), self._normal())) * self.xy_noise_std_m
         heading = float(prior.heading) + self._normal() * self.heading_noise_std
         agl = max(1e-3, float(prior.agl) * (1 + self._normal() * self.agl_relative_noise_std))

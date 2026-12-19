@@ -48,10 +48,11 @@ class MovingDroneDataset(BaseSequenceDataset):
                 rows = list(csv.DictReader(file))
             poses = {}
             for row in rows:
-                pose = np.eye(4, dtype=np.float32)
+                # Preserve centimetre motion before subtracting global origins.
+                pose = np.eye(4, dtype=np.float64)
                 pose[:3, :3] = Rotation.from_quat(
                     [float(row[k]) for k in ("qx", "qy", "qz", "qw")]
-                ).as_matrix().astype(np.float32)
+                ).as_matrix()
                 pose[:3, 3] = [float(row[k]) for k in ("x", "y", "z")]
                 quaternion = np.array([float(row[k]) for k in ("qw", "qx", "qy", "qz")], np.float32)
                 poses[int(row["frame_id"])] = (pose, quaternion)
@@ -118,7 +119,7 @@ class MovingDroneDataset(BaseSequenceDataset):
             depths = torch.stack(depths)
             dop = self.load_dop(sequence)
             return {
-                "poses": torch.linalg.inv(pose_mats[:1]) @ pose_mats,
+                "poses": (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float(),
                 "absolute_poses": pose_mats,
                 "depth": depths,
                 "K": K.expand(len(frame_ids), -1, -1).clone(),
@@ -157,7 +158,7 @@ class MovingDroneDataset(BaseSequenceDataset):
         z_depths = torch.stack(z_depths)
         local_points = torch.stack(local_points)
 
-        relative_poses = torch.linalg.inv(pose_mats[0]).unsqueeze(0) @ pose_mats
+        relative_poses = (torch.linalg.inv(pose_mats[0]).unsqueeze(0) @ pose_mats).float()
         global_points = torch.stack([
             points @ pose[:3, :3].T + pose[:3, 3]
             for points, pose in zip(local_points, relative_poses)
@@ -174,7 +175,7 @@ class MovingDroneDataset(BaseSequenceDataset):
         dop_h, dop_w = dop["dop_size_hw"].tolist()
         sx, sy = dop_w / (xmax - xmin), dop_h / (ymax - ymin)
         world_to_dop = torch.tensor([[sx, 0, -xmin * sx - .5],
-                                     [0, -sy, ymax * sy - .5], [0, 0, 1]], dtype=torch.float32)
+                                     [0, -sy, ymax * sy - .5], [0, 0, 1]], dtype=torch.float64)
         values.update(
             depth_ray_m=ray_depths,
             depth_z_m=z_depths,

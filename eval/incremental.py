@@ -41,7 +41,7 @@ class TerraIncrementalAlignment:
         self.model = model
         self.satellite_image = satellite_image.detach().clone()
         self.satellite_gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
-        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float32).clone()
+        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float64).clone()
         self.bootstrap_calls = bootstrap_calls
         self.incremental_calls = incremental_calls
         self.canonical_options = canonical_options or {}

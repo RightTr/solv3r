@@ -65,6 +65,7 @@ class MixedFrameSampler:
             pose = torch.from_numpy(self.dataset.load_poses(sequence)[frame][0]).clone()
             # A sequence-local origin preserves precision with large map coordinates.
             pose[:3, 3] -= centers[0]
+            pose = pose.float()
             points = local[torch.isfinite(depth) & (depth > 0)] @ pose[:3, :3].T + pose[:3, 3]
             self.geometry[key] = (points, depth, intrinsics, pose)
             if len(self.geometry) > 128:

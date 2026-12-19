@@ -74,7 +74,7 @@ class SatelliteCropManager:
         self.patch_size = int(patch_size)
         if self.patch_size < 1:
             raise ValueError('patch_size must be positive')
-        self.pixel_to_global = _as_matrix(pixel_to_global, device=image.device, dtype=torch.float32)
+        self.pixel_to_global = _as_matrix(pixel_to_global, device=image.device, dtype=torch.float64)
         self.global_to_pixel = torch.linalg.inv(self.pixel_to_global)
         self.expansion_ratio, self.padding_m = float(expansion_ratio), float(padding_m)
         if self.expansion_ratio <= 0 or self.padding_m < 0:
@@ -99,7 +99,7 @@ class SatelliteCropManager:
 
     def _pixel_to_global(self, center_xy, heading, gsd, height, width):
         """Map crop pixel centres to global XY; output image Y points downward."""
-        center = torch.as_tensor(center_xy, device=self.image.device, dtype=torch.float32)
+        center = torch.as_tensor(center_xy, device=self.image.device, dtype=torch.float64)
         rotation = self._rotation(heading, device=center.device, dtype=center.dtype)
         # global = center + R @ [gsd*(u-cx), -gsd*(v-cy)]
         metric = rotation @ torch.diag(center.new_tensor((gsd, -gsd)))
@@ -126,15 +126,16 @@ class SatelliteCropManager:
             height = max(self.patch_size, math.ceil(size_y / gsd / self.patch_size) * self.patch_size)
         p2g = self._pixel_to_global(center_xy, heading_rad, gsd, height, width)
         g2p = torch.linalg.inv(p2g)
-        yy, xx = torch.meshgrid(torch.arange(height, device=self.image.device, dtype=torch.float32),
-                                torch.arange(width, device=self.image.device, dtype=torch.float32), indexing='ij')
+        yy, xx = torch.meshgrid(torch.arange(height, device=self.image.device, dtype=torch.float64),
+                                torch.arange(width, device=self.image.device, dtype=torch.float64), indexing='ij')
         pixels = torch.stack((xx, yy), dim=-1)
         global_xy = _transform(pixels, p2g)
         dop_pixels = _transform(global_xy, self.global_to_pixel)
         source_h, source_w = self.image.shape[-2:]
         grid = torch.stack((2 * dop_pixels[..., 0] / max(source_w - 1, 1) - 1,
                             2 * dop_pixels[..., 1] / max(source_h - 1, 1) - 1), dim=-1)
-        image = F.grid_sample(self.image[None], grid[None], mode='bilinear',
+        # Only normalized, source-local sampling coordinates can safely be fp32.
+        image = F.grid_sample(self.image[None], grid[None].float(), mode='bilinear',
                               padding_mode='zeros', align_corners=True)[0]
         valid = ((dop_pixels[..., 0] >= 0) & (dop_pixels[..., 0] <= source_w - 1) &
                  (dop_pixels[..., 1] >= 0) & (dop_pixels[..., 1] <= source_h - 1))
@@ -142,13 +143,13 @@ class SatelliteCropManager:
             valid = torch.ones_like(valid)
         identifier = self._next_crop_id if crop_id is None else int(crop_id)
         self._next_crop_id = max(self._next_crop_id, identifier + 1)
-        center = torch.as_tensor(center_xy, device=self.image.device, dtype=torch.float32).clone()
+        center = torch.as_tensor(center_xy, device=self.image.device, dtype=torch.float64).clone()
         return SatelliteCrop(image, valid, center, float(heading_rad),
                              (width * gsd, height * gsd), gsd, p2g, g2p, identifier)
 
     def crop_from_footprint(self, footprint_xy, heading_rad, *, gsd=None, extra_padding_m=0.):
         """Expand a metric footprint by the configured ratio and side padding."""
-        footprint = torch.as_tensor(footprint_xy, device=self.image.device, dtype=torch.float32).reshape(-1, 2)
+        footprint = torch.as_tensor(footprint_xy, device=self.image.device, dtype=torch.float64).reshape(-1, 2)
         footprint = footprint[torch.isfinite(footprint).all(-1)]
         if len(footprint) == 0:
             raise ValueError('footprint must contain finite XY points')
@@ -164,8 +165,8 @@ class SatelliteCropManager:
     def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, gsd=None,
                        extra_padding_m=0.):
         """Project image-corner rays onto a horizontal plane for initialisation."""
-        pose = torch.as_tensor(c2w, device=self.image.device, dtype=torch.float32)
-        intrinsics = torch.as_tensor(intrinsics, device=self.image.device, dtype=torch.float32)
+        pose = torch.as_tensor(c2w, device=self.image.device, dtype=torch.float64)
+        intrinsics = torch.as_tensor(intrinsics, device=self.image.device, dtype=torch.float64)
         if pose.shape != (4, 4) or intrinsics.shape != (3, 3):
             raise ValueError('c2w and intrinsics must be 4x4 and 3x3')
         height, width = (int(value) for value in image_hw)
@@ -185,7 +186,7 @@ class SatelliteCropManager:
 
     def crop_from_points(self, points_xy, heading_rad, *, gsd=None, quantile=.02):
         """Use robust dense-point bounds to propose the next causal crop."""
-        points = torch.as_tensor(points_xy, device=self.image.device, dtype=torch.float32).reshape(-1, 2)
+        points = torch.as_tensor(points_xy, device=self.image.device, dtype=torch.float64).reshape(-1, 2)
         points = points[torch.isfinite(points).all(-1)]
         if len(points) == 0:
             raise ValueError('no finite global point predictions available for crop update')
