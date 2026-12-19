@@ -1,132 +1,36 @@
-"""Incremental global alignment using all observed UAV frames."""
+"""Incremental alignment with a two-frame overlap and dynamic satellite crops."""
 if __name__ == '__main__':
     import sys
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dataclasses import dataclass
-
+from eval.streaming import TerraStreamingAlignment
 import torch
 
-from terra3r.network.cameras import canonicalize_geometry
-from eval.alignment import global_alignment
 
+class TerraIncrementalAlignment(TerraStreamingAlignment):
+    """Bootstrap with eight views, then append six and re-solve the last two."""
 
-@dataclass
-class TerraIncrementalState:
-    x0: torch.Tensor
-    z: torch.Tensor
-    pos: torch.Tensor
-    satellite_features: torch.Tensor
-    satellite_gsd: torch.Tensor
-    satellite_origin_xy: torch.Tensor
-    satellite_hw: tuple
-    canonical_origin: torch.Tensor
-    canonical_scale: torch.Tensor
-    global_phi: torch.Tensor
-    frame_ids: list
-    image_size: tuple
+    def __init__(self, model, manager, prior, *, bootstrap_calls=16, incremental_calls=8, **kwargs):
+        super().__init__(model, manager, prior, bootstrap_calls=bootstrap_calls, calls=incremental_calls, **kwargs)
 
-
-class TerraIncrementalAlignment:
-    """Infer with six initial frames and up to three additional frames per step.
-
-    Images must be preprocessed like offline inputs and placed on the model's
-    device. One satellite crop, effective GSD and origin are fixed for the session.
-    All historical UAV tokens remain in the solver, so memory grows with length.
-    """
-
-    def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), bootstrap_calls=16,
-                 incremental_calls=8, canonical_options=None):
-        self.model = model
-        self.satellite_image = satellite_image.detach().clone()
-        self.satellite_gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
-        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float64).clone()
-        self.bootstrap_calls = bootstrap_calls
-        self.incremental_calls = incremental_calls
-        self.canonical_options = canonical_options or {}
-        self.state = None
-
-    def _encode(self, images, first):
-        features = self.model.encode_images(images)
-        count, _, height, width = images.shape
-        # Only the sequence's first image receives the reference camera token.
-        tokens = self.model.view_tokens(count if first else count + 1)
-        if not first:
-            tokens = tokens[1:]
-        x0 = torch.cat((tokens, features), dim=1).float()
-        pos = self.model.rope_positions(count, height, width, images.device)
-        return x0, pos
-
-    @torch.inference_mode()
     def bootstrap(self, images, frame_ids=None):
-        """Initialize from six frames and return their globally aligned output."""
-        if self.state is not None:
+        if self.windows:
             raise ValueError('This incremental session has already been initialized')
-        if images.ndim != 4 or images.shape[0] != 6:
-            raise ValueError('Bootstrap requires six images [6, 3, H, W]')
-        ids = list(range(6)) if frame_ids is None else list(frame_ids)
-        if len(ids) != 6 or len(set(ids)) != 6:
-            raise ValueError('Bootstrap requires six distinct frame IDs')
-        x0, pos = self._encode(images, first=True)
-        encoder = self.model.satellite_encoder
-        sat_features = encoder.backbone((self.satellite_image[None] - encoder._mean) / encoder._std)
-        satellite = self.model.encode_satellite(self.satellite_image[None], features=sat_features)
-        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls)
-        height, width = images.shape[-2:]
-        output = self.model.decode(z, height, width, pos)
-        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
-        self.state = TerraIncrementalState(
-            x0=x0.detach(), z=z.detach(), pos=pos.detach(),
-            satellite_features=sat_features.detach(),
-            satellite_gsd=self.satellite_gsd, satellite_origin_xy=self.satellite_origin_xy,
-            satellite_hw=tuple(self.satellite_image.shape[-2:]), canonical_origin=canonical['origin'].detach(),
-            canonical_scale=canonical['scale'].detach(), global_phi=geo['phi'].detach(),
-            frame_ids=ids, image_size=(height, width),
-        )
-        return self._global_output(output)
+        result = self.process(images, range(8) if frame_ids is None else frame_ids)
+        self.tail = images[-2:].detach().clone()
+        return result
 
-    @torch.inference_mode()
     def add_frames(self, new_images, frame_ids=None):
-        """Append one to three new frames, then update all accumulated UAV states."""
-        state = self.state
-        if state is None:
+        if not self.windows:
             raise ValueError('Call bootstrap before adding frames')
-        if new_images.ndim != 4 or not 1 <= new_images.shape[0] <= 3:
-            raise ValueError('Add one to three images [N, 3, H, W]')
-        if tuple(new_images.shape[-2:]) != state.image_size:
-            raise ValueError('All UAV images must have the same dimensions')
-        count = new_images.shape[0]
-        ids = list(range(len(state.frame_ids), len(state.frame_ids) + count)) if frame_ids is None else list(frame_ids)
-        if len(ids) != count or len(set(ids)) != count or set(ids).intersection(state.frame_ids):
-            raise ValueError('New frame IDs must be unique and match the image count')
-        x0_new, pos_new = self._encode(new_images, first=False)
-        x0 = torch.cat((state.x0, x0_new), dim=0)
-        pos = torch.cat((state.pos, pos_new), dim=0)
-        initial_z = torch.cat((state.z, x0_new), dim=0)
-        satellite = self.model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
-        z, geo = self.model.solve(x0, pos, satellite, calls=self.incremental_calls, initial_z=initial_z)
-        state.x0, state.pos, state.z = x0.detach(), pos.detach(), z.detach()
-        state.global_phi = geo['phi'].detach()
-        state.frame_ids.extend(ids)
-        return self.decode_global()
-
-    @torch.inference_mode()
-    def decode_global(self):
-        """Decode every observed frame and project it with the latest global phi."""
-        state = self.state
-        if state is None:
-            raise ValueError('Call bootstrap before decoding')
-        output = self.model.decode(state.z, *state.image_size, state.pos)
-        return self._global_output(output)
-
-    def _global_output(self, output):
-        state = self.state
-        return {'frame_ids': list(state.frame_ids), **global_alignment(
-            output, state.canonical_origin, state.canonical_scale, state.global_phi, state.satellite_gsd, state.satellite_origin_xy)}
-
-    def get_state(self):
-        return self.state
+        if len(new_images) != 6:
+            raise ValueError('Each update requires six new images')
+        start = self.overlap_ids[-1] + 1
+        ids = list(range(start, start + 6) if frame_ids is None else frame_ids)
+        result = self.process(torch.cat((self.tail, new_images)), self.overlap_ids + ids)
+        self.tail = new_images[-2:].detach().clone()
+        return result
 
 
 def animate_history(history, satellite, bounds, out, ground_truth=None, label='Incremental', stride=1, start=0):

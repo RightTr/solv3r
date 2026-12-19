@@ -1,4 +1,4 @@
-"""Compare Terra3R offline and incremental alignment using a fixed satellite crop.
+"""Compare Terra3R offline and incremental alignment on one satellite map.
 
 Example: python eval/terra3r_inference.py --mode incremental --images frames/
     --satellite crop.png --gsd 0.2 --checkpoint best.pt --out output/
@@ -30,7 +30,9 @@ from eval.incremental import TerraIncrementalAlignment, animate_history  # noqa:
 from terra3r.network import Terra3RNetwork  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
 from terra3r.network.sah import project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
-from eval.offline import TerraOfflineAlignment  # noqa: E402
+from eval.offline import TerraOfflineAlignment, TerraOfflineState
+from eval.streaming import chunk_indices
+from terra3r.satellite import InitialPosePrior, SatelliteCropManager
 
 
 def satellite_image(path, patch_size):
@@ -43,20 +45,20 @@ def satellite_image(path, patch_size):
     return torch.from_numpy(pixels).permute(2, 0, 1).float() / 255
 
 
-def archive_window(directory, ids, output, images, state):
+def archive_window(directory, ids, output, images, state, rotation=None, translation=0):
     """Write all finite points in the fixed bootstrap canonical frame."""
     poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
     points = output['world_points'].float()
-    origin = getattr(state, 'output_origin', state.canonical_origin)
-    scale = getattr(state, 'output_scale', state.canonical_scale)
-    rotation = getattr(state, 'output_rotation', torch.eye(3, device=points.device))
+    origin, scale = state.canonical_origin, state.canonical_scale
+    if rotation is None:
+        rotation = torch.eye(3, device=points.device)
     for i, frame_id in enumerate(ids):
-        xyz = ((points[i].reshape(-1, 3) - origin) / scale) @ rotation.T
+        xyz = ((points[i].reshape(-1, 3) - origin) / scale) @ rotation.T + translation
         color = images[i].permute(1, 2, 0).reshape(-1, 3).to(xyz.device)
         valid = torch.isfinite(xyz).all(-1)
         pose = poses[i].clone()
         pose[:3, :3] = rotation @ pose[:3, :3]
-        pose[:3, 3] = rotation @ ((pose[:3, 3] - origin) / scale)
+        pose[:3, 3] = rotation @ ((pose[:3, 3] - origin) / scale) + translation
         np.savez_compressed(directory / f'{int(frame_id):08d}.npz',
                             points=xyz[valid].cpu().numpy(),
                             rgb=(color[valid].clamp(0, 1) * 255).byte().cpu().numpy(),
@@ -132,6 +134,43 @@ ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', da
 
 
 
+def run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history):
+    """Use the full input raster first, then reproject each chunk into the bootstrap frame."""
+    h, w = satellite.shape[-2:]
+    # Work in raster units (x right, y up). Export applies the two original GSDs.
+    manager = SatelliteCropManager(satellite, torch.diag(torch.tensor([1., -1., 1.])),
+                                   patch_size=model.patch_size, max_side=max(h, w), padding_m=10 / np.mean(gsd))
+    center = torch.tensor([(w - 1) / 2, -(h - 1) / 2], dtype=torch.float64)
+    crop = manager.crop(center, 0., (w, h))
+    prior = InitialPosePrior(center, 0., 0., 0., 1., torch.eye(3))
+    solver = TerraIncrementalAlignment(model, manager, prior, initial_crop=crop, bootstrap_calls=args.bootstrap_calls,
+                                       incremental_calls=args.calls, canonical_options=options)
+    height = 0.
+    for ids in chunk_indices(len(paths)):
+        images = load_images([paths[i] for i in ids], size).to(device)
+        result = solver.process(images, ids)
+        crop, geo = result['crop'], result['canonical']
+        phi, gravity, x_axis, y_axis = satellite_axes(result['output']['geo_state']['phi'])
+        axes = (crop.pixel_to_global[:2, :2] / crop.gsd).to(phi) @ torch.stack((x_axis, y_axis))
+        rotation = torch.vstack((axes, gravity))
+        scale = phi[5].exp() * crop.gsd
+        center = crop.pixels_to_global(phi[6:8]).to(phi)
+        if ids[0] == 0:
+            base = TerraOfflineState(geo['origin'], geo['scale'], phi, torch.tensor(gsd),
+                                     torch.tensor(origin, dtype=torch.float64), (h, w))
+            base_rotation, base_scale, base_center = rotation, scale, center
+        offset = torch.cat((center - base_center, phi.new_tensor([height])))
+        translation = base_rotation.T @ offset / base_scale
+        state = TerraOfflineState(geo['origin'], geo['scale'] * base_scale / scale, phi,
+                                  base.satellite_gsd, base.satellite_origin_xy, base.satellite_hw)
+        archive_window(archive, ids, result['output'], images, state, base_rotation.T @ rotation, translation)
+        height += float((geo['cameras'][-2] @ gravity) * scale)
+        if args.animate:
+            xy = torch.stack(list(solver.trajectory.values())) * torch.tensor(gsd) + base.satellite_origin_xy
+            history.append({'frames': len(xy), 'cameras': xy.tolist()})
+    return base
+
+
 def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out, device):
     archive = out / 'geometry'
     archive.mkdir(parents=True, exist_ok=True)
@@ -147,24 +186,11 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
             indices = list(range(start, min(start + 3, len(paths))))
             batch_output = {key: value[indices] for key, value in output.items()}
             archive_window(archive, indices, batch_output, images[indices], solver.state)
+        state = solver.state
     elif mode == 'incremental':
-        solver = TerraIncrementalAlignment(model, satellite.to(device), gsd, origin, args.bootstrap_calls,
-                                           args.calls, options)
-        result = solver.bootstrap(load_images(paths[:6], size).to(device))
-        if args.animate:
-            history.append({'frames': 6, 'cameras': result['camera_xy_m'].float().cpu().tolist()})
-        for start in range(6, len(paths), 3):
-            result = solver.add_frames(load_images(paths[start:start + 3], size).to(device))
-            if args.animate:
-                history.append({'frames': len(result['frame_ids']),
-                                'cameras': result['camera_xy_m'].float().cpu().tolist()})
-        for start in range(0, len(paths), 3):
-            images = load_images(paths[start:start + 3], size).to(device)
-            indices = list(range(start, start + len(images)))
-            output = {key: value[indices] for key, value in result['output'].items()}
-            archive_window(archive, indices, output, images, solver.state)
+        state = run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history)
     names = [os.path.basename(path) for path in paths]
-    exported = export_result(out, satellite, solver.state, names, f'Terra3R {mode}', args.html)
+    exported = export_result(out, satellite, state, names, f'Terra3R {mode}', args.html)
     if history:
         (out / 'history.json').write_text(json.dumps(history) + '\n')
         exported['history'] = history
@@ -287,8 +313,13 @@ def main():
         perm = torch.randperm(len(patches), generator=torch.Generator().manual_seed(42))
         conditions['shuffled'] = patches[perm].reshape(rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape_as(correct)
     paths = list_images(args.images, args.stride, args.max_frames)
-    if len(paths) < 6 and 'incremental' in args.mode:
-        parser.error('incremental requires at least six UAV frames')
+    if 'incremental' in args.mode:
+        if len(paths) < 8:
+            parser.error('incremental requires at least eight UAV frames')
+        extra = (len(paths) - 8) % 6
+        if extra:
+            print(f'Skipping {extra} trailing frames in all modes to keep complete 8-frame chunks')
+            paths = paths[:-extra]
     ground_truth = None
     if args.gt_csv:
         with open(args.gt_csv, newline='') as file:

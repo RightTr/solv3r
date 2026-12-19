@@ -12,21 +12,19 @@ def _mean(values, mask):
 
 
 def _log_norm(points):
-    length = points.norm(dim=-1, keepdim=True)
-    factor = torch.where(length > 1e-8, torch.log1p(length) / length.clamp_min(1e-8), 1.)
-    return points * factor
+    length = points.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    return points * (torch.log1p(length) / length)
 
 
 def _point_error(predicted, target, mask):
     """Log-norm distances, dropping the largest 5% per source view/pair."""
     errors = (_log_norm(predicted) - _log_norm(target)).norm(dim=-1)
-    total, count = errors.sum() * 0, 0
+    total, count = errors.new_zeros(()), 0
     for error, valid in zip(errors, mask):
         selected = error[valid]
         keep = math.ceil(.95 * selected.numel())
-        if keep:
-            total = total + selected.topk(keep, largest=False).values.sum()
-            count += keep
+        total = total + selected.topk(keep, largest=False).values.sum()
+        count += keep
     return total / max(count, 1)
 
 
@@ -47,54 +45,49 @@ def _rotation_error(predicted, target):
     return torch.atan2(skew.norm(dim=-1) * .5, cosine)
 
 
+def _corners(x):
+    return x[:, :-1, :-1], x[:, :-1, 1:], x[:, 1:, 1:], x[:, 1:, :-1]
+
+
+def _normals(points):
+    corners = _corners(points)
+    normals, quality = [], []
+    for i, center in enumerate(corners):
+        a, b = corners[(i + 1) % 4] - center, corners[i - 1] - center
+        cross = torch.cross(a, b, dim=-1)
+        normals.append(F.normalize(cross, dim=-1, eps=1e-8))
+        with torch.no_grad():
+            quality.append(cross.norm(dim=-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp_min(1e-12))
+    return torch.stack(normals), torch.stack(quality).amin(0)
+
+
 def _normal_loss(predicted, target, mask, depth, depth_threshold):
-    """Four oriented triangles per 2x2 cell; reject edges and degeneracy."""
-    pred_corners = (predicted[:, :-1, :-1], predicted[:, :-1, 1:],
-                    predicted[:, 1:, 1:], predicted[:, 1:, :-1])
-    gt_corners = (target[:, :-1, :-1], target[:, :-1, 1:],
-                  target[:, 1:, 1:], target[:, 1:, :-1])
-    valid = mask[:, :-1, :-1] & mask[:, :-1, 1:] & mask[:, 1:, 1:] & mask[:, 1:, :-1]
-    depths = torch.stack((depth[:, :-1, :-1], depth[:, :-1, 1:],
-                          depth[:, 1:, 1:], depth[:, 1:, :-1]))
-    valid &= depths.amax(0) - depths.amin(0) <= depth_threshold * depths.amin(0)
-    pred_normals, gt_normals, quality = [], [], []
-    for i in range(4):
-        pred_a = pred_corners[(i + 1) % 4] - pred_corners[i]
-        pred_b = pred_corners[(i - 1) % 4] - pred_corners[i]
-        gt_a = gt_corners[(i + 1) % 4] - gt_corners[i]
-        gt_b = gt_corners[(i - 1) % 4] - gt_corners[i]
-        pn, gn = torch.cross(pred_a, pred_b, dim=-1), torch.cross(gt_a, gt_b, dim=-1)
-        pred_normals.append(F.normalize(pn, dim=-1, eps=1e-8))
-        gt_normals.append(F.normalize(gn, dim=-1, eps=1e-8))
-        pred_quality = pn.norm(dim=-1) / (pred_a.norm(dim=-1) * pred_b.norm(dim=-1)).clamp_min(1e-12)
-        gt_quality = gn.norm(dim=-1) / (gt_a.norm(dim=-1) * gt_b.norm(dim=-1)).clamp_min(1e-12)
-        quality.append(torch.minimum(pred_quality, gt_quality))
-    quality = torch.stack(quality).amin(0).detach()
-    reliable = torch.zeros_like(valid)
-    for i in range(len(valid)):
-        usable = valid[i] & (quality[i] > 1e-6)
-        if usable.any():
-            cutoff = quality[i][usable].quantile(.1)
-            reliable[i] = usable & (quality[i] >= cutoff)
-    cosine = (torch.stack(pred_normals) * torch.stack(gt_normals)).sum(-1)
+    """Reject depth edges and the least reliable 10% of cells in each view."""
+    valid = torch.stack(_corners(mask)).all(0)
+    near, far = torch.aminmax(torch.stack(_corners(depth)), dim=0)
+    valid &= far - near <= depth_threshold * near
+    pred, pred_quality = _normals(predicted)
+    gt, gt_quality = _normals(target)
+    quality = torch.minimum(pred_quality, gt_quality)
+    valid &= quality > 1e-6
+    scores = quality.masked_fill(~valid, torch.nan).flatten(1)
+    cutoff = torch.nanquantile(scores, .1, dim=1)
+    valid &= quality >= cutoff[:, None, None]
+    cosine = (pred * gt).sum(-1)
     angles = cosine.clamp(0., math.cos(math.pi / 180)).acos()
-    return _mean(angles, reliable[None].expand_as(angles))
+    return _mean(angles, valid.expand_as(angles))
 
 
 def _canonical_loss(outputs, gt_points, gt_pose, pred_pose, depth, valid, canonical, options):
     """Supervise raw UAV outputs in one first-camera gauge, independently of SAH."""
     if not valid[0].any():
         # A GT first-camera scale cannot be defined without its surface points.
-        zero = outputs['world_points'].sum() * 0
+        zero = outputs['world_points'].new_zeros(())
         return {**dict.fromkeys(('geo_canonical', 'geo_canonical_point', 'geo_canonical_camera',
                                 'geo_canonical_origin', 'geo_canonical_depth', 'geo_canonical_valid'), zero),
                 'geo_depth_scale_ratio': zero + 1}
     gt_world = torch.einsum('nij,nhwj->nhwi', gt_pose[:, :3, :3], gt_points) + gt_pose[:, None, None, :3, 3]
-    gt_encoding = torch.zeros_like(outputs['pose_enc'].float())
-    gt_encoding[:, :3] = gt_pose[:, :3, 3]
-    gt_encoding[:, 6] = 1.
-    gt = canonicalize_geometry(torch.where(valid[..., None], gt_world, float('nan')),
-                               gt_encoding, **options)
+    gt = canonicalize_geometry(gt_world.masked_fill(~valid[..., None], torch.nan), gt_pose[:, :3, 3], **options)
     pred_rotation, gt_rotation = pred_pose[0, :3, :3], gt_pose[0, :3, :3]
     pred_points = torch.where(valid[..., None], canonical['points'], 0.) @ pred_rotation
     target_points = torch.where(valid[..., None], gt['points'], 0.) @ gt_rotation
@@ -140,27 +133,25 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
     gt_rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(targets['K'].float()), pixels)
     gt_points = gt_rays * clean_depth[..., None]
-    # Rotation decoding must remain defined even for a temporarily zero quaternion.
     quat_norm = encoding[:, 3:7].norm(dim=-1)
-    identity = encoding.new_tensor((0., 0., 0., 1.))
-    safe_encoding = torch.cat((encoding[:, :3], torch.where(quat_norm[:, None] > 1e-8,
-                                                            encoding[:, 3:7], identity), encoding[:, 7:]), -1)
-    pose, intrinsics = pose_enc_to_extri_intri(safe_encoding, (height, width))
+    pose_input = encoding.clone()
+    pose_input[quat_norm <= 1e-8, 3:7] = encoding.new_tensor((0., 0., 0., 1.))
+    pose, intrinsics = pose_enc_to_extri_intri(pose_input, (height, width))
+    gt_pose = targets['poses'].float()
+    options = canonical_options or {}
     if canonical is None:
-        canonical = canonicalize_geometry(world, safe_encoding, **(canonical_options or {}))
-    canonical_metrics = _canonical_loss(outputs, gt_points, targets['poses'].float(), pose,
-                                         clean_depth, valid, canonical, canonical_options or {})
+        canonical = canonicalize_geometry(world, pose_input, **options)
+    canonical_metrics = _canonical_loss(outputs, gt_points, gt_pose, pose, clean_depth, valid, canonical, options)
     local = torch.einsum('nhwi,nij->nhwj', world - pose[:, None, None, :3, 3], pose[:, :3, :3])
     local = torch.where(valid[..., None], local, 0.)
     pred_norm = _mean(local.norm(dim=-1), valid).clamp_min(1e-6)
     gt_norm = _mean(gt_points.norm(dim=-1), valid).clamp_min(1e-6)
     local, gt_points = local / pred_norm, gt_points / gt_norm
     pose = torch.cat((pose[:, :3, :3], pose[:, :3, 3:4] / pred_norm), -1)
-    gt_pose = targets['poses'].float()
     gt_pose = torch.cat((gt_pose[:, :3, :3], gt_pose[:, :3, 3:4] / gt_norm), -1)
     scale_mask = valid & (local[..., 2] > 1e-6)
-    scale = ((gt_points[..., 2][scale_mask] / local[..., 2][scale_mask]).median().detach()
-             if scale_mask.any() else local.new_tensor(1.))
+    ratios = gt_points[..., 2][scale_mask] / local[..., 2].detach()[scale_mask]
+    scale = ratios.median() if ratios.numel() else local.new_tensor(1.)
     point = _point_error(scale * local, gt_points, valid)
     predicted_rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(intrinsics), pixels)
     ray = _mean((F.normalize(predicted_rays, dim=-1) - F.normalize(gt_rays, dim=-1)).norm(dim=-1), valid)
@@ -169,8 +160,7 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     pairs = pair_valid.nonzero()
     if len(pairs) > 1024:
         pairs = pairs[torch.randperm(len(pairs), device=world.device)[:1024]]
-    zero = local.sum() * 0
-    relative, translation, rotation = zero, zero, zero
+    relative = translation = rotation = local.new_zeros(())
     if len(pairs):
         source, destination = pairs.unbind(-1)
         pred_r, pred_t = _relative_poses(pose, source, destination)

@@ -99,15 +99,23 @@ def alignment_init(sample, device):
     return None if value is None else torch.as_tensor(value, device=device, dtype=torch.float32)
 
 
-def predict(model, sample, steps=16):
+def predict(model, sample, steps=16, *, overlap=0):
     """Run UAV geometry and predict satellite alignment."""
     x0, pos, h, w = uav_inputs(model, sample)
     sat_features = satellite_features(model, sample)
     sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
-    z, geo = model.solve(x0, pos, sat, calls=steps,
+    initial_z = None
+    if overlap and sample.get('overlap_offset') is not None:
+        # The first overlapping view now has the reference token. Transfer its residual.
+        initial_z = x0.clone()
+        initial_z[:overlap] += sample['overlap_offset']
+    z, geo = model.solve(x0, pos, sat, calls=steps, initial_z=initial_z,
                          satellite_mask=satellite_token_mask(sample, sat_features),
                          alignment_init=alignment_init(sample, x0.device))
-    return {**model.decode(z, h, w, pos), 'geo_state': geo}
+    output = {**model.decode(z, h, w, pos), 'geo_state': geo}
+    if overlap:
+        output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
+    return output
 
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, rdd=None, backprop_mode=None):

@@ -54,7 +54,27 @@ has one shared tile, rather than one tile per frame. Default standalone
 initialization retains Gaussian noise. Validation uses the same crop settings
 with a fixed seed, and reports first-camera XY error before/after correction.
 
-## Fixed satellite crop inference
+## Satellite ablation
+
+```bash
+python eval/ablation.py --experiment experiments/terra3r_ortho_height \
+  --mode offline incremental streaming --indices 0 1 --frames 20
+```
+
+All three modes run by default. Each sample produces one PNG per mode in
+`satellite_ablation_step<step>/window_<index>/`. Each column compares a different
+satellite input (correct, another scene, or shuffled patches) on the same UAV
+frames. The bottom row shows the initial inputs. Later crops apply the same
+condition independently. The plots share a map, zoom level and sampled UAV pixels.
+
+`summary.json` reports camera XY RMSE in metres and mean point error in the
+initial crop's pixels. Samples longer than eight frames use the full DOP for
+GT coverage. The default length comes from the experiment. Use 14 or 20 frames
+to exercise one or two crop updates. With a sliding mode selected, all modes
+use the longest complete sequence of chunks that fits the requested length.
+Window indices refer to the dataset built with that length.
+
+## Satellite map inference
 
 ```bash
 python eval/terra3r_inference.py --mode offline \
@@ -63,7 +83,9 @@ python eval/terra3r_inference.py --mode offline \
 ```
 
 This exports trajectory diagnostics and, with `--html`, a point-cloud HTML
-viewer and PLY. Incremental mode is also supported; streaming has its own entry point below. The separate
+viewer and PLY. Incremental mode takes the supplied map as its first crop, then
+re-crops from the two overlapping views. It uses 16 solver calls initially and
+8 on subsequent chunks by default. Streaming has its own entry point below. The separate
 packed viewer remains available through `terra3r.viewer.page.write_html` and
 `terra3r.viewer.pack`.
 
@@ -84,8 +106,12 @@ uint8 RGB bands. Intrinsics are scaled with the image resize.
 Every chunk contains exactly 8 frames, overlaps the previous chunk by 2 frames,
 and extracts a fresh DOP crop. Frame ranges are 0–7, 6–13, 12–19, etc. Solver
 calls default to 16. A trailing incomplete chunk is skipped. The first window
-uses the input prior without adding noise. Later windows use predicted XY, camera heading
-and camera-to-surface height. UAV/satellite solver states restart per window.
+uses the input prior without adding noise. Streaming and incremental inference both
+use the last two predicted point clouds to size and position the next crop.
+The first overlapping camera supplies heading and an XY prior in the new crop.
+Each overlapping view starts from its new input tokens plus its previous
+`z - x0` residual. All eight views are solved together with fresh satellite tokens.
+The latest estimates replace earlier results for overlapping frames.
 All three inference noise arguments default to zero; nonzero values are only
 needed for explicit noise robustness experiments. Training retains crop noise.
 

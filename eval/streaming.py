@@ -5,6 +5,7 @@ import argparse
 import csv
 from dataclasses import replace
 import json
+from functools import partial
 from itertools import islice
 import math
 from pathlib import Path
@@ -35,7 +36,8 @@ def crop_sample(images, crop, prior, patch_size):
     translation = crop.global_to_pixels(prior.xy).tolist()
     initial = images.new_tensor((0., 0., 1., 1., 0., math.log(256.), *translation))
     mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
-    return {'rgb': images, 'satellite': crop.image.to(device),
+    return {'rgb': images, 'satellite': crop.image.to(device), 'satellite_crop': crop,
+            'satellite_gsd': crop.gsd,
             'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
 
 
@@ -60,43 +62,53 @@ def predicted_prior(output, crop, index, previous, canonical_options=None):
 
 
 class TerraStreamingAlignment:
-    """Only a pose prior crosses windows; solver and alignment states restart."""
+    """Re-crop from both overlapping views and warm-start their UAV tokens."""
 
     def __init__(self, model, manager, prior, *, calls=16,
                  canonical_options=None, seed=42, xy_noise_std_m=0.,
-                 heading_noise_std_deg=0., agl_relative_noise_std=0., infer=None):
-        if calls < 1:
+                 heading_noise_std_deg=0., agl_relative_noise_std=0., infer=None,
+                 initial_crop=None, bootstrap_calls=None):
+        if calls < 1 or (bootstrap_calls is not None and bootstrap_calls < 1):
             raise ValueError('calls must be positive')
         self.model, self.manager, self.prior = model, manager, prior
         self.calls = calls
+        self.bootstrap_calls = bootstrap_calls or calls
+        self.initial_crop = initial_crop
+        self.overlap_offset = None
         self.options = canonical_options or {}
         self.initializer = PriorAssistedInitializer(manager, seed=seed, xy_noise_std_m=xy_noise_std_m,
                             heading_noise_std_deg=heading_noise_std_deg, agl_relative_noise_std=agl_relative_noise_std)
-        self.infer = infer or predict
+        self.infer = infer or partial(predict, overlap=2)
         self.trajectory = {}
         self.windows = 0
 
     @torch.inference_mode()
-    def process(self, images, frame_ids):
+    def process(self, images, frame_ids, *, features=None):
         frame_ids = list(frame_ids)
         if len(images) != 8 or len(frame_ids) != 8 or len(set(frame_ids)) != 8:
             raise ValueError('each chunk requires exactly 8 images and 8 distinct frame IDs')
         if self.windows and frame_ids[:2] != self.overlap_ids:
             raise ValueError('each chunk must overlap the previous chunk by its last 2 frames')
-        if self.windows == 0:
+        if self.windows and any(frame in self.trajectory for frame in frame_ids[2:]):
+            raise ValueError('the six trailing frames must be new')
+        if self.windows:
+            prior = self.prior
+            candidate = self.manager.crop_from_points(self.footprint, prior.heading)
+        elif self.initial_crop is None:
             initial = self.initializer.initialize(self.prior, images.shape[-2:])
             candidate, prior = initial.crop, initial.noisy_prior
         else:
-            prior = self.prior
-            pose = torch.eye(4, dtype=torch.float64)
-            pose[:3, :3] = self.initializer._rotation(prior.heading, 0., 0., device=pose.device, dtype=pose.dtype)
-            pose[:2, 3], pose[2, 3] = prior.xy, prior.agl
-            candidate = self.manager.crop_from_pose(pose, prior.intrinsics, images.shape[-2:], heading_rad=prior.heading)
+            candidate, prior = self.initial_crop, self.prior
         if candidate is None or not candidate.valid_mask.any():
             raise ValueError('chunk crop is entirely outside the DOP')
         sample = crop_sample(images, candidate, prior, self.model.patch_size)
-        output = self.infer(self.model, sample, self.calls)
+        sample.update(overlap_offset=self.overlap_offset, uav_features=features)
+        calls = self.calls if self.windows else self.bootstrap_calls
+        output = self.infer(self.model, sample, calls)
         next_prior, xy, canonical = predicted_prior(output, candidate, 6, prior, self.options)
+        pixels = project_to_satellite(canonical['points'][-2:], output['geo_state']['phi'])
+        self.footprint = candidate.pixels_to_global(pixels)
+        self.overlap_offset = output.get('overlap_offset')
         errors = [(xy[i] - self.trajectory[frame]).norm().item()
                   for i, frame in enumerate(frame_ids) if frame in self.trajectory]
         for frame, position in zip(frame_ids, xy):
@@ -105,7 +117,8 @@ class TerraStreamingAlignment:
         self.overlap_ids = frame_ids[-2:]
         self.next_frame = frame_ids[6]
         self.windows += 1
-        record = {'window': self.windows - 1, 'frame_ids': list(frame_ids),
+        record = {'window': self.windows - 1, 'frame_ids': list(frame_ids), 'calls': calls,
+                  'warm_start_ids': frame_ids[:2] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
                   'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl},
                   'crop_id': candidate.crop_id, 'crop_hw': list(candidate.hw),

@@ -112,9 +112,9 @@ def cameras_from_pose_enc(pose_enc, hw):
 
 
 def canonicalize_geometry(world_points, pose_enc, grid_size=64, min_scale=1e-4):
-    """Normalize scene geometry around the first camera using its median point distance."""
+    """Normalize around the first camera. Accept C2W centers or pose encodings."""
     points = world_points.float()
-    cameras = pose_enc_to_extri_intri(pose_enc.float())[0][..., :3, 3]
+    cameras = pose_enc[..., :3].float()
     origin = cameras[0]
     height, width = points.shape[1:3]
     rows = torch.linspace(0, height - 1, min(height, grid_size), device=points.device).long()

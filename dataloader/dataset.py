@@ -92,6 +92,10 @@ class TerraDataset(Dataset):
         return cached
 
     def __getitem__(self, index):
+        return self.window_with_prior(index)[0]
+
+    def window_with_prior(self, index, *, full_map=False):
+        """Expose the exact initial crop and noisy prior for recursive evaluation."""
         sample = self.dataset[index]
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
         h, w = sample['satellite_dop_size_hw'].tolist()
@@ -145,7 +149,14 @@ class TerraDataset(Dataset):
         camera_pixels = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
         sample['satellite_camera_pixels'] = camera_pixels.float()
         sample['camera_mask'] = crop.valid_pixels(camera_pixels)
-        return sample
+        if full_map:
+            # Shared evaluation support for trajectories that leave the first crop.
+            def inside(xy):
+                x, y = xy.unbind(-1)
+                return (x >= xmin) & (x < xmax) & (y > ymin) & (y <= ymax)
+            sample['camera_mask'] = inside(sample['absolute_poses'][:, :2, 3])
+            sample['satellite_point_mask'] = valid & inside(points[..., :2])
+        return sample, manager, initialization.noisy_prior
 
 
 class AdjacentWindows(Dataset):

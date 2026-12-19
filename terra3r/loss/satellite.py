@@ -1,51 +1,54 @@
-"""Satellite camera and point-pixel supervision."""
+"""Satellite camera, point and height supervision in crop pixels."""
 import torch
 import torch.nn.functional as F
 
-from ..network.sah import activate_phi, project_to_satellite, satellite_axes
 from ..network.cameras import canonicalize_geometry
+from ..network.sah import project_to_satellite, satellite_axes
+
+
+def _pixel_loss(pred, target, beta):
+    """Mean smooth L1 in normalized pixels, including empty selections."""
+    return F.smooth_l1_loss(pred / 512., target / 512., beta=beta, reduction='sum') / max(pred.numel(), 1)
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """Align valid canonical points and cameras in satellite pixel coordinates."""
+    """The dataset masks specify which satellite labels are supervised."""
     weights = {'camera_xy': 0., 'point_xy': 1., 'point_3d': 0., **(weights or {})}
-    phi = activate_phi(outputs['geo_state']['phi'])
+    phi = outputs['geo_state']['phi']
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
-    norm = 512.
-    cameras = canonical['cameras']
-    gt_camera = targets['satellite_camera_pixels'].float()
-    camera_valid = torch.isfinite(cameras).all(-1) & torch.isfinite(gt_camera).all(-1)
-    if 'camera_mask' in targets:
-        camera_valid &= targets['camera_mask'].bool()
-    if camera_valid.any():
-        camera_pixels = project_to_satellite(cameras[camera_valid], phi)
-        camera_loss = F.smooth_l1_loss(camera_pixels / norm, gt_camera[camera_valid] / norm, beta=delta)
-    else:
-        camera_loss = phi.sum() * 0
-    points = canonical['points']
-    gt = targets['satellite_point_pixels'].float()
-    valid = (targets['satellite_point_mask'].bool() & torch.isfinite(points).all(-1)
-             & torch.isfinite(gt).all(-1))
-    if weights['point_3d']:
-        height = targets['satellite_point_height_px'].float()
-        valid &= torch.isfinite(height)
-    if valid.any():
-        selected_points = points[valid]
-        predicted = project_to_satellite(selected_points, phi)
-        point_loss = F.smooth_l1_loss(predicted / norm, gt[valid] / norm, beta=delta)
-        if weights['point_3d']:
-            _, gravity, _, _ = satellite_axes(phi)
-            predicted_z = phi[5].exp() * (selected_points * gravity).sum(-1)
-            pred_xyz = torch.cat((predicted, predicted_z[:, None]), -1)
-            target_xyz = torch.cat((gt[valid], height[valid][:, None]), -1)
-            point_3d = F.smooth_l1_loss(pred_xyz / norm, target_xyz / norm, beta=delta)
-        else:
-            point_3d = phi.sum() * 0
-    else:
-        point_loss = point_3d = phi.sum() * 0
 
-    total = (weights['camera_xy'] * camera_loss + weights['point_xy'] * point_loss
-             + weights['point_3d'] * point_3d)
-    return {'sat_total': total, 'sat_camera_xy': camera_loss, 'sat_point_xy': point_loss,
-            'sat_point_3d': point_3d}
+    mask = targets['camera_mask'].bool() if 'camera_mask' in targets else slice(None)
+    camera_xy = project_to_satellite(canonical['cameras'][mask], phi)
+    camera_loss = _pixel_loss(camera_xy, targets['satellite_camera_pixels'][mask].float(), delta)
+
+    mask = targets['satellite_point_mask'].bool()
+    points = canonical['points'][mask]
+    xy = project_to_satellite(points, phi)
+    gt = targets['satellite_point_pixels'][mask].float()
+    point_loss = _pixel_loss(xy, gt, delta)
+    point_3d = xy.new_zeros(())
+    if weights['point_3d']:
+        _, gravity, _, _ = satellite_axes(phi)
+        z = phi[5].exp() * (points * gravity).sum(-1)
+        height = targets['satellite_point_height_px'][mask].float()
+        point_3d = _pixel_loss(torch.cat((xy, z[:, None]), -1), torch.cat((gt, height[:, None]), -1), delta)
+
+    total = weights['camera_xy'] * camera_loss + weights['point_xy'] * point_loss + weights['point_3d'] * point_3d
+    return {'sat_total': total, 'sat_camera_xy': camera_loss, 'sat_point_xy': point_loss, 'sat_point_3d': point_3d}
+
+
+def satellite_height_loss(predicted, targets):
+    """Remove the shared vertical offset over observed height pixels."""
+    mask = targets['satellite_height_mask'].bool()
+    pred = predicted[mask].float()
+    gt = targets['satellite_height_gt'][mask].float()
+    count = max(pred.numel(), 1)
+    pred = pred - pred.sum() / count
+    gt = gt - gt.sum() / count
+    loss = _pixel_loss(pred, gt, beta=1.)
+    error_m = (pred - gt).detach() * targets['satellite_gsd']
+    return {'sat_height_total': loss, 'sat_height_loss': loss,
+            'sat_height_valid_fraction': mask.float().mean(),
+            'sat_height_relative_mae_m': error_m.abs().sum() / count,
+            'sat_height_relative_rmse_m': (error_m.square().sum() / count).sqrt()}
