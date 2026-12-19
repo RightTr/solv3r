@@ -49,17 +49,16 @@ class RotaryPositionEmbedding2D(nn.Module):
         x1, x2 = x[..., : d // 2], x[..., d // 2:]
         return torch.cat((-x2, x1), dim=-1)
 
-    def _apply_1d_rope(self, tokens, positions, cos_comp, sin_comp):
-        cos = F.embedding(positions, cos_comp)[:, None, :, :]
-        sin = F.embedding(positions, sin_comp)[:, None, :, :]
-        return (tokens * cos) + (self._rotate_features(tokens) * sin)
-
-    def forward(self, tokens, positions):
-        """tokens (B, heads, N, D), positions (B, N, 2) integer (y, x)."""
+    def forward(self, tokens, positions, key=None):
+        """Rotate both axes together, sharing the grid lookup between queries and keys."""
         feature_dim = tokens.size(-1) // 2
-        max_position = int(positions.max()) + 1
-        cos_comp, sin_comp = self._compute_frequency_components(feature_dim, max_position, tokens.device, tokens.dtype)
-        vertical, horizontal = tokens.chunk(2, dim=-1)
-        vertical = self._apply_1d_rope(vertical, positions[..., 0], cos_comp, sin_comp)
-        horizontal = self._apply_1d_rope(horizontal, positions[..., 1], cos_comp, sin_comp)
-        return torch.cat((vertical, horizontal), dim=-1)
+        # A full H x W grid has 1-based coordinates <= H*W. Bucket sizes without a GPU readback.
+        size = 1 << positions.size(1).bit_length()
+        tables = self._compute_frequency_components(feature_dim, size, tokens.device, tokens.dtype)
+        cos, sin = (F.embedding(positions, table)[:, None] for table in tables)
+
+        def rotate(x):
+            x = x.unflatten(-1, (2, feature_dim))
+            return (x * cos + self._rotate_features(x) * sin).flatten(-2)
+
+        return rotate(tokens) if key is None else (rotate(tokens), rotate(key))

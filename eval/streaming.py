@@ -13,14 +13,13 @@ import sys
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.sah import project_to_satellite, satellite_axes
-from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
 from terra3r.satellite.geotiff import GeoTIFFCropManager
 from train.terra3r_utils import predict
 
@@ -29,16 +28,6 @@ def chunk_indices(count):
     """Only complete chunks: 0–7, 6–13, 12–19, ..."""
     for start in range(0, count - 7, 6):
         yield list(range(start, start + 8))
-
-
-def crop_sample(images, crop, prior, patch_size):
-    device = images.device
-    translation = crop.global_to_pixels(prior.xy).tolist()
-    initial = images.new_tensor((0., 0., 1., 1., 0., math.log(256.), *translation))
-    mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
-    return {'rgb': images, 'satellite': crop.image.to(device), 'satellite_crop': crop,
-            'satellite_gsd': crop.gsd,
-            'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
 
 
 def predicted_prior(output, crop, index, previous, canonical_options=None):
@@ -91,14 +80,12 @@ class TerraStreamingAlignment:
             raise ValueError('each chunk must overlap the previous chunk by its last 2 frames')
         if self.windows and any(frame in self.trajectory for frame in frame_ids[2:]):
             raise ValueError('the six trailing frames must be new')
+        candidate, prior = self.initial_crop, self.prior
         if self.windows:
-            prior = self.prior
             candidate = self.manager.crop_from_points(self.footprint, prior.heading)
-        elif self.initial_crop is None:
-            initial = self.initializer.initialize(self.prior, images.shape[-2:])
+        elif candidate is None:
+            initial = self.initializer.initialize(prior, images.shape[-2:])
             candidate, prior = initial.crop, initial.noisy_prior
-        else:
-            candidate, prior = self.initial_crop, self.prior
         if candidate is None or not candidate.valid_mask.any():
             raise ValueError('chunk crop is entirely outside the DOP')
         sample = crop_sample(images, candidate, prior, self.model.patch_size)
@@ -111,13 +98,12 @@ class TerraStreamingAlignment:
         self.overlap_offset = output.get('overlap_offset')
         errors = [(xy[i] - self.trajectory[frame]).norm().item()
                   for i, frame in enumerate(frame_ids) if frame in self.trajectory]
-        for frame, position in zip(frame_ids, xy):
-            self.trajectory[frame] = position.clone()
+        self.trajectory.update((frame, position.clone()) for frame, position in zip(frame_ids, xy))
         self.prior = next_prior
         self.overlap_ids = frame_ids[-2:]
         self.next_frame = frame_ids[6]
         self.windows += 1
-        record = {'window': self.windows - 1, 'frame_ids': list(frame_ids), 'calls': calls,
+        record = {'window': self.windows - 1, 'frame_ids': frame_ids, 'calls': calls,
                   'warm_start_ids': frame_ids[:2] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
                   'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl},

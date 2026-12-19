@@ -36,7 +36,12 @@ def plot_ablation(dop, bounds, title, gt, rgb, images, results, out):
             camera = f'{rmse:.2f} m' if rmse is not None else 'N/A'
             point = f'{mae:.1f} px' if mae is not None else 'N/A'
             overview.set_title(f'{name.title()}\nCamera RMSE {camera}   ·   Point error {point}', color=color)
-            tile.imshow(images[name].movedim(0, -1).cpu().numpy())
+            m = result['metrics']
+            if 'refined_first_camera_xy_error_m' in m:
+                zoom.set_title(f"First frame error (m)   ·   Center {m['center_first_camera_xy_error_m']:.1f}"
+                               f"   Prior {m['initial_first_camera_xy_error_m']:.1f}"
+                               f"   Pred {m['refined_first_camera_xy_error_m']:.1f}", fontsize=10)
+            tile.imshow(images[name].movedim(0, -1).clamp(0, 1).cpu().numpy())
             tile.set_axis_off()
             tile.set_title('First satellite crop' if mode != 'offline' else 'Satellite input')
         if len(cameras):

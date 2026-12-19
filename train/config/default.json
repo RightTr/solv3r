@@ -59,6 +59,7 @@
   },
   "satellite_crop": {
     "xy_noise_std_m": 20.0,
-    "xy_noise_mode": "uniform"
+    "ou_sigma_m": 5.0,
+    "ou_tau_s": 5.0
   }
 }

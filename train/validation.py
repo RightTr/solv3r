@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
+from .terra3r_utils import satellite_inputs
+
 
 def satellite_ablation_inputs(dataset, sample, patch_size, seed):
     """Replace only DOP RGB, retaining the original crop geometry and validity."""
@@ -46,6 +48,21 @@ def geometry_metrics(pred, sample):
     return {'depth_abs_rel': float((error[mask] / target[mask]).mean())} if mask.any() else {}
 
 
+def first_camera_metrics(sample, prior, prediction):
+    """Compare the crop center, position prior and refined first camera in metres."""
+    h, w = sample['satellite'].shape[-2:]
+    gt = sample['satellite_camera_pixels'][0]
+    center = gt.new_tensor(((w - 1) / 2, (h - 1) / 2))
+    errors = (torch.stack((center, prior, prediction)) - gt).norm(dim=-1) * sample['satellite_gsd']
+    if not torch.isfinite(errors).all():
+        return {}
+    center_error, prior_error, refined_error = errors.tolist()
+    return dict(center_first_camera_xy_error_m=center_error,
+                initial_first_camera_xy_error_m=prior_error,
+                refined_first_camera_xy_error_m=refined_error,
+                first_camera_xy_improvement_m=prior_error - refined_error)
+
+
 def alignment_metrics(pred, sample, canonical_options=None):
     """Camera and point alignment metrics in satellite pixels."""
     phi = pred['geo_state']['phi'].detach().float()
@@ -72,12 +89,7 @@ def alignment_metrics(pred, sample, canonical_options=None):
         initial = activate_phi(torch.as_tensor(initial, device=canonical['cameras'].device, dtype=torch.float32))
         initial_pixels = project_to_satellite(canonical['cameras'], initial)
         initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
-        if torch.isfinite(torch.stack((initial_pixels[0], predicted[0], truth[0]))).all():
-            prior_error = float((initial_pixels[0] - truth[0]).norm() * sample['satellite_gsd'])
-            refined_error = float((predicted[0] - truth[0]).norm() * sample['satellite_gsd'])
-            initial_metrics.update(initial_first_camera_xy_error_m=prior_error,
-                                   refined_first_camera_xy_error_m=refined_error,
-                                   first_camera_xy_improvement_m=prior_error - refined_error)
+        initial_metrics.update(first_camera_metrics(sample, initial_pixels[0], predicted[0]))
         if initial_mask.any():
             initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
             initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])
@@ -275,20 +287,9 @@ DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_
 def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
     """Evaluate fixed calls, with optional extra evaluations for adaptive stopping."""
     x0, pos, h, w = uav_inputs(model, sample)
-    sat_features = sample.get('satellite_features')
-    if sat_features is None:
-        encoder = model.satellite_encoder
-        sat_features = encoder.backbone((sample['satellite'][None] - encoder._mean) / encoder._std)
-    encoded = model.encode_satellite(sample['satellite'][None], features=sat_features)
-    gh, gw = encoded['grid_size']
-    sat0 = torch.cat((model.satellite_encoder.view_token, encoded['features'][None]), dim=1)
+    encoded, sat_mask = satellite_inputs(model, sample)
+    sat0, sat_pos = model.satellite_tokens(encoded)
     sat = sat0
-    sat_pos = model.position_getter(1, gh, gw, x0.device) + 1
-    sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-    patch_mask = sample.get('satellite_patch_mask')
-    if patch_mask is None:
-        patch_mask = torch.ones(gh * gw, dtype=torch.bool, device=x0.device)
-    sat_mask = torch.cat((torch.ones(1, dtype=torch.bool, device=x0.device), patch_mask.bool())).unsqueeze(0)
     required = set(fixed_calls) | {baseline_call}
     if adaptive is not None:
         required.update(range(adaptive['min_calls'], adaptive['max_calls'] + 1))
@@ -313,7 +314,7 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
                 entry.update({key: float(value) for key, value in cross[0].items()})
             trace.append(entry)
         if call in required:
-            geo = model.satellite_readout(sat, sat_pos, (gh, gw), sat_mask,
+            geo = model.satellite_readout(sat, sat_pos, encoded['grid_size'], sat_mask,
                                           alignment_init=sample.get('alignment_init'))
             output = {**model.decode(z, h, w, pos), 'geo_state': geo}
             values[call] = evaluate(output)

@@ -1,13 +1,16 @@
-"""Independent MovingDrone windows with noisy-prior local DOP crops."""
+"""MovingDrone windows with noisy-prior local DOP crops."""
 from collections import OrderedDict
+from pathlib import Path
+from zlib import crc32
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
+from .map_noise import sequence_offsets
 from .movingdrone import MovingDroneDataset
-from terra3r.satellite import SatelliteCropManager, PriorAssistedInitializer, InitialPosePrior
+from terra3r.satellite import SatelliteCropManager
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
 
 
 def target_points(targets):
@@ -31,31 +34,35 @@ def target_points(targets):
     return points, valid & torch.isfinite(points).all(-1)
 
 
-def rasterize_relative_height(points, valid, crop, reference_z):
-    """Rasterize observed world-Z values into a rotated crop with max pooling."""
-    height, width = crop.hw
-    pixels = crop.global_to_pixels(points[..., :2])
-    inside = valid & torch.isfinite(points).all(-1) & crop.valid_pixels(pixels)
-    xy = pixels.reshape(-1, 2)
-    values = ((points[..., 2] - reference_z) / crop.gsd).reshape(-1)
-    inside = inside.reshape(-1)
-    xy = torch.where(torch.isfinite(xy), xy, 0.)
-    x = (xy[:, 0] + .5).floor().long().clamp(0, width - 1)
-    y = (xy[:, 1] + .5).floor().long().clamp(0, height - 1)
-    keep = inside & torch.isfinite(values)
-    raster = values.new_full((height * width,), -torch.inf)
-    if keep.any():
-        raster.scatter_reduce_(0, y[keep] * width + x[keep], values[keep], reduce='amax', include_self=True)
-    mask = torch.isfinite(raster).reshape(height, width) & crop.valid_mask.bool()
-    return torch.where(mask, raster.reshape(height, width), torch.zeros_like(raster).reshape(height, width)), mask
+def rasterize_relative_height(points, valid, crop, reference_z, *, pixels=None):
+    """Max-pool valid heights, reusing the XY projection when available."""
+    if pixels is None:
+        pixels = crop.global_to_pixels(points[..., :2])
+    heights = (points[..., 2] - reference_z) / crop.gsd
+    keep = valid & crop.valid_pixels(pixels) & torch.isfinite(points).all(-1)
+    return _height_raster(crop, pixels, heights, keep)
+
+
+def _height_raster(crop, pixels, heights, valid):
+    h, w = crop.hw
+    keep = valid & torch.isfinite(heights)
+    x, y = (pixels[keep] + .5).floor().long().unbind(-1)
+    raster = heights.new_full((h * w,), -torch.inf)
+    indices = y.clamp(0, h - 1) * w + x.clamp(0, w - 1)
+    raster.scatter_reduce_(0, indices, heights[keep], reduce='amax')
+    raster = raster.view(h, w)
+    mask = torch.isfinite(raster) & crop.valid_mask.bool()
+    return raster.masked_fill(~mask, 0.), mask
+
 
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
                  satellite_resize_range=(1., 1.), frame_sampling=None,
-                 full_dop_cache_size=2, xy_noise_std_m=10., heading_noise_std_deg=10.,
+                 full_dop_cache_size=2, xy_noise_std_m=20., heading_noise_std_deg=10.,
                  agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
-                 crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.), xy_noise_mode='gaussian'):
+                 crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.), xy_noise_mode=None,
+                 ou_sigma_m=5., ou_tau_s=5.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
@@ -63,19 +70,19 @@ class TerraDataset(Dataset):
                                           frame_sampling=frame_sampling)
         self.satellite_resize_range = satellite_resize_range
         self.crop_max_side = int(crop_max_side)
+        self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
         self.full_dop_cache_size = int(full_dop_cache_size)
-        self.xy_noise_std_m = float(xy_noise_std_m)
-        self.xy_noise_mode = xy_noise_mode
+        self.crop_seed = None if crop_seed is None else int(crop_seed)
+        self._noise_seed = torch.initial_seed() if crop_seed is None else self.crop_seed
+        self.xy_noise_mode, self.xy_noise_std_m = xy_noise_mode, float(xy_noise_std_m)
+        self.ou_sigma_m, self.ou_tau_s = ou_sigma_m, ou_tau_s
         self.heading_noise_std_deg = float(heading_noise_std_deg)
         self.agl_relative_noise_std = float(agl_relative_noise_std)
-        self.crop_expansion_ratio = float(crop_expansion_ratio)
-        self.crop_padding_m = float(crop_padding_m)
-        self.crop_seed = None if crop_seed is None else int(crop_seed)
         self.ground_z = float(ground_z)
         self.reference_tilt = tuple(float(value) * torch.pi / 180 for value in reference_tilt_deg)
         if len(self.reference_tilt) != 2:
             raise ValueError('reference_tilt_deg must contain roll and pitch')
-        self._dop_cache = OrderedDict()
+        self._offsets, self._dop_cache = {}, OrderedDict()
 
     def __len__(self):
         return len(self.dataset)
@@ -94,8 +101,26 @@ class TerraDataset(Dataset):
     def __getitem__(self, index):
         return self.window_with_prior(index)[0]
 
+    def _map_offset(self, sequence, frame, epoch):
+        # Explicit legacy modes sample independent offsets in the initializer.
+        if self.xy_noise_mode is not None:
+            return None
+        cached_epoch, offsets = self._offsets.get(sequence, (None, None))
+        if cached_epoch != epoch:
+            video = Path(sequence)
+            identity = crc32(f'{video.parent.name}/{video.name}'.encode())
+            offsets = sequence_offsets(
+                self.dataset.sequence_frame_ids[video][-1] + 1, self.dataset.sequence_fps[video],
+                seed=[self._noise_seed, identity, epoch], base_std_m=self.xy_noise_std_m,
+                sigma_m=self.ou_sigma_m, tau_s=self.ou_tau_s)
+            self._offsets[sequence] = epoch, offsets
+        return offsets[frame]
+
     def window_with_prior(self, index, *, full_map=False):
         """Expose the exact initial crop and noisy prior for recursive evaluation."""
+        epoch = 0
+        if isinstance(index, tuple) and len(index) == 3:
+            index, epoch = index[:2], index[2]
         sample = self.dataset[index]
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
         h, w = sample['satellite_dop_size_hw'].tolist()
@@ -116,39 +141,32 @@ class TerraDataset(Dataset):
         prior = InitialPosePrior(pose[:2, 3], heading, 0., 0.,
                                  max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
         sample_index = index[0] if isinstance(index, tuple) else index
-        sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(sample_index)
+        sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
+                       else self.crop_seed + epoch * len(self) + int(sample_index))
+        offset = self._map_offset(sample['sequence'], int(sample['frame_ids'][0]), epoch)
         initializer = PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m, xy_noise_mode=self.xy_noise_mode,
             heading_noise_std_deg=self.heading_noise_std_deg,
             agl_relative_noise_std=self.agl_relative_noise_std, ground_z=self.ground_z,
             reference_tilt=self.reference_tilt)
-        initialization = initializer.initialize(prior, self.dataset.image_size)
+        initialization = initializer.initialize(prior, self.dataset.image_size, xy_offset_m=offset)
         crop = initialization.crop
         if crop is None:
             raise RuntimeError('Noisy-prior crop initialization failed')
+        sample.update(crop_sample(sample['rgb'], crop, initialization.noisy_prior, manager.patch_size))
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
-        sample['satellite'] = crop.image
-        sample['satellite_crop'] = crop
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
-        # Only the noisy position is an initial alignment prior.  All other
-        # terms stay deliberately uninformative and are solved by SAH.
-        translation = crop.global_to_pixels(initialization.noisy_prior.xy)
-        sample['alignment_init'] = crop.image.new_tensor(
-            (0., 0., 1., 1., 0., float(torch.log(torch.tensor(256.))), translation[0], translation[1]))
-        patch_mask = F.max_pool2d(crop.valid_mask.float()[None, None], kernel_size=14, stride=14)[0, 0] > 0
-        sample['satellite_patch_mask'] = patch_mask.reshape(-1)
+
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])
-        sample['satellite_point_pixels'] = point_pixels.float()
-        sample['satellite_point_height_px'] = ((points[..., 2] - sample['absolute_poses'][0, 2, 3]) / crop.gsd).float()
-        sample['satellite_point_mask'] = valid & crop.valid_pixels(point_pixels)
-        height_gt, height_mask = rasterize_relative_height(
-            points, valid, crop, sample['absolute_poses'][0, 2, 3])
-        sample['satellite_height_gt'] = height_gt.float()
-        sample['satellite_height_mask'] = height_mask
         camera_pixels = crop.global_to_pixels(sample['absolute_poses'][:, :2, 3])
+        sample['satellite_point_pixels'] = point_pixels.float()
         sample['satellite_camera_pixels'] = camera_pixels.float()
-        sample['camera_mask'] = crop.valid_pixels(camera_pixels)
+        point_mask = valid & crop.valid_pixels(point_pixels)
+        heights = (points[..., 2] - pose[2, 3]) / crop.gsd
+        sample['satellite_point_height_px'] = heights.float()
+        height, mask = _height_raster(crop, point_pixels, heights, point_mask)
+        sample.update(satellite_height_gt=height.float(), satellite_height_mask=mask)
         if full_map:
             # Shared evaluation support for trajectories that leave the first crop.
             def inside(xy):
@@ -156,6 +174,9 @@ class TerraDataset(Dataset):
                 return (x >= xmin) & (x < xmax) & (y > ymin) & (y <= ymax)
             sample['camera_mask'] = inside(sample['absolute_poses'][:, :2, 3])
             sample['satellite_point_mask'] = valid & inside(points[..., :2])
+        else:
+            sample['camera_mask'] = crop.valid_pixels(camera_pixels)
+            sample['satellite_point_mask'] = point_mask
         return sample, manager, initialization.noisy_prior
 
 

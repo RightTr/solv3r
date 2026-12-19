@@ -6,6 +6,8 @@ import math
 import os
 import random
 import time
+from functools import partial
+from itertools import islice
 from pathlib import Path
 
 import torch
@@ -26,10 +28,10 @@ from terra3r.loss import Terra3RLoss
 from terra3r.network import Terra3RNetwork
 
 
-def module_grad_norm(module):
-    gradients = [parameter.grad.detach().float().norm() for parameter in module.parameters()
+def module_grad_norm(*modules):
+    gradients = [parameter.grad.detach().float().norm() for module in modules for parameter in module.parameters()
                  if parameter.grad is not None]
-    return float(torch.stack(gradients).norm()) if gradients else 0.
+    return torch.stack(gradients).norm() if gradients else 0.
 
 
 def main(default_config=None, training_step_factory=None, configure_extra=None):
@@ -55,23 +57,21 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                                          'trainable': 'frozen_solver_trainable_satellite_and_geometry_heads'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
-    crop_options = args.satellite_crop
+    data_options = dict(frames=args.frames, image_size=args.image_size, crop_max_side=args.crop_max_side,
+                        crop_seed=args.seed, **args.satellite_crop)
     use_satellite_ablation = config['validation'].get('satellite_ablation', False)
     if use_satellite_ablation and len({Path(path).parent.name for path in split['val']}) < 2:
         raise ValueError('Wrong-satellite validation requires at least two validation scenes')
-    val_base = TerraDataset(split['val'], frames=args.frames, stride=args.val_stride,
-                           image_size=args.image_size, crop_max_side=args.crop_max_side,
-                           crop_seed=args.seed, **crop_options,
-                           )
-    val_set = val_base
-    if args.val_max_windows is not None:
-        count = min(len(val_set), args.val_max_windows)
-        indices = torch.linspace(0, len(val_set) - 1, steps=count).round().long().tolist() if count else []
-        val_set = torch.utils.data.Subset(val_set, indices)
-    loader_options = dict(num_workers=args.num_workers, pin_memory=True,
-                          persistent_workers=True, prefetch_factor=1, multiprocessing_context='spawn')
-    val_loader_options = {**loader_options, 'persistent_workers': False}
-    val_loader = DataLoader(val_set, batch_size=None, shuffle=False, **val_loader_options)
+    loader_options = dict(num_workers=args.num_workers, pin_memory=True)
+    if args.num_workers:
+        loader_options.update(prefetch_factor=1, multiprocessing_context='spawn')
+    if rank == 0:
+        val_base = val_set = TerraDataset(split['val'], stride=args.val_stride, **data_options)
+        if args.val_max_windows is not None:
+            count = min(len(val_base), args.val_max_windows)
+            indices = torch.linspace(0, len(val_base) - 1, steps=count).round().long().tolist() if count else []
+            val_set = torch.utils.data.Subset(val_base, indices)
+        val_loader = DataLoader(val_set, batch_size=None, **loader_options)
     model_config = config.get('model', {})
     model = Terra3RNetwork(**model_config)
     load_base(model, args.checkpoint)
@@ -80,10 +80,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         configure_extra(model, config)
     model = model.to(device).train()
     keep_frozen_eval(model)
-    loss_config = {**config['loss'], 'canonical_options': config.get('canonical'),
-                   # Frozen base weights do not imply a monitoring-only geometry
-                   # loss: it must still train the satellite-mediated injection.
-                   'monitor_geometry': bool(config['loss'].get('monitor_geometry', False))}
+    loss_config = dict(config['loss'], canonical_options=config.get('canonical'))
     criterion = Terra3RLoss(**loss_config).to(device)
     optimizer, params = build_optimizer(model, criterion, args)
     def schedule(step):
@@ -102,61 +99,59 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         torch.set_rng_state(rng['torch'].cpu())
         random.setstate(rng['python'])
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
+        del state
     step_module = (training_step_factory(model, criterion, config) if training_step_factory
                    else TrainingStep(model, criterion, rdd=config.get('rdd'), backprop_mode=args.backprop_mode))
-    training_step = DistributedDataParallel(step_module, device_ids=[local_rank],
-                                            broadcast_buffers=False, find_unused_parameters=True)
-    dataset = TerraDataset(split['train'], frames=args.frames, stride=args.stride,
-                           image_size=args.image_size, crop_max_side=args.crop_max_side,
-                           crop_jitter_patches=args.crop_jitter_patches,
-                           satellite_resize_range=args.satellite_resize_range,
-                           frame_sampling=config.get('frame_sampling'), **crop_options)
+    training_step = step_module
+    if world_size > 1:
+        training_step = DistributedDataParallel(step_module, device_ids=[local_rank], broadcast_buffers=False,
+                                                gradient_as_bucket_view=True, find_unused_parameters=True)
+    dataset = TerraDataset(split['train'], stride=args.stride, crop_jitter_patches=args.crop_jitter_patches,
+                           satellite_resize_range=args.satellite_resize_range, frame_sampling=args.frame_sampling,
+                           **data_options)
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed)
     batch_sampler = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
                                             args.frames, args.seed + rank)
-    loader = DataLoader(dataset, batch_sampler=batch_sampler, collate_fn=window_batch, **loader_options)
-    epoch, offset = divmod(start, len(loader))
-    sampler.set_epoch(epoch)
-    iterator = iter(loader)
-    for _ in range(offset):
-        next(iterator)
+    point_3d = (criterion.alignment_weights or {}).get('point_3d', 0.)
+    collate = list if training_step_factory else partial(window_batch, point_3d=point_3d)
+    loader = DataLoader(dataset, batch_sampler=batch_sampler, collate_fn=collate,
+                        persistent_workers=args.num_workers > 0, **loader_options)
 
-    def next_window():
-        nonlocal iterator, epoch
-        try:
-            return next(iterator)
-        except StopIteration:
-            epoch += 1
+    def batches():
+        epoch, offset = divmod(start, len(loader))
+        while True:
             sampler.set_epoch(epoch)
-            iterator = iter(loader)
-            return next(iterator)
+            yield from islice(loader, offset, None)
+            epoch, offset = epoch + 1, 0
+
+    def write_log(record):
+        with (output / 'train.log').open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps(record) + '\n')
+
+    windows = batches()
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps,
                     desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
     for step in progress:
         optimizer.zero_grad(set_to_none=True)
-        measure = rank == 0 and ((step + 1) % args.log_every == 0 or
-                                 (step + 1) % args.validate_every == 0 or step + 1 == args.steps)
+        validate = (step + 1) % args.validate_every == 0 or step + 1 == args.steps
+        measure = rank == 0 and ((step + 1) % args.log_every == 0 or validate)
         data_start = time.monotonic()
-        samples = next_window()
-        frames = len(samples[0]['frame_ids'])
+        samples = next(windows)
         data_time_ms = (time.monotonic() - data_start) * 1000
+        prepared = [move(item, device) for item in samples]
+        if measure:
+            events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+            events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            prepared = [move(item, device) for item in samples]
-            if measure:
-                events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
-                events[0].record()
             pred, losses = training_step(prepared, args.solver_calls)
-            sample = prepared[-1]
-            if measure:
-                events[1].record()
-            losses['total'].backward()
-            if measure:
-                events[2].record()
-        loss_sums = {key: value.detach() for key, value in losses.items()}
-        cross_grad_norm = (module_grad_norm(model.refiner.uav_cross) ** 2 +
-                           module_grad_norm(model.refiner.satellite_cross) ** 2) ** .5
-        height_grad_norm = module_grad_norm(model.satellite_height_head)
+        if measure:
+            events[1].record()
+        losses['total'].backward()
+        if measure:
+            events[2].record()
+            cross_grad_norm = module_grad_norm(model.refiner.uav_cross, model.refiner.satellite_cross)
+            height_grad_norm = module_grad_norm(model.satellite_height_head)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -166,26 +161,31 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
             now = time.monotonic()
             throughput = (step + 1 - last_log_step) * world_size * len(prepared) / (now - last_log_time)
             last_log_time, last_log_step = now, step + 1
-            log = {**{key: float(value) for key, value in loss_sums.items()},
+            sample = prepared[-1]
+            log = {**{key: float(value.detach()) for key, value in losses.items()},
                    'windows_per_second': throughput, 'data_time_ms': data_time_ms,
                    'forward_time_ms': events[0].elapsed_time(events[1]),
                    'backward_time_ms': events[1].elapsed_time(events[2]),
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    **geometry_metrics(pred, sample), 'step': step+1,
                    **getattr(step_module, 'rollout_info', {}),
-                   'solver_calls': args.solver_calls, 'frames': frames, 'batch_size_per_gpu': args.batch_size,
+                   'solver_calls': args.solver_calls, 'frames': len(samples[0]['frame_ids']),
+                   'batch_size_per_gpu': args.batch_size,
                    'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
                    'frame_sampling_metrics': [item.get('frame_sampling_metrics', {}) for item in samples],
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
-                   'cross_grad_norm': cross_grad_norm, 'sat_height_grad_norm': height_grad_norm,
+                   'cross_grad_norm': float(cross_grad_norm), 'sat_height_grad_norm': float(height_grad_norm),
                    'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
-            log.update(alignment_metrics(pred, sample, config.get('canonical')))
-            log.update(se3_xy_trajectory_error(pred, sample))
-            with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                handle.write(json.dumps({'split': 'train', **log}) + '\n')
+            with torch.no_grad():
+                log.update(alignment_metrics(pred, sample, config.get('canonical')))
+                log.update(se3_xy_trajectory_error(pred, sample))
+            del sample
+            write_log({'split': 'train', **log})
             progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f"{throughput:.2f}")
-        if (step + 1) % args.validate_every == 0 or (step + 1) == args.steps:
+        del pred, losses, prepared, samples
+        if validate:
+            optimizer.zero_grad(set_to_none=True)
             local_rng = {'torch': torch.get_rng_state(), 'python': random.getstate(),
                          'cuda': torch.cuda.get_rng_state(device)}
             rank_rng = [None] * world_size
@@ -215,37 +215,30 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                             return {**{key: float(value) for key, value in losses.items()},
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
-                        values_by_call, _, _ = validation_rollout(
-                            model, val, eval_calls, None, ablation_metrics,
-                            uav_inputs, baseline_call=args.solver_calls)
-                        for call in eval_calls:
-                            records[call].append(values_by_call[call])
+
+                        def rollout(calls):
+                            return validation_rollout(model, val, calls, None, ablation_metrics,
+                                                      uav_inputs, baseline_call=args.solver_calls)[0]
+
+                        for call, metrics in rollout(eval_calls).items():
+                            records[call].append(metrics)
                         for name, image in variants.items():
                             val['satellite'] = image
-                            controls, _, _ = validation_rollout(
-                                model, val, [args.solver_calls], None, ablation_metrics,
-                                uav_inputs, baseline_call=args.solver_calls)
-                            ablation_records[name].append(controls[args.solver_calls])
+                            ablation_records[name].append(rollout([args.solver_calls])[args.solver_calls])
             model.train()
             keep_frozen_eval(model)
-            validation_results = []
-            for call, rows in records.items():
-                if not rows:
-                    continue
-                metrics = average_metrics(rows)
-                validation_results.append({'solver_calls': call, **metrics})
-                with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                    handle.write(json.dumps({'split': 'validation', 'step': step + 1,
-                                             'solver_calls': call, **metrics}) + '\n')
+            validation = {call: {'solver_calls': call, **average_metrics(rows)}
+                          for call, rows in records.items() if rows}
+            for call, metrics in validation.items():
+                write_log({'split': 'validation', 'step': step + 1, **metrics})
                 tqdm.write(f"step={step+1} solver_calls={call} train={log['total']:.4f} val={metrics['total']:.4f}")
             val_dir = output / 'val'
             val_dir.mkdir(exist_ok=True)
-            report = {'step': step + 1, 'results': validation_results}
+            report = {'step': step + 1, 'results': list(validation.values())}
             if ablation_records and records[args.solver_calls]:
                 correct = records[args.solver_calls]
                 satellite_metrics = {
-                    'correct': next(row for row in validation_results
-                                    if row['solver_calls'] == args.solver_calls),
+                    'correct': validation[args.solver_calls],
                     **{name: average_metrics(rows) for name, rows in ablation_records.items()},
                 }
                 rmse = 'camera_trajectory_satellite_xy_rmse_m'
@@ -261,17 +254,13 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                 ablation = {'solver_calls': args.solver_calls, 'windows': len(correct),
                             'conditions': satellite_metrics, 'paired_xy_rmse': gaps}
                 report['satellite_ablation'] = ablation
-                with (output / 'train.log').open('a', encoding='utf-8') as handle:
-                    handle.write(json.dumps({'split': 'validation_satellite_ablation', 'step': step + 1,
-                                             **ablation}) + '\n')
+                write_log({'split': 'validation_satellite_ablation', 'step': step + 1, **ablation})
                 scores = ', '.join(f'{name}={metrics[rmse]:.3f} m' for name, metrics in satellite_metrics.items()
                                    if rmse in metrics)
                 tqdm.write(f'step={step+1} satellite ablation solver_calls={args.solver_calls} {scores}')
             (val_dir / f'step_{step + 1:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
-            score = next((row['total'] for row in validation_results
-                          if row['solver_calls'] == args.solver_calls), None)
-            improved = score is not None and math.isfinite(score) and score < best_score
-            if improved:
+            score = validation.get(args.solver_calls, {}).get('total')
+            if score is not None and math.isfinite(score) and score < best_score:
                 best_score = score
                 save_state(output, model, criterion, optimizer, scheduler, step + 1, args,
                            rank_rng=rank_rng, best_score=best_score, best=True)

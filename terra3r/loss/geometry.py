@@ -18,14 +18,15 @@ def _log_norm(points):
 
 def _point_error(predicted, target, mask):
     """Log-norm distances, dropping the largest 5% per source view/pair."""
-    errors = (_log_norm(predicted) - _log_norm(target)).norm(dim=-1)
-    total, count = errors.new_zeros(()), 0
-    for error, valid in zip(errors, mask):
-        selected = error[valid]
-        keep = math.ceil(.95 * selected.numel())
-        total = total + selected.topk(keep, largest=False).values.sum()
-        count += keep
-    return total / max(count, 1)
+    errors = (_log_norm(predicted) - _log_norm(target)).norm(dim=-1).flatten(1)
+    valid = mask.flatten(1)
+    # Rank only the largest 5% in one batch. Each row drops floor(valid_count / 20).
+    with torch.no_grad():
+        k = errors.size(1) // 20
+        indices = errors.masked_fill(~valid, -torch.inf).topk(k, dim=1).indices
+        drop = torch.arange(k, device=errors.device) < valid.sum(1, keepdim=True) // 20
+        outliers = torch.zeros_like(valid).scatter_(1, indices, drop)
+    return _mean(errors, valid & ~outliers)
 
 
 def _relative_poses(poses, source, destination):

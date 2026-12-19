@@ -4,6 +4,12 @@ Terra3R reconstructs UAV geometry and aligns it to a georeferenced satellite
 crop. The original Solv3R model, solver, model-specific demos and benchmark
 entry points have been removed. Its browser viewer remains in `terra3r/viewer`.
 
+Satellite tokens first read UAV features, then write back to UAV tokens through
+a zero-initialized linear projection of the cross-attention update. This keeps
+the UAV solver unchanged at initialization while learning map feedback.
+The projection trains with the cross-attention modules; older Terra3R
+checkpoints lack these new parameters and cannot be resumed directly.
+
 ## Code
 
 - `terra3r/network`: frozen DINO encoders, recurrent UAV/satellite solver,
@@ -43,16 +49,15 @@ no explicit matching head/loss. Full backpropagation and RDD are supported.
 The finetune configuration retains its variable frame counts and additional
 camera XY / point-3D alignment supervision.
 
-Training map crops now use one uniform XY offset shared across the whole UAV
-window, inspired by MoM's shared tile offset (Appendix B.2):
-https://arxiv.org/html/2612.28885v1 . Each axis has standard deviation 20 m
-(uniform bounds approximately ±34.6 m). The actual DOP crop moves, and all pixel
-and height labels are rebuilt from its affine. The noisy prior is mapped into
-that crop for SAH initialization; no additional hidden XY noise is added to the
-readout. This does not implement MoM's temporal OU walk: each training window
-has one shared tile, rather than one tile per frame. Default standalone
-initialization retains Gaussian noise. Validation uses the same crop settings
-with a fixed seed, and reports first-camera XY error before/after correction.
+Training and validation share one satellite crop per UAV window. Following
+[MoM Appendix B.2](https://arxiv.org/html/2612.28885v1#A2.SS2), each sequence
+gets a uniform XY shift plus Ornstein–Uhlenbeck drift. Each window reads the
+offset at its first frame using the original video FPS. The defaults here are
+20 m per-axis standard deviation for the uniform shift, 5 m for the drift and
+a 5 s correlation time. Training resamples the trajectory each epoch.
+Validation keeps it fixed. The same noisy position drives cropping and SAH
+initialization. Labels use the resulting crop transform. Validation and
+ablation report first-camera errors for the crop center, prior and prediction.
 
 ## Satellite ablation
 

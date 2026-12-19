@@ -16,7 +16,7 @@ from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.sah import project_to_satellite
 from train.terra3r_utils import move, predict
-from train.validation import satellite_ablation_inputs
+from train.validation import first_camera_metrics, satellite_ablation_inputs
 
 MODES = ('offline', 'incremental', 'streaming')
 
@@ -63,6 +63,7 @@ def evaluate(sample, cameras, points, ids, records):
     errors = errors[sample['satellite_point_mask'] & torch.isfinite(errors)]
     metrics = dict(camera_xy_rmse_m=float(delta.square().sum(-1).mean().sqrt()) if len(delta) else None,
                    point_pixel_mean_error=float(errors.mean()) if errors.numel() else None)
+    metrics.update(first_camera_metrics(sample, sample['alignment_init'][6:8], cameras[0]))
     to_map = sample['satellite_crop'].pixels_to_global
     return dict(metrics=metrics, track=to_map(cameras[keep]).numpy(),
                 cloud=to_map(points.reshape(-1, 2)[ids]).numpy(), chunks=records)

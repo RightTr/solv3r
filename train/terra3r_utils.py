@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+from torch.nn.utils.rnn import pad_sequence
 
 # Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
 _CHECKPOINT_KEYS = [
@@ -40,7 +41,6 @@ def remap_checkpoint(state_dict):
     if len(used) != len(_CHECKPOINT_KEYS):
         raise KeyError(f"unused remapping rules: {[_CHECKPOINT_KEYS[i][0] for i in sorted(set(range(len(_CHECKPOINT_KEYS))) - used)]}")
     return out
-
 
 
 def keep_frozen_eval(model):
@@ -99,23 +99,27 @@ def alignment_init(sample, device):
     return None if value is None else torch.as_tensor(value, device=device, dtype=torch.float32)
 
 
+def satellite_inputs(model, sample):
+    features = satellite_features(model, sample)
+    return model.encode_satellite(sample['satellite'][None], features=features), satellite_token_mask(sample, features)
+
+
 def predict(model, sample, steps=16, *, overlap=0):
     """Run UAV geometry and predict satellite alignment."""
     x0, pos, h, w = uav_inputs(model, sample)
-    sat_features = satellite_features(model, sample)
-    sat = model.encode_satellite(sample['satellite'][None], features=sat_features)
+    sat, mask = satellite_inputs(model, sample)
     initial_z = None
     if overlap and sample.get('overlap_offset') is not None:
         # The first overlapping view now has the reference token. Transfer its residual.
         initial_z = x0.clone()
         initial_z[:overlap] += sample['overlap_offset']
-    z, geo = model.solve(x0, pos, sat, calls=steps, initial_z=initial_z,
-                         satellite_mask=satellite_token_mask(sample, sat_features),
+    z, geo = model.solve(x0, pos, sat, calls=steps, initial_z=initial_z, satellite_mask=mask,
                          alignment_init=alignment_init(sample, x0.device))
     output = {**model.decode(z, h, w, pos), 'geo_state': geo}
     if overlap:
         output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
     return output
+
 
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, rdd=None, backprop_mode=None):
@@ -126,95 +130,79 @@ class TrainingStep(torch.nn.Module):
         self.rollout_info = {}
 
     def solve_states(self, x0, pos, tokens, positions, mask, calls):
-        if self.rdd is None:
-            # Keep the recurrent UAV and satellite graphs through every call.
-            self.rollout_info = {'backprop_mode': 'full', 'train_solver_calls': calls,
-                                 'pre_calls': 0, 'grad_calls': calls}
-            return self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=calls)
-        total = random.choice(self.rdd['train_calls'])
-        grad_calls = self.rdd['grad_calls']
+        total = grad_calls = calls
+        if self.rdd is not None:
+            total, grad_calls = random.choice(self.rdd['train_calls']), self.rdd['grad_calls']
         pre_calls = total - grad_calls
-        self.rollout_info = {'backprop_mode': 'rdd', 'train_solver_calls': total,
-                             'pre_calls': pre_calls, 'grad_calls': grad_calls}
+        self.rollout_info = dict(backprop_mode='full' if self.rdd is None else 'rdd',
+                                 train_solver_calls=total, pre_calls=pre_calls, grad_calls=grad_calls)
+        z, satellite = None, tokens
         if pre_calls:
             with torch.no_grad():
                 z, satellite = self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=pre_calls)
-            return self.model.solve_iterations(x0, pos, satellite.detach(), positions, mask, calls=grad_calls,
-                                               initial_z=z.detach(), satellite0=tokens)
-        return self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=grad_calls)
+            z, satellite = z.detach(), satellite.detach()
+        return self.model.solve_iterations(x0, pos, satellite, positions, mask, calls=grad_calls,
+                                           initial_z=z, satellite0=tokens)
 
     def forward(self, samples, calls):
         model = self.model
-        inputs = [uav_inputs(model, sample) for sample in samples]
-        x0, pos, h, w = zip(*inputs)
-        sat_features = [satellite_features(model, sample) for sample in samples]
-        satellites = [model.encode_satellite(sample['satellite'][None], features=raw)
-                      for sample, raw in zip(samples, sat_features)]
-        tokens, positions = [], []
-        for satellite in satellites:
-            tokens.append(torch.cat((model.satellite_encoder.view_token[0], satellite['features']), dim=0))
-            grid_h, grid_w = satellite['grid_size']
-            spatial = model.position_getter(1, grid_h, grid_w, x0[0].device)[0] + 1
-            positions.append(torch.cat((spatial.new_zeros(1, 2), spatial), dim=0))
-        lengths = torch.tensor([len(token) for token in tokens], device=x0[0].device)
-        tokens = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
-        positions = torch.nn.utils.rnn.pad_sequence(positions, batch_first=True)
-        mask = torch.arange(tokens.shape[1], device=x0[0].device)[None, :] < lengths[:, None]
-        # Padding and source-DOP validity are distinct.  A rotated crop can
-        # contain padded pixels outside the source image, which must not be a
-        # satellite attention key/value.
-        patch_masks = []
-        for sample, satellite in zip(samples, satellites):
-            patch = sample.get('satellite_patch_mask')
-            if patch is None:
-                patch = torch.ones(len(satellite['features']), dtype=torch.bool, device=tokens.device)
-            patch_masks.append(torch.cat((torch.ones(1, dtype=torch.bool, device=patch.device), patch.bool())))
-        valid_tokens = torch.nn.utils.rnn.pad_sequence(patch_masks, batch_first=True, padding_value=False)
-        mask = mask & valid_tokens
-        z, satellite = self.solve_states(torch.stack(x0), torch.stack(pos), tokens, positions, mask, calls)
+        x0, pos, h, w = zip(*(uav_inputs(model, sample) for sample in samples))
+        tokens, positions, masks = [], [], []
+        for sample in samples:
+            encoded, mask = satellite_inputs(model, sample)
+            token, position = model.satellite_tokens(encoded)
+            tokens.append(token[0])
+            positions.append(position[0])
+            masks.append(mask[0])
+
+        # Padding each crop's validity mask with False also excludes batch padding.
+        lengths = [len(token) for token in tokens]
+        if len(samples) == 1:
+            x0, pos, tokens, positions, mask = (rows[0].unsqueeze(0) for rows in (x0, pos, tokens, positions, masks))
+        else:
+            x0, pos = torch.stack(x0), torch.stack(pos)
+            tokens, positions, mask = (pad_sequence(rows, batch_first=True) for rows in (tokens, positions, masks))
+        z, satellite = self.solve_states(x0, pos, tokens, positions, mask, calls)
         inits = [alignment_init(sample, tokens.device) for sample in samples]
         if any(value is None for value in inits):
             raise ValueError('Initialization-correction SAH requires alignment_init for every training sample')
-        phi = model.alignment_head(satellite, positions, mask,
-                                                    satellite_hw=[sample['satellite'].shape[-2:] for sample in samples],
-                                                    alignment_init=torch.stack(inits))
-        batch, views = z.shape[:2]
-        decoded = model.decode(z.flatten(0, 1), h[0], w[0], torch.stack(pos).flatten(0, 1))
-        decoded = {key: value.reshape(batch, views, *value.shape[1:]) for key, value in decoded.items()}
+        sizes = [sample['satellite'].shape[-2:] for sample in samples]
+        phi = model.alignment_head(satellite, positions, mask, satellite_hw=sizes, alignment_init=torch.stack(inits))
+        decoded = model.decode(z.flatten(0, 1), h[0], w[0], pos.flatten(0, 1))
+        decoded = {key: value.unflatten(0, z.shape[:2]) for key, value in decoded.items()}
         losses = []
         for i, sample in enumerate(samples):
-            token_count = int(lengths[i])
-            height, width = sample['satellite'].shape[-2:]
-            satellite_height = model.decode_satellite_height(
-                satellite[i:i + 1, :token_count], positions[i:i + 1, :token_count], height, width)[0]
-            geo = {'phi': phi[i], 'alignment_init': inits[i], 'satellite_height': satellite_height}
+            n = lengths[i]
+            height = model.decode_satellite_height(satellite[i:i + 1, :n], positions[i:i + 1, :n], *sizes[i])[0]
             pred = {key: value[i] for key, value in decoded.items()}
-            pred['geo_state'] = geo
+            pred['geo_state'] = dict(phi=phi[i], alignment_init=inits[i], satellite_height=height)
             losses.append(self.criterion(pred, sample))
-        mean = {key: torch.stack([loss[key] for loss in losses]).mean() for key in losses[0]}
-        return pred, mean
+        if len(losses) == 1:
+            return pred, losses[0]
+        return pred, {key: torch.stack([row[key] for row in losses]).mean() for key in losses[0]}
 
 
-class RandomFrameBatchSampler:
+class RandomFrameBatchSampler(torch.utils.data.BatchSampler):
     """Sample one frame count per batch while retaining the first reference view."""
     def __init__(self, sampler, batch_size, min_frames, max_frames, seed):
-        self.sampler = sampler
-        self.batches = torch.utils.data.BatchSampler(sampler, batch_size, drop_last=True)
-        self.min_frames = min_frames
-        self.max_frames = max_frames
+        super().__init__(sampler, batch_size, drop_last=True)
+        self.min_frames, self.max_frames = min_frames, max_frames
         self.seed = seed
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(self.seed + self.sampler.epoch)
-        for batch in self.batches:
+        for batch in super().__iter__():
             count = torch.randint(self.min_frames, self.max_frames + 1, (), generator=generator).item()
-            yield [(index, count) for index in batch]
-
-    def __len__(self):
-        return len(self.batches)
+            # Persistent workers receive the epoch with the sample, including after resume.
+            yield [(index, count, self.sampler.epoch) for index in batch]
 
 
-def window_batch(samples):
+def window_batch(samples, *, point_3d=True):
+    # Discard evaluation-only data before worker IPC and pinned-memory copies.
+    for sample in samples:
+        sample.pop('satellite_crop', None)
+        if not point_3d:
+            sample.pop('satellite_point_height_px', None)
     return samples
 
 
@@ -260,21 +248,10 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
 def configure_trainable(model):
     """Freeze the encoder/solver; train satellite modules and geometry heads."""
     model.requires_grad_(False)
-    model.encoder.requires_grad_(False)
-    model.satellite_encoder.backbone.requires_grad_(False)
-    model.satellite_encoder.output_projection.requires_grad_(True)
-    model.satellite_encoder.view_token.requires_grad_(True)
-    model.refiner.satellite_inj.requires_grad_(True)
-    model.refiner.satellite_frame.requires_grad_(True)
-    model.refiner.satellite_gates.requires_grad_(True)
-    model.refiner.satellite_cross.requires_grad_(True)
-    model.refiner.uav_cross.requires_grad_(True)
-    model.alignment_head.requires_grad_(True)
-    model.satellite_height_head.requires_grad_(True)
-    model.ray_head.requires_grad_(True)
-    model.depth_head.requires_grad_(True)
-    model.camera_head.requires_grad_(True)
-
+    for module in (model.satellite_encoder.output_projection, model.satellite_encoder.view_token,
+                   model.refiner, model.alignment_head, model.satellite_height_head,
+                   model.ray_head, model.depth_head, model.camera_head):
+        module.requires_grad_(True)
 
 
 def make_args(default_config=None):
@@ -284,37 +261,19 @@ def make_args(default_config=None):
     config = json.loads(Path(seed.config).read_text())
     defaults = {**config['paths'], **config['train'], **config['validation']}
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
-    parser.add_argument('--split')
-    parser.add_argument('--checkpoint')
-    parser.add_argument('--output')
-    parser.add_argument('--steps', type=int)
-    parser.add_argument('--batch-size', type=int)
-    parser.add_argument('--solver-calls', type=int)
-    parser.add_argument('--backprop-mode', choices=('full', 'rdd'),
-                        default='rdd' if config.get('rdd') else 'full',
-                        help='full: backpropagate through every solver call; rdd: use truncated RDD')
-    parser.add_argument('--frames', type=int)
-    parser.add_argument('--min-frames', type=int)
-    parser.add_argument('--stride', type=int)
-    parser.add_argument('--warmup', type=int)
-    parser.add_argument('--validate-every', type=int)
-    parser.add_argument('--resume')
-    parser.add_argument('--satellite-lr', type=float)
-    parser.add_argument('--qkv-lr', type=float)
-    parser.add_argument('--alignment-lr', type=float)
-    parser.add_argument('--height-lr', type=float, default=1e-4)
-    parser.add_argument('--geometry-head-lr', type=float, default=3e-6)
-    parser.add_argument('--num-workers', type=int, default=0)
-    parser.add_argument('--log-every', type=int, default=25)
-    parser.add_argument('--weight-decay', type=float)
-    parser.add_argument('--grad-clip', type=float)
-    parser.add_argument('--seed', type=int)
+    for name in ('split', 'checkpoint', 'output', 'resume'):
+        parser.add_argument('--' + name)
+    for name in ('steps', 'batch-size', 'solver-calls', 'frames', 'min-frames', 'stride', 'warmup',
+                 'validate-every', 'seed', 'crop-max-side', 'val-stride', 'val-max-windows',
+                 'num-workers', 'log-every', 'crop-jitter-patches'):
+        parser.add_argument('--' + name, type=int)
+    for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
+        parser.add_argument('--' + name, type=float)
     parser.add_argument('--image-size', type=int, nargs=2)
-    parser.add_argument('--crop-max-side', type=int)
-    parser.add_argument('--crop-jitter-patches', type=int, default=0)
     parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
-    parser.add_argument('--val-stride', type=int)
-    parser.add_argument('--val-max-windows', type=int)
+    parser.add_argument('--backprop-mode', choices=('full', 'rdd'), default='rdd' if config.get('rdd') else 'full',
+                        help='full: backpropagate through every solver call; rdd: use truncated RDD')
+    parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25, crop_jitter_patches=0)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
@@ -328,20 +287,20 @@ def make_args(default_config=None):
 
 def build_optimizer(model, criterion, args):
     params = [p for module in (model, criterion) for p in module.parameters() if p.requires_grad]
+    refiner = model.refiner
+
+    def group(name, lr, *modules):
+        parameters = ((m,) if isinstance(m, torch.nn.Parameter) else m.parameters() for m in modules)
+        return dict(name=name, lr=lr, params=[p for layer in parameters for p in layer if p.requires_grad])
+
     groups = [
-        {'params': list(model.ray_head.parameters()) + list(model.depth_head.parameters()) +
-                   list(model.camera_head.parameters()), 'lr': args.geometry_head_lr, 'name': 'geometry_heads'},
-        {'params': list(model.refiner.satellite_frame.parameters()), 'lr': args.satellite_lr, 'name': 'satellite_frame'},
-        {'params': list(model.refiner.satellite_cross.parameters()) + list(model.refiner.uav_cross.parameters()),
-         'lr': args.qkv_lr, 'name': 'bidirectional_cross'},
-        {'params': list(model.refiner.satellite_inj.parameters()) + [model.refiner.satellite_gates] +
-                   list(model.satellite_encoder.parameters()),
-         'lr': args.satellite_lr, 'name': 'satellite'},
-        {'params': list(model.alignment_head.parameters()), 'lr': args.alignment_lr, 'name': 'alignment'},
-        {'params': list(model.satellite_height_head.parameters()), 'lr': args.height_lr, 'name': 'satellite_height'},
+        group('geometry_heads', args.geometry_head_lr, model.ray_head, model.depth_head, model.camera_head),
+        group('satellite_frame', args.satellite_lr, refiner.satellite_frame),
+        group('bidirectional_cross', args.qkv_lr, refiner.satellite_cross, refiner.uav_cross, refiner.uav_proj),
+        group('satellite', args.satellite_lr, refiner.satellite_inj, refiner.satellite_gates, model.satellite_encoder),
+        group('alignment', args.alignment_lr, model.alignment_head),
+        group('satellite_height', args.height_lr, model.satellite_height_head),
     ]
-    for group in groups:
-        group['params'] = [p for p in group['params'] if p.requires_grad]
-    groups = [group for group in groups if group['params']]
-    optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
+    optimizer = torch.optim.AdamW([g for g in groups if g['params']], weight_decay=args.weight_decay,
+                                  fused=params[0].is_cuda)
     return optimizer, params

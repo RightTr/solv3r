@@ -84,18 +84,19 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
+    def satellite_tokens(self, satellite):
+        """Prepend the view token and reserve RoPE position zero for it."""
+        features = satellite['features']
+        tokens = torch.cat((self.satellite_encoder.view_token, features[None]), dim=1)
+        pos = self.position_getter(1, *satellite['grid_size'], features.device) + 1
+        return tokens, torch.cat((pos.new_zeros(1, 1, 2), pos), dim=1)
+
     def solve(self, x0, pos, satellite, calls=16,
               initial_z=None, satellite_mask=None, alignment_init=None):
         """Solve one window with recurrent UAV and satellite states."""
-        sat0 = torch.cat((self.satellite_encoder.view_token, satellite['features'].unsqueeze(0)), dim=1)
-        sat = sat0
-        grid_h, grid_w = satellite['grid_size']
-        sat_pos = self.position_getter(1, grid_h, grid_w, x0.device) + 1
-        sat_pos = torch.cat((sat_pos.new_zeros(1, 1, 2), sat_pos), dim=1)
-        z, sat = self.solve_iterations(x0, pos, sat, sat_pos, satellite_mask, calls=calls,
-                                       initial_z=initial_z, satellite0=sat0)
-        geo = self.satellite_readout(sat, sat_pos, (grid_h, grid_w),
-                                     satellite_mask, alignment_init=alignment_init)
+        sat0, sat_pos = self.satellite_tokens(satellite)
+        z, sat = self.solve_iterations(x0, pos, sat0, sat_pos, satellite_mask, calls=calls, initial_z=initial_z)
+        geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], satellite_mask, alignment_init)
         return z, geo
 
     def satellite_readout(self, sat, sat_pos, grid_hw, satellite_mask=None, alignment_init=None):
@@ -120,8 +121,15 @@ class Terra3RNetwork(nn.Module):
         """Run the original solver without a satellite state."""
         return self.solve_iterations(x0, pos, calls=calls)[0]
 
+    def _injections(self, x0, satellite0):
+        """Project fixed inputs once per rollout, keeping the satellite gradient connected."""
+        norm = self.block.inj_norm
+        uav = self.block.inj(norm(x0.flatten(0, 1)))
+        sat = None if satellite0 is None else self.refiner.satellite_inj(norm(satellite0))
+        return uav, sat
+
     def solver_step(self, z, x0, pos, satellite0=None, satellite_state=None, satellite_pos=None,
-                    satellite_mask=None, metrics=None):
+                    satellite_mask=None, metrics=None, injections=None):
         """One shared solver call for offline, training, and full-window streaming.
 
         Satellite queries read UAV features first, then UAV queries read the
@@ -129,13 +137,13 @@ class Terra3RNetwork(nn.Module):
         """
         block = self.block
         batch, views, patches, dim = z.shape
-        frame = block._frame(z.flatten(0, 1), x0.flatten(0, 1), pos.flatten(0, 1))
+        uav_inj, sat_inj = injections if injections is not None else self._injections(x0, satellite0)
+        frame = block.frame_attn(z.flatten(0, 1) + uav_inj, block.g_frame, pos.flatten(0, 1))
         frame = frame.reshape(batch, views, patches, dim)
         satellite = None
         if satellite0 is not None:
-            satellite, frame = self.refiner(
-                block, frame, satellite0, satellite_pos, satellite_state,
-                satellite_mask, metrics=metrics)
+            previous = satellite0 if satellite_state is None else satellite_state
+            satellite, frame = self.refiner(block, frame, previous + sat_inj, satellite_pos, satellite_mask, metrics)
         uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
         return block._rescale(uav).reshape(batch, views, patches, dim), satellite
 
@@ -146,22 +154,19 @@ class Terra3RNetwork(nn.Module):
         single = z.ndim == 3
         if single:
             z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
-        batch, views, patches, dim = z.shape
         if satellite0 is None:
             satellite0 = satellite
-        satellite_state = satellite
-        for step in range(calls):
+        injections = self._injections(x0, satellite0) if calls > 0 else None
+        for _ in range(calls):
             metrics = {} if satellite0 is not None and cross_metrics is not None else None
-            z, satellite_state = self.solver_step(z, x0, pos, satellite0, satellite_state,
-                                                   satellite_pos, satellite_mask, metrics)
-            satellite = satellite_state
-            if satellite is not None:
-                if metrics is not None:
-                    valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
-                    metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
-                                                      (valid.sum() * dim)).sqrt().detach()
-                    metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
-                    cross_metrics.append(metrics)
+            z, satellite = self.solver_step(z, x0, pos, satellite0, satellite, satellite_pos,
+                                             satellite_mask, metrics, injections)
+            if metrics is not None:
+                valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
+                metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
+                                                  (valid.sum() * satellite.size(-1))).sqrt().detach()
+                metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
+                cross_metrics.append(metrics)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs

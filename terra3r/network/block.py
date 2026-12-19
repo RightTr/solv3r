@@ -60,9 +60,6 @@ class SolverBlock(nn.Module):
         self.register_buffer("target_rms", torch.ones(4))
         self.requires_grad_(False)
 
-    def _frame(self, z, x0, pos):
-        return self.frame_attn(z + self.inj(self.inj_norm(x0)), self.g_frame, pos)
-
     def _rescale(self, y):
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
         return self._rescale_with_rms(y, rms)
@@ -79,6 +76,9 @@ class SatelliteCrossBlock(nn.Module):
         self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.satellite_cross = deepcopy(block.global_attn).requires_grad_(True)
         self.uav_cross = deepcopy(block.global_attn).requires_grad_(True)
+        self.uav_proj = nn.Linear(block.inj.out_features, block.inj.out_features)
+        nn.init.zeros_(self.uav_proj.weight)
+        nn.init.zeros_(self.uav_proj.bias)
 
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
@@ -88,31 +88,29 @@ class SatelliteCrossBlock(nn.Module):
         with torch.no_grad():
             self.satellite_gates.copy_(block.g_frame)
 
-    def forward(self, block, uav_frame, satellite0, satellite_pos, satellite_state=None,
-                satellite_mask=None, metrics=None):
+    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None):
         """Update the recurrent satellite state after frame attention."""
         dim = uav_frame.shape[-1]
-        batch = satellite0.shape[0]
+        batch = sat_input.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        previous = satellite0 if satellite_state is None else satellite_state
-        sat_input = previous + self.satellite_inj(block.inj_norm(satellite0))
         sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
         # As in Cross-View Splatter, the complete current satellite state is
         # the cross-attention query; there is no fixed/dynamic hybrid query.
         crossed = self.satellite_cross(sat, context=uav)
-        update = crossed - sat
         if metrics is not None:
+            update = crossed - sat
             valid = satellite_mask[..., None] if satellite_mask is not None else 1
             metrics['sat_cross_update_ratio'] = ((update.float() * valid).norm() /
                                                   (sat.float() * valid).norm().clamp_min(1e-8)).detach()
         sat = crossed
         # Write the satellite state updated from UAV features back into UAV.
         uav_crossed = self.uav_cross(uav, context=sat, mask=attention_mask)
-        uav_update = uav_crossed - uav
+        # Start with no map feedback into the frozen geometry solver.
+        uav_update = self.uav_proj(uav_crossed - uav)
         if metrics is not None:
             metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
-        uav = uav_crossed
+        uav = uav + uav_update
         if satellite_mask is None:
             sat = block._rescale(sat)
         else:

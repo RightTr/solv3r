@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import torch
+import torch.nn.functional as F
 
 from .crop_manager import SatelliteCrop, SatelliteCropManager
 
@@ -24,6 +25,17 @@ class InitializationResult:
     confidence: float | None = None
     noisy_prior: InitialPosePrior | None = None
 
+
+def crop_sample(images, crop, prior, patch_size):
+    device = images.device
+    translation = crop.global_to_pixels(prior.xy).tolist()
+    initial = images.new_tensor((0., 0., 1., 1., 0., math.log(256.), *translation))
+    mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
+    return {'rgb': images, 'satellite': crop.image.to(device), 'satellite_crop': crop,
+            'satellite_gsd': crop.gsd,
+            'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
+
+
 class PriorAssistedInitializer:
     """Choose a satellite crop from a prior; noise is opt-in for training."""
     def __init__(self, manager: SatelliteCropManager, *, seed=42, xy_noise_std_m=0.,
@@ -37,7 +49,8 @@ class PriorAssistedInitializer:
         self.reference_tilt = tuple(float(x) for x in reference_tilt)
         self.initial_padding_m = 2 * self.xy_noise_std_m if initial_padding_m is None else float(initial_padding_m)
 
-    def _normal(self, shape=()): return torch.randn(shape, generator=self.generator).item()
+    def _normal(self):
+        return torch.randn((), generator=self.generator).item()
 
     @staticmethod
     def _rotation(heading, roll, pitch, *, device, dtype):
@@ -49,14 +62,17 @@ class PriorAssistedInitializer:
         down_camera = torch.diag(torch.tensor((1., -1., -1.), device=device, dtype=dtype))
         return axis(heading, 'z') @ axis(pitch, 'y') @ axis(roll, 'x') @ down_camera
 
-    def initialize(self, prior: InitialPosePrior, image_hw):
+    def initialize(self, prior: InitialPosePrior, image_hw, *, xy_offset_m=None):
         xy = torch.as_tensor(prior.xy, device=self.manager.image.device, dtype=torch.float64)
-        # One XY offset is shared by every UAV frame using this map crop.
-        if self.xy_noise_mode == 'uniform':
-            offset = (2 * torch.rand(2, generator=self.generator, dtype=torch.float64) - 1) * math.sqrt(3)
-        else:
-            offset = xy.new_tensor((self._normal(), self._normal()))
-        xy = xy + offset.to(xy) * self.xy_noise_std_m
+        if xy_offset_m is None:
+            if self.xy_noise_mode == 'uniform':
+                offset = 2 * torch.rand(2, generator=self.generator, dtype=torch.float64) - 1
+                xy_offset_m = offset.to(xy) * math.sqrt(3) * self.xy_noise_std_m
+            elif self.xy_noise_mode == 'gaussian':
+                xy_offset_m = xy.new_tensor((self._normal(), self._normal())) * self.xy_noise_std_m
+            else:
+                raise ValueError(f'Expected a sequence offset for XY noise mode {self.xy_noise_mode!r}')
+        xy = xy + xy_offset_m.to(xy)
         heading = float(prior.heading) + self._normal() * self.heading_noise_std
         agl = max(1e-3, float(prior.agl) * (1 + self._normal() * self.agl_relative_noise_std))
         roll, pitch = self.reference_tilt

@@ -24,15 +24,20 @@ class Attention(nn.Module):
 
     def forward(self, x: Tensor, pos=None, mask=None, context=None) -> Tensor:
         """Self attention, or cross attention when ``context`` provides K/V."""
-        context = x if context is None else context
         B, N, C = x.shape
-        M = context.shape[1]
-        q = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)[:, :, 0].transpose(1, 2)
-        kv = self.qkv(context).reshape(B, M, 3, self.num_heads, self.head_dim)
-        k, v = kv[:, :, 1].transpose(1, 2), kv[:, :, 2].transpose(1, 2)
+        if context is None:
+            q, k, v = self.qkv(x).chunk(3, dim=-1)
+        else:
+            # Keep packed checkpoint weights, but only project Q from x and K/V from context.
+            wq, wkv = self.qkv.weight.split((C, 2 * C))
+            bias = self.qkv.bias
+            bq, bkv = (None, None) if bias is None else bias.split((C, 2 * C))
+            q = F.linear(x, wq, bq)
+            k, v = F.linear(context, wkv, bkv).chunk(2, dim=-1)
+        q, k, v = (t.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2) for t in (q, k, v))
         q, k = self.q_norm(q), self.k_norm(k)
         if self.rope is not None and pos is not None:
-            q, k = self.rope(q, pos), self.rope(k, pos)
+            q, k = self.rope(q, pos, k)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
         return self.proj(out.transpose(1, 2).reshape(B, N, C))
 

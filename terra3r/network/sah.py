@@ -36,11 +36,12 @@ class SatelliteAlignmentHead(nn.Module):
         """Read alignment with one satellite_hw and optional alignment_init per batch item."""
         mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         batch = satellite_tokens.shape[0]
-        hw = torch.as_tensor(satellite_hw, device=satellite_tokens.device, dtype=torch.float32).reshape(batch, 2)
-        base = self.phi0.expand(batch, -1).clone()
-        base[:, 6:8] = hw.flip(-1) / 2.
         if alignment_init is not None:
             base = torch.as_tensor(alignment_init, device=satellite_tokens.device, dtype=torch.float32).reshape(batch, 8)
+        else:
+            hw = torch.as_tensor(satellite_hw, device=satellite_tokens.device, dtype=torch.float32).reshape(batch, 2)
+            base = self.phi0.expand(batch, -1).clone()
+            base[:, 6:8] = hw.flip(-1) / 2.
         view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
         raw = base + self.readout(self.norm(view)).float()
         return activate_phi(raw)
