@@ -1,317 +1,212 @@
-"""Full-window Terra3R streaming using the same solver step as offline inference."""
-if __name__ == '__main__':
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+"""Streaming in 8-frame chunks with 2-frame overlap and a fresh crop per chunk."""
+from __future__ import annotations
 
-from dataclasses import dataclass
+import argparse
+import csv
+from dataclasses import replace
+import json
 from itertools import islice
 import math
-from time import perf_counter
+from pathlib import Path
+import sys
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from terra3r.images import list_images, load_images
+from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
-from terra3r.network.sah import satellite_axes
-from eval.alignment import global_alignment, rebase_alignment
+from terra3r.network.sah import project_to_satellite, satellite_axes
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
+from terra3r.satellite.geotiff import GeoTIFFCropManager
+from train.terra3r_utils import predict
 
 
-def rotate_alignment(phi, rotation):
-    """Express an SAH projection in coordinates transformed by rotation."""
-    phi, gravity, x_axis, _ = satellite_axes(phi.float())
-    gravity = rotation @ gravity
-    x_axis = rotation @ x_axis
-    ex, ey = gravity.new_tensor((1., 0., 0.)), gravity.new_tensor((0., 1., 0.))
-    reference = torch.where(gravity[0].abs() < .9, ex, ey)
-    a = torch.nn.functional.normalize(reference - (reference * gravity).sum() * gravity, dim=-1)
-    b = torch.cross(gravity, a, dim=-1)
-    return torch.cat((gravity, torch.stack((x_axis @ a, x_axis @ b)), phi[5:]))
+def chunk_indices(count):
+    """Only complete chunks: 0–7, 6–13, 12–19, ..."""
+    for start in range(0, count - 7, 6):
+        yield list(range(start, start + 8))
 
 
-def refresh_due(previous_frames, new_frames, interval):
-    """Check once when an incoming batch crosses a frame-count boundary."""
-    return previous_frames // interval != (previous_frames + new_frames) // interval
+def crop_sample(images, crop, prior, patch_size):
+    device = images.device
+    translation = crop.global_to_pixels(prior.xy).tolist()
+    initial = images.new_tensor((0., 0., 1., 1., 0., math.log(256.), *translation))
+    mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
+    return {'rgb': images, 'satellite': crop.image.to(device),
+            'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
 
 
-@dataclass
-class TerraStreamingState:
-    anchor_ids: list
-    memory_ids: list
-    recent_ids: list
-    x0: dict
-    z: dict
-    pos: dict
-    satellite_features: torch.Tensor
-    satellite_gsd: torch.Tensor
-    satellite_origin_xy: torch.Tensor
-    satellite_hw: tuple
-    global_phi: torch.Tensor
-    canonical_origin: torch.Tensor
-    canonical_scale: torch.Tensor
-    anchor_pose: torch.Tensor
-    output_origin: torch.Tensor
-    output_scale: torch.Tensor
-    output_rotation: torch.Tensor
-    refresh_checks: list
-    alignment_state: torch.Tensor | None = None
-    refresh_count: int = 0
-    steps: int = 0
-    active_crop: object | None = None
-    last_output_crop: object | None = None
-    frames_since_crop: int = 0
-    crop_update_count: int = 0
+def predicted_prior(output, crop, index, previous, canonical_options=None):
+    """Recover XY, camera-right heading and surface-relative height without GT."""
+    canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **(canonical_options or {}))
+    phi, gravity, x_axis, y_axis = satellite_axes(output['geo_state']['phi'])
+    centers = canonical['cameras']
+    xy = crop.pixels_to_global(project_to_satellite(centers, phi).cpu())
+    if not torch.isfinite(xy).all():
+        raise ValueError('non-finite predicted camera locations; recursive localization stopped')
+    pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
+    right = pose[index, :3, 0]
+    right_pixel = torch.stack((right @ x_axis, right @ y_axis)).double().cpu()
+    right_world = crop.pixel_to_global[:2, :2] @ right_pixel
+    heading = (float(torch.atan2(right_world[1], right_world[0]))
+               if torch.isfinite(right_world).all() and right_world.norm() > 1e-8 else previous.heading)
+    height = ((centers[index] - canonical['points'][index]) * gravity).sum(-1) * phi[5].exp() * crop.gsd
+    valid = torch.isfinite(height) & (height > 1e-3)
+    agl = float(height[valid].median()) if valid.any() else previous.agl
+    return replace(previous, xy=xy[index].clone(), heading=heading, agl=agl), xy, canonical
 
 
 class TerraStreamingAlignment:
-    """Keep anchors and selected memory fixed while refining recent/new frames.
+    """Only a pose prior crosses windows; solver and alignment states restart."""
 
-    Input images and satellite crop must already be on the model device. The
-    controller keeps only held/recent states; callers archive decoded geometry.
-    Refresh updates held states while output geometry stays in the bootstrap gauge.
-    """
-    def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), anchors=6, recent=6, memory=16,
-                 memory_stride=16, bootstrap_calls=16, calls=8, enable_refresh=True,
-                 refresh_check=4, refresh_tau=.02, canonical_options=None,
-                 crop_manager=None, initial_crop=None, crop_policy=None,
-                 carry_alignment_state=True):
-        if anchors < 1 or recent < 1 or memory < 0 or memory_stride < 1 or refresh_check < 1:
-            raise ValueError('Invalid cached streaming window settings')
-        if initial_crop is not None:
-            satellite_image, satellite_gsd = initial_crop.image, initial_crop.gsd
-            satellite_origin_xy = initial_crop.pixels_to_global(
-                torch.zeros(2, device=initial_crop.image.device)).detach()
-        if crop_manager is not None and initial_crop is None:
-            raise ValueError('dynamic crop streaming requires an initialized SatelliteCrop')
-        self.model, self.satellite_image = model, satellite_image.detach().clone()
-        self.gsd = torch.as_tensor(satellite_gsd, device=satellite_image.device, dtype=torch.float32).expand(2).clone()
-        self.satellite_origin_xy = torch.as_tensor(satellite_origin_xy, device=satellite_image.device, dtype=torch.float64).clone()
-        self.anchors, self.recent_limit, self.memory_limit = anchors, recent, memory
-        self.memory_stride, self.bootstrap_calls, self.calls = memory_stride, bootstrap_calls, calls
-        self.enable_refresh, self.refresh_check, self.refresh_tau = enable_refresh, refresh_check, refresh_tau
-        self.canonical_options = canonical_options or {}
-        self.crop_manager, self.crop_policy = crop_manager, crop_policy
-        self.active_crop = initial_crop
-        self.carry_alignment_state = bool(carry_alignment_state)
-        self.state = None
-        self.last_id = None
+    def __init__(self, model, manager, prior, *, calls=16,
+                 canonical_options=None, seed=42, xy_noise_std_m=0.,
+                 heading_noise_std_deg=0., agl_relative_noise_std=0., infer=None):
+        if calls < 1:
+            raise ValueError('calls must be positive')
+        self.model, self.manager, self.prior = model, manager, prior
+        self.calls = calls
+        self.options = canonical_options or {}
+        self.initializer = PriorAssistedInitializer(manager, seed=seed, xy_noise_std_m=xy_noise_std_m,
+                            heading_noise_std_deg=heading_noise_std_deg, agl_relative_noise_std=agl_relative_noise_std)
+        self.infer = infer or predict
+        self.trajectory = {}
+        self.windows = 0
 
     @torch.inference_mode()
-    def _encode_active_crop(self):
-        enc = self.model.satellite_encoder
-        return enc.backbone((self.satellite_image[None] - enc._mean) / enc._std).detach()
-
-    def _active_satellite_mask(self, grid_size):
-        crop = self.active_crop
-        count = grid_size[0] * grid_size[1]
-        if crop is None:
-            patch = torch.ones(count, dtype=torch.bool, device=self.satellite_image.device)
+    def process(self, images, frame_ids):
+        frame_ids = list(frame_ids)
+        if len(images) != 8 or len(frame_ids) != 8 or len(set(frame_ids)) != 8:
+            raise ValueError('each chunk requires exactly 8 images and 8 distinct frame IDs')
+        if self.windows and frame_ids[:2] != self.overlap_ids:
+            raise ValueError('each chunk must overlap the previous chunk by its last 2 frames')
+        if self.windows == 0:
+            initial = self.initializer.initialize(self.prior, images.shape[-2:])
+            candidate, prior = initial.crop, initial.noisy_prior
         else:
-            patch = F.max_pool2d(crop.valid_mask.float()[None, None], kernel_size=self.model.patch_size,
-                                 stride=self.model.patch_size)[0, 0].bool().reshape(-1)
-        return torch.cat((torch.ones(1, dtype=torch.bool, device=patch.device), patch)).unsqueeze(0)
+            prior = self.prior
+            pose = torch.eye(4, dtype=torch.float64)
+            pose[:3, :3] = self.initializer._rotation(prior.heading, 0., 0., device=pose.device, dtype=pose.dtype)
+            pose[:2, 3], pose[2, 3] = prior.xy, prior.agl
+            candidate = self.manager.crop_from_pose(pose, prior.intrinsics, images.shape[-2:], heading_rad=prior.heading)
+        if candidate is None or not candidate.valid_mask.any():
+            raise ValueError('chunk crop is entirely outside the DOP')
+        sample = crop_sample(images, candidate, prior, self.model.patch_size)
+        output = self.infer(self.model, sample, self.calls)
+        next_prior, xy, canonical = predicted_prior(output, candidate, 6, prior, self.options)
+        errors = [(xy[i] - self.trajectory[frame]).norm().item()
+                  for i, frame in enumerate(frame_ids) if frame in self.trajectory]
+        for frame, position in zip(frame_ids, xy):
+            self.trajectory[frame] = position.clone()
+        self.prior = next_prior
+        self.overlap_ids = frame_ids[-2:]
+        self.next_frame = frame_ids[6]
+        self.windows += 1
+        record = {'window': self.windows - 1, 'frame_ids': list(frame_ids),
+                  'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
+                  'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl},
+                  'crop_id': candidate.crop_id, 'crop_hw': list(candidate.hw),
+                  'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
+                  'alignment_init': sample['alignment_init'].cpu().tolist(),
+                  'phi': output['geo_state']['phi'].float().cpu().tolist(), 'camera_xy_m': xy.tolist(),
+                  'overlap_error_m': errors,
+                  'next_prior': {'frame_id': self.next_frame, 'xy': next_prior.xy.tolist(),
+                                 'heading_rad': next_prior.heading, 'agl_m': next_prior.agl}}
+        return {'record': record, 'output': output, 'canonical': canonical, 'crop': candidate}
 
-    @staticmethod
-    def _track_heading(camera_xy, fallback):
-        finite = camera_xy[torch.isfinite(camera_xy).all(-1)]
-        if len(finite) < 2:
-            return float(fallback)
-        delta = finite[-1] - finite[-2]
-        if float(delta.norm()) < 1e-6:
-            return float(fallback)
-        return float(torch.atan2(delta[1], delta[0]))
-
-    @torch.inference_mode()
-    def _maybe_update_crop(self, output, new_frames):
-        """Schedule the following window's crop from this window's prediction."""
-        state, manager, policy = self.state, self.crop_manager, self.crop_policy
-        crop = state.active_crop
-        if manager is None or policy is None or crop is None:
-            return None
-        aligned = global_alignment(output, state.output_origin, state.output_scale,
-                                   state.global_phi, crop=crop)
-        points = aligned['points_xy_m'][-new_frames:].reshape(-1, 2)
-        cameras = aligned['camera_xy_m'][-new_frames:]
-        finite = points[torch.isfinite(points).all(-1)]
-        coverage = float(crop.contains_global(finite).float().mean()) if len(finite) else 0.
-        heading = self._track_heading(cameras, crop.heading_rad)
-        heading_delta = math.atan2(math.sin(heading - crop.heading_rad), math.cos(heading - crop.heading_rad))
-        frames = state.frames_since_crop + new_frames
-        if not policy.should_update(frames, coverage, heading_delta):
-            state.frames_since_crop = frames
-            return {'updated': False, 'coverage': coverage, 'heading_rad': heading}
-        if not len(finite):
-            state.frames_since_crop = frames
-            return {'updated': False, 'coverage': coverage, 'heading_rad': heading, 'reason': 'no_finite_points'}
-        next_crop = manager.crop_from_points(finite, heading)
-        # Satellite tokens are crop-coordinate dependent. Re-encode them while
-        # preserving the recurrent UAV states; no satellite hidden state exists.
-        self.satellite_image = next_crop.image.detach().clone()
-        state.satellite_features = self._encode_active_crop()
-        state.satellite_gsd = torch.as_tensor(next_crop.gsd, device=self.satellite_image.device).expand(2)
-        state.satellite_origin_xy = next_crop.pixels_to_global(
-            torch.zeros(2, device=self.satellite_image.device)).detach()
-        state.satellite_hw = next_crop.hw
-        state.last_output_crop, state.active_crop = crop, next_crop
-        if self.carry_alignment_state and state.alignment_state is not None:
-            state.alignment_state = rebase_alignment(state.alignment_state, crop, next_crop).detach()
-            state.global_phi = rotate_alignment(state.alignment_state, state.output_rotation).detach()
-        self.active_crop = next_crop
-        state.frames_since_crop, state.crop_update_count = 0, state.crop_update_count + 1
-        return {'updated': True, 'coverage': coverage, 'heading_rad': heading,
-                'crop_id': next_crop.crop_id, 'crop_hw': next_crop.hw}
-
-    def _encode(self, images, reference=False):
-        n, _, height, width = images.shape
-        features = self.model.encode_images(images)
-        tokens = self.model.view_tokens(n if reference else n + 1)
-        if not reference:
-            tokens = tokens[1:]
-        return torch.cat((tokens, features), dim=1).float(), self.model.rope_positions(n, height, width, images.device)
-
-    @torch.inference_mode()
-    def bootstrap(self, images):
-        if self.state is not None or len(images) != self.anchors:
-            raise ValueError('Bootstrap requires one new session and exactly anchors frames')
-        self.hw = tuple(images.shape[-2:])
-        x0, pos = self._encode(images, reference=True)
-        features = self._encode_active_crop()
-        satellite = self.model.encode_satellite(self.satellite_image[None], features=features)
-        z, geo = self.model.solve(x0, pos, satellite, calls=self.bootstrap_calls,
-                                  satellite_mask=self._active_satellite_mask(satellite['grid_size']))
-        output = self.model.decode(z, *self.hw, pos)
-        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
-        if not bool(canonical['scale_valid']) or not bool(torch.isfinite(canonical['scale'])):
-            raise ValueError('Bootstrap anchor geometry has an invalid canonical scale')
-        pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0][0].clone()
-        if not bool(torch.isfinite(pose).all()):
-            raise ValueError('Bootstrap anchor pose is not finite')
-        ids = list(range(self.anchors))
-        self.state = TerraStreamingState(
-            ids, [], [], {i: x0[i].detach().clone() for i in ids}, {i: z[i].detach().clone() for i in ids},
-            {i: pos[i].detach().clone() for i in ids}, features.detach(),
-            self.gsd, self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]),
-            geo['phi'].detach(), canonical['origin'].detach(),
-            canonical['scale'].detach(), pose.detach(), canonical['origin'].detach(),
-            canonical['scale'].detach(), torch.eye(3, device=pose.device, dtype=pose.dtype), [],
-            alignment_state=geo['phi'].detach(),
-            active_crop=self.active_crop, last_output_crop=self.active_crop)
-        self.last_id = ids[-1]
-        return {'frame_ids': ids, 'output': output, 'state': self.state, 'refresh': False}
-
-    @torch.inference_mode()
-    def add_frames(self, images):
-        if self.state is None:
-            raise ValueError('Call bootstrap first')
-        if not 1 <= len(images) <= 3 or tuple(images.shape[-2:]) != self.hw:
-            raise ValueError('Add one to three frames with the bootstrap image size')
-        state, model = self.state, self.model
-        if images.device.type == 'cuda':
-            torch.cuda.synchronize(images.device)
-        start = perf_counter()
-        x0_new, pos_new = self._encode(images)
-        new_ids = list(range(self.last_id + 1, self.last_id + len(images) + 1))
-        held = state.anchor_ids + state.memory_ids
-        active = state.recent_ids + new_ids
-        ids = held + active
-        previous = held + state.recent_ids
-        x = torch.cat((torch.stack([state.x0[i] for i in previous]), x0_new), dim=0)
-        z = torch.cat((torch.stack([state.z[i] for i in previous]), x0_new), dim=0)
-        pos = torch.cat((torch.stack([state.pos[i] for i in previous]), pos_new), dim=0)
-        count = len(held)
-        refresh = False
-        next_step = state.steps + 1
-        residual = None
-        check_start = perf_counter()
-        previous_frames = self.last_id + 1 - self.anchors
-        checked = self.enable_refresh and refresh_due(previous_frames, len(images), self.refresh_check)
-        if checked:
-            frame = model.block._frame(z, x, pos)
-            candidate = model.block.global_attn(frame.reshape(1, -1, frame.shape[-1]), model.block.g_global)
-            candidate = model.block._rescale(candidate).reshape_as(z)
-            residual = float((candidate[:count] - z[:count]).float().norm() /
-                             z[:count].float().norm().clamp_min(1e-12))
-            refresh = residual > self.refresh_tau
-        check_ms = (perf_counter() - check_start) * 1000
-        anchor_translation_change = anchor_rotation_change = anchor_scale_ratio = sah_change = None
-        old_phi = state.global_phi.clone()
-        # Full-window solve is intentionally used for every update.  The old
-        # frozen-K/V path applied a different operator from offline training.
-        satellite = model.encode_satellite(self.satellite_image[None], features=state.satellite_features)
-        z, geo = model.solve(x, pos, satellite, calls=self.calls, initial_z=z,
-                             satellite_mask=self._active_satellite_mask(satellite['grid_size']))
-        if refresh:
-            anchor_output = model.decode(z[:1], *self.hw, pos[:1])
-            current_pose = pose_enc_to_extri_intri(anchor_output['pose_enc'].float())[0][0]
-            canonical = canonicalize_geometry(anchor_output['world_points'], anchor_output['pose_enc'],
-                                               **self.canonical_options)
-            if (not bool(canonical['scale_valid']) or not bool(torch.isfinite(canonical['scale'])) or
-                    not bool(torch.isfinite(current_pose).all())):
-                raise ValueError('Refresh anchor geometry or pose is invalid; cannot align the output gauge')
-            previous_rotation = state.output_rotation.T @ state.anchor_pose[:3, :3]
-            anchor_translation_change = float((canonical['origin'] - state.output_origin).norm())
-            relative_rotation = current_pose[:3, :3] @ previous_rotation.T
-            cosine = ((torch.trace(relative_rotation) - 1) / 2).clamp(-1, 1)
-            anchor_rotation_change = float(torch.rad2deg(torch.acos(cosine)))
-            anchor_scale_ratio = float(canonical['scale'] / state.output_scale)
-            state.output_origin = canonical['origin'].detach()
-            state.output_scale = canonical['scale'].detach()
-            state.output_rotation = (state.anchor_pose[:3, :3] @ current_pose[:3, :3].T).detach()
-            state.refresh_count += 1
-        phi = geo['phi']
-        state.alignment_state = phi.detach()
-        for j, frame_id in enumerate(new_ids):
-            state.x0[frame_id], state.pos[frame_id] = x0_new[j].detach(), pos_new[j].detach()
-        self.last_id = new_ids[-1]
-        state.steps = next_step
-        for i, frame_id in enumerate(ids):
-            state.z[frame_id] = z[i].detach().clone()
-        state.global_phi = rotate_alignment(phi, state.output_rotation).detach()
-        if refresh:
-            sah_change = float((state.global_phi - old_phi).norm())
-        output = model.decode(z, *self.hw, pos)
-        crop_update = self._maybe_update_crop(output, len(new_ids))
-        state.recent_ids.extend(new_ids)
-        while len(state.recent_ids) > self.recent_limit:
-            old = state.recent_ids.pop(0)
-            if old % self.memory_stride == 0 and self.memory_limit:
-                state.memory_ids.append(old)
-                removed = state.memory_ids.pop(0) if len(state.memory_ids) > self.memory_limit else None
-            else:
-                removed = old
-            if removed is not None:
-                for store in (state.x0, state.z, state.pos):
-                    del store[removed]
-        if images.device.type == 'cuda':
-            torch.cuda.synchronize(images.device)
-        latency_ms = (perf_counter() - start) * 1000
-        check = {'frame_id': new_ids[-1], 'residual': residual, 'threshold': self.refresh_tau,
-                 'refresh': refresh, 'check_ms': check_ms, 'latency_ms': latency_ms,
-                 'anchor_translation_change': anchor_translation_change,
-                 'anchor_rotation_change_deg': anchor_rotation_change,
-                 'anchor_scale_ratio': anchor_scale_ratio, 'sah_change': sah_change,
-                 'streaming_mode': 'full_window'}
-        if checked:
-            state.refresh_checks.append(check)
-        return {'frame_ids': ids, 'output': output, 'state': state, 'refresh': refresh,
-                'refresh_check': check if checked else None,
-                'latency_ms': latency_ms, 'new_frames': len(new_ids),
-                'crop_update': crop_update, 'crop_for_output': state.last_output_crop}
-
-    def sequence(self, images, new_frames=3):
-        """Consume an iterable lazily, solving anchors and then one to three frames."""
-        if new_frames not in (1, 2, 3):
-            raise ValueError('new_frames must be 1, 2 or 3')
+    def sequence(self, images):
+        """Read 8 frames initially, then 6 new frames for each subsequent chunk."""
         frames = iter(images)
-        first = list(islice(frames, self.anchors))
-        if len(first) != self.anchors:
-            raise ValueError('A sequence needs at least anchors frames')
-        yield self.bootstrap(torch.stack(first))
-        while batch := list(islice(frames, new_frames)):
-            yield self.add_frames(torch.stack(batch))
+        chunk = list(islice(frames, 8))
+        if len(chunk) < 8:
+            raise ValueError('streaming requires at least 8 frames')
+        start = 0
+        while len(chunk) == 8:
+            yield self.process(torch.stack(chunk), range(start, start + 8))
+            chunk = chunk[-2:] + list(islice(frames, 6))
+            start += 6
 
 
-if __name__ == '__main__' and '--history' in sys.argv:
-    from eval.incremental import animation_cli
-    animation_cli('Streaming')
-    sys.exit()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--images', required=True)
+    parser.add_argument('--dop', required=True)
+    parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, agl, K, image_hw (source RGB dimensions)')
+    parser.add_argument('--checkpoint', required=True)
+    parser.add_argument('--out', required=True)
+    parser.add_argument('--calls', type=int, default=16)
+    parser.add_argument('--image-size', type=int, nargs=2, default=(252, 448))
+    parser.add_argument('--stride', type=int, default=1)
+    parser.add_argument('--crop-max-side', type=int, default=1036)
+    parser.add_argument('--gsd', type=float)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--xy-noise-std-m', type=float, default=0.)
+    parser.add_argument('--heading-noise-std-deg', type=float, default=0.)
+    parser.add_argument('--agl-relative-noise-std', type=float, default=0.)
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    args = parser.parse_args()
+    if args.stride < 1 or any(n < 14 or n % 14 for n in args.image_size):
+        parser.error('stride must be positive; image dimensions must be multiples of 14')
+    paths = list_images(args.images, stride=args.stride)
+    indices = list(chunk_indices(len(paths)))
+    if not indices:
+        parser.error('streaming requires at least 8 frames')
+    unused = len(paths) - indices[-1][-1] - 1
+    if unused:
+        print(f'Skipping {unused} trailing frames: each chunk requires 8 frames with overlap 2')
+    data = json.loads(Path(args.prior).read_text())
+    K = torch.tensor(data['K'], dtype=torch.float64)
+    sy, sx = (new / old for new, old in zip(args.image_size, data['image_hw']))
+    K[0] *= sx; K[1] *= sy
+    K[0, 2] += (sx - 1) * .5; K[1, 2] += (sy - 1) * .5
+    prior = InitialPosePrior(torch.tensor(data['xy'], dtype=torch.float64), float(data['heading_rad']),
+                             0., 0., float(data['agl']), K)
+    if not torch.isfinite(prior.xy).all() or not math.isfinite(prior.heading) or not math.isfinite(prior.agl) or prior.agl <= 0:
+        parser.error('prior must contain finite XY, heading and positive AGL')
+    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    config = checkpoint.get('args', {})
+    model_config = dict(config.get('model', {}))
+    model_config.pop('matching_head', None)
+    model = Terra3RNetwork(**model_config)
+    # Older checkpoints may still contain the removed matching head.
+    state = {key: value for key, value in checkpoint['model'].items()
+             if not key.startswith('matching_head.')}
+    model.load_state_dict(state, strict=True)
+    model = model.to(args.device).eval()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError('output directory must be empty')
+    (out / 'geometry').mkdir()
+    with GeoTIFFCropManager(args.dop, max_side=args.crop_max_side, output_gsd=args.gsd) as manager:
+        runner = TerraStreamingAlignment(model, manager, prior,
+                    calls=args.calls, canonical_options=config.get('canonical_options', {}), seed=args.seed,
+                    xy_noise_std_m=args.xy_noise_std_m, heading_noise_std_deg=args.heading_noise_std_deg,
+                    agl_relative_noise_std=args.agl_relative_noise_std)
+        with (out / 'windows.jsonl').open('w') as log:
+            for ids in indices:
+                images = load_images([paths[i] for i in ids], tuple(args.image_size)).to(args.device)
+                result = runner.process(images, ids)
+                log.write(json.dumps(result['record'], allow_nan=False) + '\n'); log.flush()
+                crop, canonical = result['crop'], result['canonical']
+                phi, gravity, _, _ = satellite_axes(result['output']['geo_state']['phi'])
+                pixels = project_to_satellite(canonical['points'], phi).cpu()
+                xy = crop.pixels_to_global(pixels)
+                z = (canonical['points'] * gravity).sum(-1).cpu().double() * float(phi[5].exp()) * crop.gsd
+                # Z is relative to this window's first predicted camera, not absolute altitude.
+                for i, frame in enumerate(ids):
+                    np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
+                        xy_m=xy[i].numpy(), z_relative_m=z[i].numpy(),
+                        rgb=images[i].permute(1, 2, 0).cpu().numpy(), window=result['record']['window'])
+                print(f"chunk {runner.windows}: frames {ids[0]}–{ids[-1]}, crop={crop.crop_id}")
+        with (out / 'trajectory.csv').open('w', newline='') as handle:
+            writer = csv.writer(handle); writer.writerow(['frame_id', 'image', 'x_m', 'y_m'])
+            for frame, xy in sorted(runner.trajectory.items()):
+                writer.writerow([frame, Path(paths[frame]).name, *xy.tolist()])
+
+
+if __name__ == '__main__':
+    main()

@@ -55,7 +55,7 @@ class TerraDataset(Dataset):
                  satellite_resize_range=(1., 1.), frame_sampling=None,
                  full_dop_cache_size=2, xy_noise_std_m=10., heading_noise_std_deg=10.,
                  agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
-                 crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.)):
+                 crop_seed=None, ground_z=0., reference_tilt_deg=(0., 0.), xy_noise_mode='gaussian'):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
@@ -65,6 +65,7 @@ class TerraDataset(Dataset):
         self.crop_max_side = int(crop_max_side)
         self.full_dop_cache_size = int(full_dop_cache_size)
         self.xy_noise_std_m = float(xy_noise_std_m)
+        self.xy_noise_mode = xy_noise_mode
         self.heading_noise_std_deg = float(heading_noise_std_deg)
         self.agl_relative_noise_std = float(agl_relative_noise_std)
         self.crop_expansion_ratio = float(crop_expansion_ratio)
@@ -113,7 +114,7 @@ class TerraDataset(Dataset):
         sample_index = index[0] if isinstance(index, tuple) else index
         sample_seed = int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None else self.crop_seed + int(sample_index)
         initializer = PriorAssistedInitializer(
-            manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m,
+            manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m, xy_noise_mode=self.xy_noise_mode,
             heading_noise_std_deg=self.heading_noise_std_deg,
             agl_relative_noise_std=self.agl_relative_noise_std, ground_z=self.ground_z,
             reference_tilt=self.reference_tilt)

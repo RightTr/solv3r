@@ -311,6 +311,7 @@ def make_args(default_config=None):
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
     args.frame_sampling = config.get('frame_sampling')
+    args.satellite_crop = config.get('satellite_crop', {})
     args.rdd = config.get('rdd')
     if args.backprop_mode == 'rdd' and args.rdd is None:
         parser.error('--backprop-mode rdd requires an rdd configuration')

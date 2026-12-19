@@ -4,25 +4,6 @@ from terra3r.network.cameras import pose_enc_to_extri_intri
 from terra3r.network.sah import project_to_satellite, pixels_to_world_xy, satellite_axes
 
 
-def rebase_alignment(phi, old_crop, new_crop):
-    """Express a crop-pixel SAH state in a newly rotated crop's pixels."""
-    output_dtype = phi.dtype
-    phi, gravity, x_axis, y_axis = (value.double() for value in satellite_axes(phi))
-    old_to_global, global_to_new = old_crop.pixel_to_global.double(), new_crop.global_to_pixel.double()
-    affine = global_to_new[:2, :2] @ old_to_global[:2, :2]
-    offset = global_to_new[:2, :2] @ old_to_global[:2, 2] + global_to_new[:2, 2]
-    x_new = affine[0, 0] * x_axis + affine[0, 1] * y_axis
-    scale = phi[5].exp() * x_new.norm().clamp_min(1e-8)
-    x_new = torch.nn.functional.normalize(x_new, dim=-1)
-    ex, ey = gravity.new_tensor((1., 0., 0.)), gravity.new_tensor((0., 1., 0.))
-    reference = ex if abs(float(gravity[0])) < .9 else ey
-    a = torch.nn.functional.normalize(reference - (reference * gravity).sum() * gravity, dim=-1)
-    b = torch.linalg.cross(gravity, a)
-    yaw = torch.stack((x_new @ a, x_new @ b))
-    translation = affine @ phi[6:8] + offset
-    return torch.cat((gravity, torch.nn.functional.normalize(yaw, dim=-1), scale.log()[None], translation)).to(output_dtype)
-
-
 def global_alignment(output, origin, scale, phi, gsd=None, satellite_origin=None, crop=None):
     """Project canonical geometry through either a legacy north-up or rotated crop.
 

@@ -56,5 +56,9 @@
   },
   "canonical": {
     "min_scale": 0.0001
+  },
+  "satellite_crop": {
+    "xy_noise_std_m": 20.0,
+    "xy_noise_mode": "uniform"
   }
 }

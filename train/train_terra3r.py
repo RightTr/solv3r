@@ -55,7 +55,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                                          'trainable': 'frozen_solver_trainable_satellite_and_geometry_heads'}, indent=2))
     dist.barrier()
     split = json.loads(Path(args.split).read_text())
-    crop_options = config.get('satellite_crop', {})
+    crop_options = args.satellite_crop
     use_satellite_ablation = config['validation'].get('satellite_ablation', False)
     if use_satellite_ablation and len({Path(path).parent.name for path in split['val']}) < 2:
         raise ValueError('Wrong-satellite validation requires at least two validation scenes')

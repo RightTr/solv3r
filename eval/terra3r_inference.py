@@ -1,6 +1,6 @@
-"""Compare Terra3R offline, incremental and streaming satellite alignment.
+"""Compare Terra3R offline and incremental alignment using a fixed satellite crop.
 
-Example: python eval/terra3r_inference.py --mode incremental streaming --images frames/
+Example: python eval/terra3r_inference.py --mode incremental --images frames/
     --satellite crop.png --gsd 0.2 --checkpoint best.pt --out output/
 The 2D trajectory plot is always saved; --html also exports a 3D viewer.
 GSD is the original crop's metres per pixel; an optional origin gives absolute coordinates.
@@ -31,7 +31,6 @@ from terra3r.network import Terra3RNetwork  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
 from terra3r.network.sah import project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
 from eval.offline import TerraOfflineAlignment  # noqa: E402
-from eval.streaming import TerraStreamingAlignment  # noqa: E402
 
 
 def satellite_image(path, patch_size):
@@ -133,16 +132,6 @@ ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', da
 
 
 
-def archived_cameras(archive, state, device):
-    positions = []
-    for file in sorted(archive.glob('*.npz')):
-        with np.load(file) as data:
-            positions.append(data['pose'][:3, 3].copy())
-    pixels = project_to_satellite(torch.as_tensor(np.stack(positions), device=device), state.global_phi)
-    xy = pixels_to_world_xy(pixels, state.satellite_origin_xy, state.satellite_gsd)
-    return {'frames': len(positions), 'cameras': xy.float().cpu().tolist()}
-
-
 def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out, device):
     archive = out / 'geometry'
     archive.mkdir(parents=True, exist_ok=True)
@@ -174,38 +163,6 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
             indices = list(range(start, start + len(images)))
             output = {key: value[indices] for key, value in result['output'].items()}
             archive_window(archive, indices, output, images, solver.state)
-    else:
-        if device.type == 'cuda':
-            torch.cuda.reset_peak_memory_stats(device)
-        solver = TerraStreamingAlignment(
-            model, satellite.to(device), gsd, origin, anchors=args.anchors, recent=args.recent, memory=args.memory,
-            memory_stride=args.memory_stride, bootstrap_calls=args.bootstrap_calls, calls=args.calls,
-            enable_refresh=args.enable_refresh, refresh_check=args.refresh_check, refresh_tau=args.refresh_tau,
-            canonical_options=options)
-        first = load_images(paths[:args.anchors], size).to(device)
-        result = solver.bootstrap(first)
-        archive_window(archive, result['frame_ids'], result['output'], first, solver.state)
-        if args.animate:
-            history.append(archived_cameras(archive, solver.state, device))
-        timings, new_count = [], 0
-        for start in range(args.anchors, len(paths), args.new_frames):
-            images = load_images(paths[start:start + args.new_frames], size).to(device)
-            result = solver.add_frames(images)
-            timings.append(result['latency_ms'])
-            new_count += result['new_frames']
-            ids = result['frame_ids']
-            window = load_images([paths[i] for i in ids], size).to(device)
-            archive_window(archive, ids, result['output'], window, solver.state)
-            if args.animate:
-                history.append(archived_cameras(archive, solver.state, device))
-        (out / 'cache_metrics.json').write_text(json.dumps({
-            'refresh_count': solver.state.refresh_count,
-            'refresh_checks': solver.state.refresh_checks,
-            'held_frames': len(solver.state.anchor_ids) + len(solver.state.memory_ids),
-            'active_frames': len(solver.state.recent_ids),
-            'latency_ms_per_frame': float(sum(timings) / new_count) if new_count else None,
-            'peak_gpu_memory_gb': torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == 'cuda' else None,
-        }, indent=2) + '\n')
     names = [os.path.basename(path) for path in paths]
     exported = export_result(out, satellite, solver.state, names, f'Terra3R {mode}', args.html)
     if history:
@@ -265,7 +222,7 @@ def plot_results(results, satellite, bounds, ground_truth, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', nargs='+', choices=('offline', 'incremental', 'streaming'), default=['offline'])
+    parser.add_argument('--mode', nargs='+', choices=('offline', 'incremental'), default=['offline'])
     parser.add_argument('--images', required=True, help='UAV image directory or video')
     parser.add_argument('--satellite', required=True, help='correct fixed satellite crop image')
     parser.add_argument('--wrong-dop', help='optional wrong satellite crop for ablation')
@@ -280,23 +237,12 @@ def main():
     parser.add_argument('--gt-stride', type=int, help='GT frame interval (defaults to --stride)')
     parser.add_argument('--out', required=True)
     parser.add_argument('--html', action='store_true', help='also export 3D HTML and PLY')
-    parser.add_argument('--animate', action='store_true', help='also render incremental/streaming trajectory GIFs')
+    parser.add_argument('--animate', action='store_true', help='also render incremental trajectory GIFs')
     parser.add_argument('--device', default='cuda:0' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--stride', type=int, default=1)
     parser.add_argument('--max-frames', type=int)
     parser.add_argument('--bootstrap-calls', type=int, default=16)
     parser.add_argument('--calls', type=int, default=8)
-    parser.add_argument('--anchors', type=int, default=6)
-    parser.add_argument('--recent', type=int, default=6)
-    parser.add_argument('--memory', type=int, default=16)
-    parser.add_argument('--memory-stride', type=int, default=16)
-    parser.add_argument('--new-frames', type=int, choices=(1, 2, 3), default=3)
-    refresh_group = parser.add_mutually_exclusive_group()
-    refresh_group.add_argument('--enable-refresh', dest='enable_refresh', action='store_true')
-    refresh_group.add_argument('--no-refresh', dest='enable_refresh', action='store_false')
-    parser.set_defaults(enable_refresh=True)
-    parser.add_argument('--refresh-check', type=int, default=4)
-    parser.add_argument('--refresh-tau', type=float, default=.02)
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride
@@ -342,9 +288,7 @@ def main():
         conditions['shuffled'] = patches[perm].reshape(rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape_as(correct)
     paths = list_images(args.images, args.stride, args.max_frames)
     if len(paths) < 6 and 'incremental' in args.mode:
-        parser.error('incremental and streaming require at least six UAV frames')
-    if 'streaming' in args.mode and len(paths) < args.anchors:
-        parser.error('cached streaming requires at least --anchors frames')
+        parser.error('incremental requires at least six UAV frames')
     ground_truth = None
     if args.gt_csv:
         with open(args.gt_csv, newline='') as file:

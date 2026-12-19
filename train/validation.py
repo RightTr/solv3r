@@ -72,6 +72,12 @@ def alignment_metrics(pred, sample, canonical_options=None):
         initial = activate_phi(torch.as_tensor(initial, device=canonical['cameras'].device, dtype=torch.float32))
         initial_pixels = project_to_satellite(canonical['cameras'], initial)
         initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
+        if torch.isfinite(torch.stack((initial_pixels[0], predicted[0], truth[0]))).all():
+            prior_error = float((initial_pixels[0] - truth[0]).norm() * sample['satellite_gsd'])
+            refined_error = float((predicted[0] - truth[0]).norm() * sample['satellite_gsd'])
+            initial_metrics.update(initial_first_camera_xy_error_m=prior_error,
+                                   refined_first_camera_xy_error_m=refined_error,
+                                   first_camera_xy_improvement_m=prior_error - refined_error)
         if initial_mask.any():
             initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
             initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])

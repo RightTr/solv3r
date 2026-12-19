@@ -10,12 +10,12 @@ entry points have been removed. Its browser viewer remains in `terra3r/viewer`.
   bidirectional cross attention, geometry heads, SAH and satellite height head.
 - `terra3r/loss`: relative geometry, satellite alignment and relative height.
 - `terra3r/satellite`: rotated metric crops, noisy first-frame initialization,
-  GeoTIFF window reading and crop update policies.
+  GeoTIFF window reading.
 - `terra3r/images.py`: image/video loading and resizing.
 - `terra3r/export.py`: NPZ, PLY and simple HTML exports.
 - `terra3r/viewer`: packed HTML viewer, point/camera controls and animation assets.
 - `train`: Terra3R training and validation.
-- `eval`: offline, incremental, streaming and recursive satellite-crop inference.
+- `eval`: offline, incremental and chunk-based streaming inference.
 
 ## Install
 
@@ -43,6 +43,17 @@ no explicit matching head/loss. Full backpropagation and RDD are supported.
 The finetune configuration retains its variable frame counts and additional
 camera XY / point-3D alignment supervision.
 
+Training map crops now use one uniform XY offset shared across the whole UAV
+window, inspired by MoM's shared tile offset (Appendix B.2):
+https://arxiv.org/html/2612.28885v1 . Each axis has standard deviation 20 m
+(uniform bounds approximately ±34.6 m). The actual DOP crop moves, and all pixel
+and height labels are rebuilt from its affine. The noisy prior is mapped into
+that crop for SAH initialization; no additional hidden XY noise is added to the
+readout. This does not implement MoM's temporal OU walk: each training window
+has one shared tile, rather than one tile per frame. Default standalone
+initialization retains Gaussian noise. Validation uses the same crop settings
+with a fixed seed, and reports first-camera XY error before/after correction.
+
 ## Fixed satellite crop inference
 
 ```bash
@@ -52,14 +63,14 @@ python eval/terra3r_inference.py --mode offline \
 ```
 
 This exports trajectory diagnostics and, with `--html`, a point-cloud HTML
-viewer and PLY. Incremental and streaming modes are also supported. The separate
+viewer and PLY. Incremental mode is also supported; streaming has its own entry point below. The separate
 packed viewer remains available through `terra3r.viewer.page.write_html` and
 `terra3r.viewer.pack`.
 
-## Recursive satellite crops
+## Chunk-based streaming
 
 ```bash
-python eval/recursive_crop.py \
+python eval/streaming.py \
   --images /data/frames --dop /data/map.tif \
   --prior /data/first_prior.json --checkpoint /data/best.pt \
   --out outputs/recursive
@@ -70,15 +81,18 @@ source `image_hw`. XY uses the DOP's projected metric CRS; heading is the camera
 right-axis angle from projected +X; AGL is in metres. The DOP must contain three
 uint8 RGB bands. Intrinsics are scaled with the image resize.
 
-Defaults are 8 frames per window, 2 overlapping frames and 16 calls. Only the
-first window adds prior noise. Later windows use predicted XY, camera heading
+Every chunk contains exactly 8 frames, overlaps the previous chunk by 2 frames,
+and extracts a fresh DOP crop. Frame ranges are 0–7, 6–13, 12–19, etc. Solver
+calls default to 16. A trailing incomplete chunk is skipped. The first window
+uses the input prior without adding noise. Later windows use predicted XY, camera heading
 and camera-to-surface height. UAV/satellite solver states restart per window.
-For an already noisy deployment prior, set all three noise arguments to zero:
-`--xy-noise-std-m 0 --heading-noise-std-deg 0 --agl-relative-noise-std 0`.
+All three inference noise arguments default to zero; nonzero values are only
+needed for explicit noise robustness experiments. Training retains crop noise.
 
 Outputs are `trajectory.csv`, `windows.jsonl` and per-frame geometry archives.
 Geometry Z is relative to the window's first camera, not absolute altitude.
-Wholly off-map subsequent crops reuse the previous crop. Real trained-weight
+A wholly off-map crop stops the run; old crops are not reused. Fixed/adaptive
+crop policies, anchor/memory caches and refresh logic have been removed. Real trained-weight
 localization accuracy has not yet been validated in this workspace.
 
 ## Attribution

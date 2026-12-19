@@ -108,5 +108,9 @@
       16
     ],
     "grad_calls": 1
+  },
+  "satellite_crop": {
+    "xy_noise_std_m": 20.0,
+    "xy_noise_mode": "uniform"
   }
 }
