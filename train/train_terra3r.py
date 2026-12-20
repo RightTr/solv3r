@@ -102,7 +102,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         del state
     step_module = (training_step_factory(model, criterion, config) if training_step_factory
                    else TrainingStep(model, criterion, rdd=args.rdd, backprop_mode=args.backprop_mode,
-                                     rollout_stages=args.rollout_stages, seed=args.seed))
+                                     rollout_stages=args.rollout_stages, seed=args.seed,
+                                     solver_cache_gib=args.solver_cache_gib))
     training_step = step_module
     if world_size > 1:
         training_step = DistributedDataParallel(step_module, device_ids=[local_rank], broadcast_buffers=False,
@@ -135,11 +136,14 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                     desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
     for step in progress:
+        if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
+            torch.cuda.reset_peak_memory_stats(device)
         if training_step_factory is None:
             step_module.step = step
         optimizer.zero_grad(set_to_none=True)
         validate = (step + 1) % args.validate_every == 0 or step + 1 == args.steps
-        measure = rank == 0 and ((step + 1) % args.log_every == 0 or validate)
+        log_step = (step + 1) % args.log_every == 0 or validate
+        measure = rank == 0 and log_step
         data_start = time.monotonic()
         samples = next(windows)
         data_time_ms = (time.monotonic() - data_start) * 1000
@@ -161,6 +165,16 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         scheduler.step()
         if measure:
             events[3].record()
+        if log_step:
+            # Report each rank's training high-water mark, excluding validation.
+            peak = torch.cuda.max_memory_allocated(device)
+            peaks = [peak]
+            if world_size > 1:
+                gathered = torch.empty(world_size, device=device, dtype=torch.long)
+                dist.all_gather_into_tensor(gathered, gathered.new_tensor(peaks))
+                if measure:
+                    peaks = gathered.tolist()
+        if measure:
             events[3].synchronize()
             now = time.monotonic()
             throughput = (step + 1 - last_log_step) * world_size * len(prepared) / (now - last_log_time)
@@ -181,7 +195,7 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                    'learning_rates': {group['name']: group['lr'] for group in optimizer.param_groups},
                    'lr': float(optimizer.param_groups[0]['lr']), 'grad_norm': float(grad_norm),
                    'cross_grad_norm': float(cross_grad_norm), 'sat_height_grad_norm': float(height_grad_norm),
-                   'gpu_peak_bytes': torch.cuda.max_memory_allocated(device)}
+                   'gpu_peak_bytes': peak, 'gpu_peak_gib_by_rank': [round(n / 2**30, 2) for n in peaks]}
             with torch.no_grad():
                 log.update(alignment_metrics(pred, sample, config.get('canonical')))
                 log.update(se3_xy_trajectory_error(pred, sample))

@@ -133,13 +133,15 @@ def _reset_indices(count):
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, rdd=None, backprop_mode=None, rollout_stages=None, seed=42):
+    def __init__(self, model, criterion, rdd=None, backprop_mode=None, rollout_stages=None, seed=42,
+                 solver_cache_gib=0.):
         super().__init__()
         self.model = model
         self.criterion = criterion
         self.rdd = None if backprop_mode == 'full' else rdd
         self.mode = backprop_mode or ('rdd' if self.rdd else 'full')
         self.stages = rollout_stages
+        self.solver_cache_gib = solver_cache_gib
         self.seed, self.step = seed, 0
         self.rollout_info = {}
 
@@ -188,7 +190,8 @@ class TrainingStep(torch.nn.Module):
         if prob and random.random() < prob:
             z, sat = self._perturb(z, x0, sat, tokens, mask, pre_calls)
         return self.model.solve_iterations(x0, pos, sat, positions, mask, calls=grad_calls,
-                                           initial_z=z, satellite0=tokens)
+                                           initial_z=z, satellite0=tokens, cache_gib=self.solver_cache_gib,
+                                           rollout_info=self.rollout_info)
 
     def _tile_window(self, sample, calls):
         """Use the full window throughout and supervise only the final state."""
@@ -343,6 +346,8 @@ def make_args(default_config=None):
     for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
         parser.add_argument('--' + name, type=float)
     parser.add_argument('--image-size', type=int, nargs=2)
+    parser.add_argument('--solver-cache-gib', type=float, default=0.,
+                        help='Soft per-GPU budget for retaining solver activations. Use 0 for full checkpointing.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
     parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
     default_mode = 'curriculum' if defaults.get('rollout_stages') else 'rdd' if config.get('rdd') else 'full'

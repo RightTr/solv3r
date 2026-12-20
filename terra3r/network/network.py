@@ -147,13 +147,6 @@ class Terra3RNetwork(nn.Module):
         sat = None if satellite0 is None else self.refiner.satellite_inj(norm(satellite0))
         return uav, sat
 
-    def _step(self, z, x0, pos, base, sat, coords, mask, metrics=None, injections=None):
-        enabled = self.training and self.refiner.tiled and metrics is None and sat is not None
-        # Small stages save little compute. Large mosaics need the full memory savings.
-        tokens = z.size(1) * z.size(2) + sat.size(1) if enabled else 0
-        return recompute(enabled, self.solver_step, z, x0, pos, base, sat, coords, mask, metrics, injections,
-                         cache_attention=z.is_cuda and 8192 <= tokens <= 12288)
-
     def solver_step(self, z, x0, pos, satellite0=None, satellite_state=None, satellite_pos=None,
                     satellite_mask=None, metrics=None, injections=None):
         """One shared solver call for offline, training, and full-window streaming.
@@ -175,7 +168,7 @@ class Terra3RNetwork(nn.Module):
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
                          initial_z=None,
-                         satellite0=None, cross_metrics=None):
+                         satellite0=None, cross_metrics=None, cache_gib=0., rollout_info=None):
         z = x0.clone() if initial_z is None else initial_z.clone()
         single = z.ndim == 3
         if single:
@@ -183,16 +176,37 @@ class Terra3RNetwork(nn.Module):
         if satellite0 is None:
             satellite0 = satellite
         injections = self._injections(x0, satellite0) if calls > 0 else None
+        checkpoint = (self.training and torch.is_grad_enabled() and self.refiner.tiled
+                      and cross_metrics is None and satellite is not None)
+        tokens = z.size(1) * z.size(2) + satellite.size(1) if checkpoint else 0
+        # Keep complete graphs while there is room. Reserve at least half the card
+        # for the remaining calls, dense decoders, backward and optimizer.
+        limit = cached = 0
+        if checkpoint and z.is_cuda and cache_gib > 0 and tokens <= 12288:
+            used = torch.cuda.memory_allocated(z.device)
+            limit = min(used + int(cache_gib * 2**30), torch.cuda.get_device_properties(z.device).total_memory // 2)
+            if used >= limit:
+                limit = 0
         for _ in range(calls):
             metrics = {} if satellite0 is not None and cross_metrics is not None else None
-            z, satellite = self._step(z, x0, pos, satellite0, satellite, satellite_pos,
-                                      satellite_mask, metrics, injections)
+            z, satellite = recompute(checkpoint and not limit, self.solver_step, z, x0, pos, satellite0,
+                                     satellite, satellite_pos, satellite_mask, metrics, injections,
+                                     cache_attention=z.is_cuda and 8192 <= tokens <= 12288)
+            if limit:
+                cached += 1
+                now = torch.cuda.memory_allocated(z.device)
+                # Estimate the next call from the graph just retained. No CUDA sync.
+                if now + max(0, now - used) > limit:
+                    limit = 0
+                used = now
             if metrics is not None:
                 valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
                 metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
                                                   (valid.sum() * satellite.size(-1))).sqrt().detach()
                 metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
                 cross_metrics.append(metrics)
+        if rollout_info is not None:
+            rollout_info.update(cached_calls=cached, checkpointed_calls=calls - cached if checkpoint else 0)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs
