@@ -72,13 +72,17 @@ UAV solver, trainable geometry heads and satellite supervision. The log
 records the sampled call counts and perturbation for each logged window.
 The non-tiled finetune configuration still supports RDD.
 
-Tiled training uses `--solver-cache-gib 8` per GPU by default. For windows
+Tiled training uses `--solver-cache-gib 14` per GPU by default. For windows
 with at most 12,288 combined tokens, the solver retains full activations
-until the next call would exceed the estimated budget or half the GPU's
+until the next call would exceed the estimated budget or two thirds of the GPU's
 capacity. Remaining calls and larger windows use gradient checkpointing.
-The budget is a soft target for the solver only. Set it to zero to restore
-checkpointing on every call. Training logs include `cached_calls` and
-`checkpointed_calls` for the logged window on rank 0, plus peak allocated
+The budget is a soft target for the solver only. When a window caches solver
+calls and fits the standard eight-frame pixel budget, the UAV decoder can
+process all frames together and retain depth activations. This requires
+at least 9 GiB between PyTorch's allocated memory and device capacity after
+satellite readout. Set the budget to zero to restore solver and depth
+checkpointing throughout. Training logs include `cached_calls`,
+`checkpointed_calls` and `depth_cached` for the logged window on rank 0, plus peak allocated
 GiB per rank over the training interval in `gpu_peak_gib_by_rank`.
 
 DINO encodes each active tile independently in batches of up to 16. A single

@@ -179,12 +179,12 @@ class Terra3RNetwork(nn.Module):
         checkpoint = (self.training and torch.is_grad_enabled() and self.refiner.tiled
                       and cross_metrics is None and satellite is not None)
         tokens = z.size(1) * z.size(2) + satellite.size(1) if checkpoint else 0
-        # Keep complete graphs while there is room. Reserve at least half the card
-        # for the remaining calls, dense decoders, backward and optimizer.
+        # Reserve a third of the device for later calls, decoders and backward.
         limit = cached = 0
         if checkpoint and z.is_cuda and cache_gib > 0 and tokens <= 12288:
             used = torch.cuda.memory_allocated(z.device)
-            limit = min(used + int(cache_gib * 2**30), torch.cuda.get_device_properties(z.device).total_memory // 2)
+            capacity = torch.cuda.get_device_properties(z.device).total_memory
+            limit = min(used + int(cache_gib * 2**30), capacity * 2 // 3)
             if used >= limit:
                 limit = 0
         for _ in range(calls):
@@ -210,15 +210,16 @@ class Terra3RNetwork(nn.Module):
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs
-    def decode(self, z, H, W, pos):
+    def decode(self, z, H, W, pos, *, cache_depth=False):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
-        world_points_conf, pose_enc (S, 9). The heads run per view, in chunks of decode_chunk_size views."""
+        world_points_conf, pose_enc (S, 9). Decode all views together when retaining depth activations."""
         S = z.shape[0]
+        chunk = S if cache_depth else self.decode_chunk_size
         rays, depth, cam_tokens = [], [], []
-        for s in range(0, S, self.decode_chunk_size):
-            f, p = z[s:s + self.decode_chunk_size], pos[s:s + self.decode_chunk_size]
+        for s in range(0, S, chunk):
+            f, p = z[s:s + chunk], pos[s:s + chunk]
             ray_out, ray_features = self.ray_head(f, H=H, W=W, patch_start_idx=self.patch_start_idx, pos=p)
-            depth_out, _ = recompute(self.training and self.refiner.tiled, self.depth_head,
+            depth_out, _ = recompute(self.training and self.refiner.tiled and not cache_depth, self.depth_head,
                                      f, H, W, self.patch_start_idx, p)
             rays.append(ray_out)
             depth.append(depth_out)

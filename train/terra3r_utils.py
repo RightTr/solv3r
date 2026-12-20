@@ -203,11 +203,15 @@ class TrainingStep(torch.nn.Module):
         tokens, positions = model.satellite_tokens(encoded)
         z, sat = self.solve_states(x0, pos, tokens, positions, mask, calls)
         geo = model.satellite_readout(sat, positions, encoded['grid_size'], mask, sample['alignment_init'])
+        # Recheck after DSM readout. Keep the fast path within the normal 8-view pixel budget.
+        cache_depth = (self.rollout_info['cached_calls'] > 0 and len(z) * h * w <= 8 * 252 * 448
+                       and torch.cuda.memory_allocated(z.device) + 9 * 2**30
+                       <= torch.cuda.get_device_properties(z.device).total_memory)
         side = model.satellite_encoder.side
         rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
-        self.rollout_info.update(active_tiles=len(encoded['slots']), mosaic_tiles=rows * cols,
+        self.rollout_info.update(depth_cached=cache_depth, active_tiles=len(encoded['slots']), mosaic_tiles=rows * cols,
                                  mosaic_hw=list(sample['satellite'].shape[-2:]))
-        pred = dict(model.decode(z, h, w, pos), geo_state=geo)
+        pred = dict(model.decode(z, h, w, pos, cache_depth=cache_depth), geo_state=geo)
         return pred, self.criterion(pred, sample)
 
     def forward(self, samples, calls):
