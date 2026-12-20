@@ -23,14 +23,16 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates=None, pos=None, mask=None, context=None, query=None, value_bias=None):
+    def forward(self, x, gates=None, pos=None, mask=None, context=None, query=None, value_bias=None,
+                view_readouts=None):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         norm = self.norm1(x)
         if context is None:
             attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias)
         else:
             query = norm if query is None else self.norm1(query)
-            attention = self.attn(query, context=self.norm1(context), mask=mask, value_bias=value_bias)
+            attention = self.attn(query, context=self.norm1(context), mask=mask, value_bias=value_bias,
+                                  view_readouts=view_readouts)
         h = self.ls1(attention)
         if gates is None:
             # Cross-View Splatter uses ordinary residual updates, moderated by

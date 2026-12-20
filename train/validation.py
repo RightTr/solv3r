@@ -290,8 +290,8 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
                                         satellite0=base, cross_metrics=cross)
         if call not in calls:
             continue
-        geo = model.satellite_readout(sat, coords, encoded['grid_size'], mask, sample.get('alignment_init'))
-        pred = dict(model.decode(z, h, w, pos), geo_state=geo)
+        pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
+                                    sample.get('alignment_init'), (h, w))
         metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
         metrics.update(geometry_metrics(pred, sample))
         metrics.update(trajectory_metrics(pred, sample, canonical))

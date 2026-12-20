@@ -112,9 +112,8 @@ def predict(model, sample, steps=16, *, overlap=0):
         # The first overlapping view now has the reference token. Transfer its residual.
         initial_z = x0.clone()
         initial_z[:overlap] += sample['overlap_offset']
-    z, geo = model.solve(x0, pos, sat, calls=steps, initial_z=initial_z, satellite_mask=mask,
-                         alignment_init=alignment_init(sample, x0.device))
-    output = dict(model.decode(z, h, w, pos), geo_state=geo)
+    z, output = model.solve(x0, pos, sat, (h, w), calls=steps, initial_z=initial_z,
+                            satellite_mask=mask, alignment_init=alignment_init(sample, x0.device))
     if overlap:
         output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
     return output
@@ -213,7 +212,6 @@ class TrainingStep(torch.nn.Module):
             cache = ActivationCache(x0.device, tokens, self.cache_gib or 0., self.target_gib)
         z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=grad,
                                         initial_z=z, satellite0=base, cache=cache)
-        geo = model.satellite_readout(sat, coords, encoded['grid_size'], mask, sample['alignment_init'])
         keep_depth = cache is not None and cache.keep_depth(len(z) * h * w)
         if cache is not None:
             rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
@@ -221,7 +219,8 @@ class TrainingStep(torch.nn.Module):
                                      checkpointed_calls=grad - cache.cached,
                                      depth_cached=keep_depth, active_tiles=len(encoded['slots']),
                                      mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
-        pred = dict(model.decode(z, h, w, pos, cache_depth=keep_depth), geo_state=geo)
+        pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
+                                    sample['alignment_init'], (h, w), cache_depth=keep_depth)
         return pred, self.criterion(pred, sample)
 
     def forward(self, samples, step):
@@ -310,7 +309,7 @@ def configure_trainable(model):
     """Freeze the encoder/solver; train satellite modules and geometry heads."""
     model.requires_grad_(False)
     for module in (model.satellite_encoder.output_projection, model.satellite_encoder.view_token,
-                   model.refiner, model.alignment_head, model.satellite_height_head,
+                   model.refiner, model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
                    model.ray_head, model.depth_head, model.camera_head):
         module.requires_grad_(True)
     if model.satellite_encoder.side:
@@ -383,7 +382,7 @@ def build_optimizer(model, criterion, args):
         group('geometry_heads', args.geometry_head_lr, model.ray_head, model.depth_head, model.camera_head),
         group('bidirectional_cross', args.qkv_lr, refiner.satellite_cross, refiner.uav_cross, refiner.uav_proj),
         group('satellite', args.satellite_lr, *satellite),
-        group('alignment', args.alignment_lr, model.alignment_head),
+        group('alignment', args.alignment_lr, model.alignment_head, model.scale_head, model.gravity_head),
         group('satellite_height', args.height_lr, model.satellite_height_head),
     ]
     if refiner.tiled:

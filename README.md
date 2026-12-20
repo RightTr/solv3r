@@ -108,11 +108,17 @@ Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
 extends the crop by one tile on a random side before coverage filtering. Validation and inference
 skip this augmentation. Labels use the resulting crop transform.
 
-The SAH places the view token at the prior XY for RoPE and projects patch-centre
-offsets in mosaic coordinates into spatial values. It predicts absolute gravity,
-yaw and log scale. The XY correction uses units of 256 pixels along the raster
-axes. Without an XY prior it uses the mosaic centre.
-The map decoder predicts relative height only.
+The UAV decoder concatenates the first and mean camera features from the
+ray decoder. Two heads predict absolute log scale in pixels per canonical
+unit and the unit world-up vector. The final SAH attention reads the same view
+twice with shared QKV projections. XY RoPE and relative values use mosaic-axis
+offsets from prior XY. The predicted XY residual is added directly in those
+axes in units of 256 pixels. Yaw RoPE rotates patch offsets around the full
+mosaic centre into the prior heading frame. The yaw readout uses unmodified
+values and predicts an angular residual in radians. Both start at zero. Without a
+prior, the reference is the mosaic centre with yaw zero. The height decoder
+keeps its mosaic coordinates. Start from the Solv3R base weights when
+switching from the old eight-output alignment head.
 
 ## Satellite ablation
 

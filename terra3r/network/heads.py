@@ -222,3 +222,15 @@ class CameraHead(nn.Module):
             pose = self.fc_pose(x.float())
             pose[:, 7:] = F.relu(pose[:, 7:])
         return pose
+
+
+def alignment_mlp(width, outputs, *, bias=None):
+    head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 256), nn.GELU(), nn.Linear(256, outputs))
+    if bias is None:
+        nn.init.zeros_(head[-1].weight)
+        nn.init.zeros_(head[-1].bias)
+    else:
+        nn.init.normal_(head[-1].weight, std=1e-4)
+        with torch.no_grad():
+            head[-1].bias.copy_(head[-1].bias.new_tensor(bias))
+    return head

@@ -43,8 +43,8 @@ class TerraOfflineAlignment:
         x0 = torch.cat((model.view_tokens(len(images)), features), dim=1).float()
         pos = model.rope_positions(len(images), height, width, images.device)
         satellite = model.encode_satellite(self.satellite_image[None])
-        z, geo = model.solve(x0, pos, satellite, calls=self.calls)
-        output = model.decode(z, height, width, pos)
+        _, output = model.solve(x0, pos, satellite, (height, width), calls=self.calls)
+        geo = output['geo_state']
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
         self.state = TerraOfflineState(canonical['origin'], canonical['scale'], geo['phi'], self.satellite_gsd,
                                        self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]))

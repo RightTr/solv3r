@@ -4,12 +4,14 @@
 """The Solv3R network: image encoder, solver block, output heads."""
 from __future__ import annotations
 
+import math
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from .block import SolverBlock, SatelliteCrossBlock
 from .dinov2 import DinoV2Encoder
-from .heads import CameraHead, DecoderHead
+from .heads import CameraHead, DecoderHead, alignment_mlp
 from .layers import recompute
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
@@ -62,9 +64,11 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
                                                      self.block.g_frame, patch_size=patch_size)
-        self.alignment_head.final_frame.attn.rope.sparse = True
+        self.scale_head = alignment_mlp(2 * head_dim, 1, bias=[math.log(256.)])
+        self.gravity_head = alignment_mlp(2 * head_dim, 3, bias=[0., 0., -1.])
         if tile_size:
-            head_kw['rope'] = self.alignment_head.final_frame.attn.rope
+            head_kw['rope'] = RotaryPositionEmbedding2D(frequency=100)
+            head_kw['rope'].sparse = True
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
     # ------------------------------------------------------------------ inputs
@@ -97,7 +101,7 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(1, *satellite['grid_size'], features.device) + 1
         return tokens, torch.cat((pos.new_zeros(1, 1, 2), pos), dim=1)
 
-    def solve(self, x0, pos, satellite, calls=16,
+    def solve(self, x0, pos, satellite, image_hw, calls=16,
               initial_z=None, satellite_mask=None, alignment_init=None):
         """Solve one window, optionally continuing a streaming tile memory."""
         sat0, sat_pos = self.satellite_tokens(satellite)
@@ -109,21 +113,21 @@ class Terra3RNetwork(nn.Module):
                                        initial_z=initial_z, satellite0=sat0)
         if encoder.side:
             encoder.remember(satellite, sat, satellite_mask)
-        geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], satellite_mask, alignment_init)
-        return z, geo
+        return z, self.decode_aligned(z, pos, sat, sat_pos, satellite['grid_size'],
+                                      satellite_mask, alignment_init, image_hw)
 
-    def satellite_readout(self, sat, sat_pos, grid_hw, satellite_mask=None, alignment_init=None):
-        """Decode the final alignment and relative height from satellite tokens."""
-        grid_h, grid_w = grid_hw
-        height, width = grid_h * self.patch_size, grid_w * self.patch_size
-        height_map = self.decode_satellite_height(sat, sat_pos, height, width,
-                                                  satellite_mask if self.satellite_encoder.side else None)
-        phi = self.alignment_head(sat, sat_pos, satellite_mask,
-                                  satellite_hw=[(height, width)], alignment_init=alignment_init)
-        geo = {'phi': phi[0], 'satellite_height': height_map[0]}
-        if alignment_init is not None:
-            geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
-        return geo
+    def decode_aligned(self, z, pos, sat, coords, grid_hw, mask, prior, image_hw, *, cache_depth=False):
+        """Decode one solved window. Only the final satellite readout sees the prior."""
+        h, w = (n * self.patch_size for n in grid_hw)
+        if prior is None:
+            prior = [0., 0., -1., 1., 0., math.log(256.), (w - 1) / 2, (h - 1) / 2]
+        prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
+        output = self.decode(z, *image_hw, pos, cache_depth=cache_depth)
+        xy, yaw = self.alignment_head(sat, coords, mask, prior, (h, w))
+        phi = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
+        height = self.decode_satellite_height(sat, coords, h, w, mask)
+        output['geo_state'] = dict(phi=phi, alignment_init=prior, satellite_height=height[0])
+        return output
 
     def decode_satellite_height(self, satellite, satellite_pos, height, width, mask=None):
         """Tile batches share a single global height transformer and map coordinate frame."""
@@ -209,8 +213,13 @@ class Terra3RNetwork(nn.Module):
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
-        pose_enc = self.camera_head(cat(cam_tokens))
+        camera_features = cat(cam_tokens)
+        pose_enc = self.camera_head(camera_features)
+        geometry = torch.cat((camera_features[0], camera_features.mean(0)))
+        gravity = F.normalize(self.gravity_head(geometry).float(), dim=-1)
+        log_scale = self.scale_head(geometry).float()
         return {
+            "gravity": gravity, "log_scale": log_scale,
             "world_points": world_points,
             "world_points_conf": conf,
             "depth": depth,
