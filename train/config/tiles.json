@@ -7,7 +7,7 @@
     "checkpoint": "/mnt/Data/RIght/solv3r/checkpoints/solv3r.safetensors"
   },
   "train": {
-    "steps": 55000,
+    "steps": 80000,
     "batch_size": 1,
     "frames": 8,
     "stride": 6,
@@ -23,9 +23,19 @@
     "num_workers": 4,
     "log_every": 25,
     "solver_calls": 16,
-    "joint_mask_prob": 0.5,
+    "joint_mask_prob": 0.8,
+    "visibility_curriculum": {
+      "hold_until": 0.1,
+      "transition_end": 0.3,
+      "initial": {
+        "offline": 0.50,
+        "streaming": 0.25,
+        "incremental": 0.15,
+        "random": 0.10
+      }
+    },
     "tile_expand_prob": 0.5,
-    "output": "experiments/terra3r_tiles",
+    "output": "experiments/terra3r_tiles_visibility",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
@@ -71,7 +81,7 @@
     "ou_sigma_m": 5.0,
     "ou_tau_s": 5.0,
     "tile_gsd": 0.2,
-    "tile_min_coverage": 0.5,
+    "tile_min_coverage": 0.0,
     "tile_angle_deg": 0.0
   }
 }

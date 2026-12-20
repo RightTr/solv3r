@@ -57,7 +57,7 @@ class SatelliteCrop:
 class SatelliteCropManager:
     def __init__(self, dop_image, pixel_to_global, *, patch_size=14, output_gsd=None,
                  expansion_ratio=1.3, padding_m=10., use_valid_mask=True, max_side=None,
-                 tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_min_coverage=.5):
+                 tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_min_coverage=0.):
         self.image = torch.as_tensor(dop_image).float()
         self.patch_size = int(patch_size)
         self.pixel_to_global = torch.as_tensor(pixel_to_global, device=self.image.device, dtype=torch.float64)

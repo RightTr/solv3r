@@ -103,12 +103,15 @@ class DecoderHead(nn.Module):
             x = blk(x, pos=pos)
         return x
 
-    def forward(self, x, H, W, patch_start_idx=0, pos=None):
+    def forward(self, x, H, W, patch_start_idx=0, pos=None, patch_indices=None):
         """x (B, N, in_dim) -> (B, out_dim, H, W) and the transformer features."""
         B = x.shape[0]
         ph, pw = H // self.patch_size, W // self.patch_size
         features = self.tokens(x, pos)
         x = self.norm(features)[:, patch_start_idx:]
+        if patch_indices is not None:
+            # Restore raster order only after joint attention, leaving missing tiles zero.
+            x = x.new_zeros(B, ph * pw, x.size(-1)).index_copy_(1, patch_indices, x)
         if self.head_type == "conv":
             aspect_ratio = W / H
             x = x.permute(0, 2, 1).reshape(B, -1, ph, pw)
@@ -125,6 +128,13 @@ class DecoderHead(nn.Module):
                 x = self.head(x.float())
                 x = x.transpose(-1, -2).view(B, -1, ph, pw)
                 x = F.pixel_shuffle(x, self.patch_size)
+        if patch_indices is not None:
+            valid = torch.zeros(ph * pw, device=x.device, dtype=torch.bool)
+            valid[patch_indices] = True
+            blocks = x.unflatten(-2, (ph, self.patch_size)).unflatten(-1, (pw, self.patch_size))
+            blocks.masked_fill_(~valid.view(ph, 1, pw, 1), 0.)
+            if x.size(1) == 2:
+                blocks[:, 1].masked_fill_(~valid.view(ph, 1, pw, 1), -torch.inf)
         return x, features
 
 

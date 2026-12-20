@@ -292,7 +292,7 @@ def main():
     saved = checkpoint.get('args', {})
     grid = saved.get('satellite_crop', {})
     args.tile_gsd = grid.get('tile_gsd', .2)
-    args.tile_min_coverage = grid.get('tile_min_coverage', .5)
+    args.tile_min_coverage = grid.get('tile_min_coverage', 0.)
     args.crop_expansion_ratio = grid.get('crop_expansion_ratio', 1.3)
     args.crop_padding_m = grid.get('crop_padding_m', 10.)
     model = load_inference_model(checkpoint['model'], saved.get('model', config.get('model', {})),

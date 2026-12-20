@@ -19,6 +19,7 @@ class TileMemory:
     def __init__(self, device='cpu', directory=None, history=True):
         self.device, self.directory, self.history = device, directory, history
         self.features, self.hidden = {}, {}
+        self.view = None
         self.encoded_last = 0
         if directory:
             directory.mkdir(parents=True, exist_ok=True)
@@ -46,7 +47,7 @@ class SatelliteEnc(nn.Module):
         super().__init__()
         self.patch_size, self.tile_size = patch_size, tile_size
         self.side = tile_size // patch_size
-        self.tile_length = self.side ** 2 + 1
+        self.tile_length = self.side ** 2
         self.backbone = DinoV2Encoder(patch_size=patch_size, embed_dim=embed_dim,
                                       num_register_tokens=num_register_tokens)
         self.backbone.requires_grad_(False)
@@ -97,12 +98,12 @@ class SatelliteEnc(nn.Module):
     def tile_tokens(self, encoded, position_getter):
         features, side = encoded['features'], self.side
         rows, cols = _grid(*encoded['grid_size'], side)
-        tokens = torch.cat((self.view_token.expand(len(features), -1, -1), features), 1)
-        # Tile views sit at their origins. Patches share the mosaic coordinate system.
+        tokens = torch.cat((self.view_token, features.flatten(0, 1)[None]), 1)
+        # One view at (0, 0), followed by spatial patches in mosaic coordinates.
         origins = position_getter(1, rows, cols, features.device)[0, encoded['slots'], None] * side
         local = position_getter(1, side, side, features.device) + 1
-        positions = torch.cat((origins, origins + local), 1)
-        return tokens.flatten(0, 1)[None], positions.flatten(0, 1)[None]
+        patches = (origins + local).flatten(0, 1)[None]
+        return tokens, torch.cat((patches.new_zeros(1, 1, 2), patches), 1)
 
     def tile_mask(self, encoded, mask):
         h, w = encoded['grid_size']
@@ -111,7 +112,13 @@ class SatelliteEnc(nn.Module):
             mask = torch.ones(h * w, dtype=torch.bool, device=encoded['features'].device)
         valid = F.pad(mask.bool().reshape(h, w), (0, -w % s, 0, -h % s))
         patches = valid.unfold(0, s, s).unfold(1, s, s).reshape(-1, s * s)[encoded['slots']]
-        return torch.cat((patches.any(1, keepdim=True), patches), 1).reshape(1, -1)
+        return torch.cat((patches.new_ones(1), patches.flatten()))[None]
+
+    def token_indices(self, tiles, device):
+        """Include the shared view exactly once, even for non-contiguous tiles."""
+        starts = torch.as_tensor(tiles, device=device, dtype=torch.long) * self.tile_length + 1
+        patches = starts[:, None] + torch.arange(self.tile_length, device=device)
+        return torch.cat((starts.new_zeros(1), patches.flatten()))
 
     def with_history(self, current, history):
         if hasattr(self, 'history_fusion'):  # Legacy inference checkpoints only.
@@ -121,38 +128,21 @@ class SatelliteEnc(nn.Module):
     def restore(self, encoded, base):
         """Inject history once, leaving the solver's static features intact."""
         memory, ids = encoded['memory'], encoded['ids']
-        hidden = memory.hidden if memory else {}
-        hits = [i for i, key in enumerate(ids) if key in hidden]
-        if not hits:
+        if memory is None or memory.view is None:
             return base
-        tiles = base[0].unflatten(0, (-1, self.tile_length)).clone()
-        history = torch.stack([hidden[ids[i]] for i in hits]).to(tiles)
-        tiles[hits] = self.with_history(tiles[hits], history)
-        return tiles.reshape_as(base)
+        hits = [i for i, key in enumerate(ids) if key in memory.hidden]
+        indices = self.token_indices(hits, base.device)
+        history = torch.cat([memory.view] + [memory.hidden[ids[i]] for i in hits])[None].to(base)
+        result = base.clone()
+        result[:, indices] = self.with_history(base[:, indices], history)
+        return result
 
     def remember(self, encoded, state, mask):
         memory = encoded['memory']
         if memory is None or not memory.history:
             return
-        valid = mask[0, ::self.tile_length].tolist()
-        tiles = state[0].detach().unflatten(0, (-1, self.tile_length)).to(memory.device)
+        valid = mask[0, 1:].view(-1, self.tile_length).any(1).tolist()
+        state = state[0].detach().to(memory.device)
+        memory.view = state[:1].clone()
+        tiles = state[1:].unflatten(0, (-1, self.tile_length))
         memory.hidden.update({key: tile.clone() for key, tile, keep in zip(encoded['ids'], tiles, valid) if keep})
-
-    def readout(self, tokens, positions, mask, grid, decode_height):
-        """Pool tile views for SAH and scatter heights back into the mosaic."""
-        n, length = self.tile_size, self.tile_length
-        tiles = tokens[0].unflatten(0, (-1, length))
-        pos = positions[0].unflatten(0, (-1, length))
-        keep = mask[0].unflatten(0, (-1, length))
-        view = tiles[:, 0].mean(0, keepdim=True)
-        packed = torch.cat((view, tiles[:, 1:].flatten(0, 1)))[None]
-        spatial = torch.cat((pos.new_zeros(1, 2), pos[:, 1:].flatten(0, 1)))[None]
-        valid = torch.cat((keep.new_ones(1), keep[:, 1:].flatten()))[None]
-
-        heights = decode_height(tiles, pos - pos[:, :1], n, n)
-        rows, cols = _grid(*grid, self.side)
-        y, x = (pos[:, 0] // self.side).unbind(-1)
-        raster = heights.new_zeros(rows * cols, n, n).index_copy(0, y * cols + x, heights)
-        mosaic = raster.view(rows, cols, n, n).transpose(1, 2).reshape(rows * n, cols * n)
-        h, w = grid
-        return packed, spatial, valid, mosaic[:h*self.patch_size, :w*self.patch_size]

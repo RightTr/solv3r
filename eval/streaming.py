@@ -31,7 +31,9 @@ def load_inference_model(weights, config, initialization=None):
     config = dict(config)
     config.pop('matching_head', None)
     model = Terra3RNetwork(**config)
-    if initialization in (None, 'initial_correction_view_v1'):
+    if initialization is None:
+        initialization = 'initial_correction_view_v1'
+    if initialization == 'initial_correction_view_v1':
         model.alignment_head.absolute_xy = False
     elif initialization != model.alignment_head.initialization:
         raise ValueError(f'Incompatible SAH initialization: {initialization}')
@@ -245,7 +247,7 @@ def main():
                             expansion_ratio=grid.get('crop_expansion_ratio', 1.3), padding_m=grid.get('crop_padding_m', 10.),
                             patch_size=model.patch_size, tile_size=model.satellite_encoder.tile_size,
                             tile_gsd=grid.get('tile_gsd', .2) if args.gsd is None else args.gsd,
-                            tile_angle_deg=angle, tile_min_coverage=grid.get('tile_min_coverage', .5)) as manager:
+                            tile_angle_deg=angle, tile_min_coverage=grid.get('tile_min_coverage', 0.)) as manager:
         runner = TerraStreamingAlignment(model, manager, prior,
                     initial_padding_m=grid.get('initial_padding_m'),
                     tile_history=not args.no_tile_history,

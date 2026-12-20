@@ -56,23 +56,6 @@ def _height_raster(crop, pixels, heights, valid):
     return raster.masked_fill(~mask, 0.), mask
 
 
-def _visible_tiles(crop, tile_size, corners):
-    """Indices in the active token list intersected by any projected camera footprint."""
-    # Work in tile units with integer coordinates at tile boundaries.
-    polygons = (crop.global_to_pixels(corners) + .5) / tile_size
-    cols = crop.hw[1] // tile_size
-    centers = polygons.new_tensor([(s % cols + .5, s // cols + .5) for s in crop.tile_slots])
-    # Separating axes of the tile square and the four edges of each camera footprint.
-    edges = polygons.roll(-1, 1) - polygons
-    normals = torch.stack((-edges[..., 1], edges[..., 0]), -1)
-    axes = torch.cat((torch.eye(2, dtype=polygons.dtype).expand(len(polygons), -1, -1), normals), 1)
-    bounds = polygons @ axes.transpose(1, 2)
-    middle = centers @ axes.transpose(1, 2)
-    radius = .5 * axes.abs().sum(-1)[:, None]
-    hit = (middle + radius > bounds.amin(1, keepdim=True)) & (middle - radius < bounds.amax(1, keepdim=True))
-    return hit.all(-1).any(0).nonzero().flatten().tolist()
-
-
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
@@ -81,7 +64,7 @@ class TerraDataset(Dataset):
                  agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_std_deg=10., xy_noise_mode=None,
                  ou_sigma_m=5., ou_tau_s=5., tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
-                 initial_padding_m=None, tile_min_coverage=.5):
+                 initial_padding_m=None, tile_min_coverage=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
@@ -181,13 +164,6 @@ class TerraDataset(Dataset):
         if crop is None:
             raise RuntimeError('Noisy-prior crop initialization failed')
         sample.update(crop_sample(sample['rgb'], crop, initialization.noisy_prior, manager.patch_size))
-        if manager.tile_size:
-            # Anchor relative motion to the noisy prior. Never select tiles from absolute GT positions.
-            prefix = len(sample['rgb']) // 2
-            poses = initialization.pose @ sample['poses'][:prefix].double()
-            corners, valid = manager.ground_corners(poses, sample['K'][:prefix].double(),
-                                                    self.dataset.image_size, self.ground_z)
-            sample['prefix_tiles'] = _visible_tiles(crop, manager.tile_size, corners[valid.all(-1)])
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
 

@@ -63,6 +63,7 @@ class Terra3RNetwork(nn.Module):
                                                      self.block.g_frame, absolute_xy=bool(tile_size))
         if tile_size:
             self.alignment_head.final_frame.attn.rope.sparse = True
+            head_kw['rope'] = self.alignment_head.final_frame.attn.rope
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
     # ------------------------------------------------------------------ inputs
@@ -96,40 +97,78 @@ class Terra3RNetwork(nn.Module):
         return tokens, torch.cat((pos.new_zeros(1, 1, 2), pos), dim=1)
 
     def solve(self, x0, pos, satellite, calls=16,
-              initial_z=None, satellite_mask=None, alignment_init=None):
+              initial_z=None, satellite_mask=None, alignment_init=None, schedule=None):
         """Solve one window with recurrent UAV and satellite states."""
         sat0, sat_pos = self.satellite_tokens(satellite)
         encoder = self.satellite_encoder
         if encoder.side and satellite_mask is None:
             satellite_mask = encoder.tile_mask(satellite, None)
         initial = encoder.restore(satellite, sat0) if encoder.side else sat0
-        z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
-                                       initial_z=initial_z, satellite0=sat0)
+        if schedule is None:
+            z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
+                                           initial_z=initial_z, satellite0=sat0)
+        else:
+            z, sat = self._masked_solve(x0, pos, sat0, sat_pos, satellite_mask, schedule,
+                                        x0 if initial_z is None else initial_z, initial)
         if encoder.side:
             encoder.remember(satellite, sat, satellite_mask)
         geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], satellite_mask, alignment_init)
         return z, geo
 
+    def _masked_solve(self, x0, pos, sat0, sat_pos, mask, schedule, z, sat):
+        """One differentiable state per original frame and tile, with a fixed reference."""
+        encoder = self.satellite_encoder
+        uav_inj, sat_inj = self._injections(x0[None], sat0)
+        seen, previous = set(), set()
+        for steps, frames, tiles in schedule:
+            # Gather before both self- and cross-attention. Inactive states
+            # cannot affect attention, normalization or the active state scale.
+            f = torch.as_tensor(frames, device=x0.device)
+            t = encoder.token_indices(tiles, x0.device)
+            uav, spatial = z[f][None], sat[:, t]
+            active = set(tiles)
+            returning = [i for i, key in enumerate(tiles) if key in seen and key not in previous]
+            if returning:
+                # Only re-entering tiles need the same history adapter as real streaming.
+                # The shared view and continuously visible patches stay recurrent.
+                idx = encoder.token_indices(returning, x0.device)[1:]
+                restored = encoder.with_history(sat0[:, t[idx]], spatial[:, idx])
+                spatial = spatial.index_copy(1, idx, restored)
+            seen.update(active)
+            previous = active
+            inputs, positions = x0[f][None], pos[f][None]
+            base, coords, valid = sat0[:, t], sat_pos[:, t], mask[:, t]
+            injections = uav_inj[f], sat_inj[:, t]
+            for _ in range(steps):
+                uav, spatial = self.solver_step(uav, inputs, positions, base, spatial, coords, valid,
+                                                injections=injections)
+            z = z.index_copy(0, f, uav[0])
+            sat = sat.index_copy(1, t, spatial)
+        return z, sat
+
     def satellite_readout(self, sat, sat_pos, grid_hw, satellite_mask=None, alignment_init=None):
         """Decode the final alignment and relative height from satellite tokens."""
         grid_h, grid_w = grid_hw
         height, width = grid_h * self.patch_size, grid_w * self.patch_size
-        if self.satellite_encoder.side:
-            sat, sat_pos, satellite_mask, height_map = self.satellite_encoder.readout(
-                sat, sat_pos, satellite_mask, grid_hw, self.decode_satellite_height)
-        else:
-            height_map = self.decode_satellite_height(sat, sat_pos, height, width)[0]
+        height_map = self.decode_satellite_height(sat, sat_pos, height, width,
+                                                  satellite_mask if self.satellite_encoder.side else None)
         phi = self.alignment_head(sat, sat_pos, satellite_mask,
                                   satellite_hw=[(height, width)], alignment_init=alignment_init)
-        geo = {'phi': phi[0], 'satellite_height': height_map}
+        geo = {'phi': phi[0], 'satellite_height': height_map[0]}
         if alignment_init is not None:
             geo['alignment_init'] = torch.as_tensor(alignment_init, device=phi.device, dtype=torch.float32).reshape(-1, 8)[0]
         return geo
 
-    def decode_satellite_height(self, satellite, satellite_pos, height, width):
-        """Decode signed relative height from final Satellite Spatial Tokens."""
-        height_map, _ = self.satellite_height_head(
-            satellite[:, 1:], height, width, patch_start_idx=0, pos=satellite_pos[:, 1:])
+    def decode_satellite_height(self, satellite, satellite_pos, height, width, mask=None):
+        """Attend across active patches, then upsample the whole mosaic once."""
+        patches, pos = satellite[:, 1:], satellite_pos[:, 1:]
+        indices = None
+        if mask is not None:
+            valid = mask[0, 1:].nonzero().flatten()
+            patches, pos = patches[:, valid], pos[:, valid]
+            y, x = (pos[0] - 1).unbind(-1)
+            indices = y * (width // self.patch_size) + x
+        height_map, _ = self.satellite_height_head(patches, height, width, pos=pos, patch_indices=indices)
         return height_map[:, 0]
 
     def solve_uav_only(self, x0, pos, calls=16):

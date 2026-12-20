@@ -12,6 +12,8 @@ import torch
 from safetensors.torch import load_file
 from torch.nn.utils.rnn import pad_sequence
 
+from .visibility import visibility_probabilities, visibility_schedule
+
 # Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
 _CHECKPOINT_KEYS = [
     (r"base\.patch_embed_encoder\.mask_token", None),       # DINOv2's masked-training token, unused at inference
@@ -110,19 +112,19 @@ def predict(model, sample, steps=16, *, overlap=0):
         initial_z[:overlap] += sample['overlap_offset']
     z, geo = model.solve(x0, pos, sat, calls=steps, initial_z=initial_z, satellite_mask=mask,
                          alignment_init=alignment_init(sample, x0.device))
-    output = {**model.decode(z, h, w, pos), 'geo_state': geo}
+    output = dict(model.decode(z, h, w, pos), geo_state=geo)
     if overlap:
         output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
     return output
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, rdd=None, backprop_mode=None, joint_mask_prob=0.5):
+    def __init__(self, model, criterion, rdd=None, backprop_mode=None, joint_mask_prob=0.8):
         super().__init__()
         self.model = model
         self.criterion = criterion
         self.rdd = None if backprop_mode == 'full' else rdd
-        self.joint_mask_prob = joint_mask_prob
+        self.visibility_probs = visibility_probabilities(1., joint_mask_prob)
         self.rollout_info = {}
 
     def solve_states(self, x0, pos, tokens, positions, mask, calls):
@@ -142,36 +144,18 @@ class TrainingStep(torch.nn.Module):
                                            initial_z=z, satellite0=tokens)
 
     def _tile_window(self, sample, calls):
-        """Use a partial UAV/map view to initialize the full chunk, keeping the first camera fixed."""
+        """Encode once, update visible states and supervise the original full chunk."""
         model = self.model
         x0, pos, h, w = uav_inputs(model, sample)
         encoded, mask = satellite_inputs(model, sample)
-        base, positions = model.satellite_tokens(encoded)
-        prefix = len(x0) // 2
-        tiles = sample.get('prefix_tiles', ())
-        warmup = 0
-        z, sat = None, base
-        if model.training and tiles and prefix >= 2 and calls >= 2 and random.random() < self.joint_mask_prob:
-            warmup = calls // 2
-            # Keep the original mosaic coordinates, even when active tiles are non-contiguous.
-            indices = torch.arange(base.size(1), device=base.device).view(len(encoded['slots']), -1)
-            visible = indices[tiles].flatten()
-            with torch.no_grad():
-                uav, history = model.solve_iterations(x0[:prefix], pos[:prefix], base[:, visible],
-                                                       positions[:, visible], mask[:, visible], calls=warmup)
-            # Rebuild autocast weights with gradients for the supervised phase.
-            torch.clear_autocast_cache()
-            overlap = slice(prefix - 2, prefix)
-            z = x0.clone()
-            z[overlap] += uav[-2:] - x0[overlap]
-            sat = base.clone()
-            sat[:, visible] = model.satellite_encoder.with_history(base[:, visible], history)
-        self.rollout_info = dict(backprop_mode='full', train_solver_calls=calls, pre_calls=warmup,
-                                 grad_calls=calls - warmup, active_tiles=len(encoded['slots']),
-                                 history_tiles=len(tiles) if warmup else 0, history_frames=prefix if warmup else 0)
-        calls -= warmup
-        z, sat = model.solve_iterations(x0, pos, sat, positions, mask, calls=calls, initial_z=z, satellite0=base)
-        geo = model.satellite_readout(sat, positions, encoded['grid_size'], mask, sample['alignment_init'])
+        probs = self.visibility_probs
+        mode = random.choices(list(probs), weights=list(probs.values()))[0] if model.training else 'offline'
+        mode, schedule = visibility_schedule(len(x0), encoded['ids'], calls, mode)
+        self.rollout_info = dict(backprop_mode='full', train_solver_calls=calls, grad_calls=calls,
+                                 visibility_mode=mode, visibility_probs=probs, active_tiles=len(encoded['slots']),
+                                 visibility=[stage._asdict() for stage in schedule] if schedule else [])
+        z, geo = model.solve(x0, pos, encoded, calls=calls, satellite_mask=mask,
+                             alignment_init=sample['alignment_init'], schedule=schedule)
         pred = dict(model.decode(z, h, w, pos), geo_state=geo)
         return pred, self.criterion(pred, sample)
 
@@ -311,7 +295,8 @@ def make_args(default_config=None):
     for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
         parser.add_argument('--' + name, type=float)
     parser.add_argument('--image-size', type=int, nargs=2)
-    parser.add_argument('--joint-mask-prob', type=float, default=0.5)
+    parser.add_argument('--joint-mask-prob', type=float, default=0.8,
+                        help='Final masked fraction for tiled training. Set to 0 for offline only.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
     parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
     parser.add_argument('--backprop-mode', choices=('full', 'rdd'), default='rdd' if config.get('rdd') else 'full',
@@ -319,6 +304,8 @@ def make_args(default_config=None):
     parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25, crop_jitter_patches=0)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
+    if not 0 <= args.joint_mask_prob <= 1:
+        parser.error('--joint-mask-prob must be in [0, 1]')
     args.canonical_options = config.get('canonical', {})
     args.frame_sampling = config.get('frame_sampling')
     args.satellite_crop = config.get('satellite_crop', {})

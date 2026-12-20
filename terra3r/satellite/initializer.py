@@ -35,7 +35,6 @@ class InitializationResult:
     source: str
     confidence: float | None = None
     noisy_prior: InitialPosePrior | None = None
-    pose: torch.Tensor | None = None
 
 
 def crop_sample(images, crop, prior, patch_size):
@@ -101,4 +100,4 @@ class PriorAssistedInitializer:
         crop = self.manager.crop_from_pose(pose, prior.intrinsics, image_hw, self.ground_z,
                                            heading_rad=heading, extra_padding_m=self.initial_padding_m)
         noisy = InitialPosePrior(xy, heading, roll, pitch, agl, prior.intrinsics)
-        return InitializationResult(True, crop, 'prior_assisted', None, noisy, pose)
+        return InitializationResult(True, crop, 'prior_assisted', None, noisy)

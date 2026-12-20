@@ -15,6 +15,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
+from .visibility import visibility_probabilities
 from .validation import (se3_xy_trajectory_error, trajectory_metrics,
                          validation_rollout, geometry_metrics, alignment_metrics,
                          average_metrics, satellite_ablation_inputs)
@@ -135,6 +136,9 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                     desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
     for step in progress:
+        if training_step_factory is None and model.satellite_encoder.side:
+            step_module.visibility_probs = visibility_probabilities(
+                (step + 1) / args.steps, args.joint_mask_prob, config['train'].get('visibility_curriculum'))
         optimizer.zero_grad(set_to_none=True)
         validate = (step + 1) % args.validate_every == 0 or step + 1 == args.steps
         measure = rank == 0 and ((step + 1) % args.log_every == 0 or validate)
@@ -218,11 +222,13 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
 
-                        def rollout(calls):
+                        def rollout(calls, stream_seed=None):
                             return validation_rollout(model, val, calls, None, ablation_metrics,
-                                                      uav_inputs, baseline_call=args.solver_calls)[0]
+                                                      uav_inputs, baseline_call=args.solver_calls, stream_seed=stream_seed,
+                                                      canonical_options=args.canonical_options)[0]
 
-                        for call, metrics in rollout(eval_calls).items():
+                        seed = args.seed + index if model.satellite_encoder.side and args.joint_mask_prob else None
+                        for call, metrics in rollout(eval_calls, seed).items():
                             records[call].append(metrics)
                         for name, image in variants.items():
                             val['satellite'] = image
