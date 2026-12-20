@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .block import SolverBlock, SatelliteCrossBlock
+from .cameras import pose_enc_to_extri_intri
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead, alignment_mlp
 from .layers import recompute
@@ -64,8 +65,9 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
                                                      self.block.g_frame, patch_size=patch_size)
-        self.scale_head = alignment_mlp(2 * head_dim, 1, bias=[math.log(256.)])
-        self.gravity_head = alignment_mlp(2 * head_dim, 3, bias=[0., 0., -1.])
+        geometry_dim = 4 * head_dim + 2  # camera and spatial means at two layers, fx/W and fy/H
+        self.scale_head = alignment_mlp(geometry_dim, 1, bias=[math.log(256.)])
+        self.gravity_head = alignment_mlp(geometry_dim, 3, bias=[0., 0., -1.])
         if tile_size:
             head_kw['rope'] = RotaryPositionEmbedding2D(frequency=100)
             head_kw['rope'].sparse = True
@@ -193,31 +195,41 @@ class Terra3RNetwork(nn.Module):
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs
+    def decode_geometry(self, features, pose_enc):
+        """Aggregate frame predictions in the shared canonical coordinate system."""
+        # Unit image dimensions yield fx/W and fy/H directly from the predicted FOVs.
+        c2w, intrinsics = pose_enc_to_extri_intri(pose_enc.float(), (1, 1))
+        focal = intrinsics.detach()[:, :2, :2].diagonal(dim1=-2, dim2=-1)
+        geometry = torch.cat((features.float(), focal), dim=-1)
+        log_scale = self.scale_head(geometry).float().mean(0)
+        up_camera = F.normalize(self.gravity_head(geometry).float(), dim=-1)
+        # Keep the small C2W rotation in FP32 even under autocast.
+        up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
+        return F.normalize(up_world.mean(0), dim=-1), log_scale
+
     def decode(self, z, H, W, pos, *, cache_depth=False):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
         world_points_conf, pose_enc (S, 9). Decode all views together when retaining depth activations."""
         S = z.shape[0]
         chunk = S if cache_depth else self.decode_chunk_size
-        rays, depth, cam_tokens = [], [], []
+        rays, depth, cam_tokens, geometry = [], [], [], []
         for s in range(0, S, chunk):
             f, p = z[s:s + chunk], pos[s:s + chunk]
-            ray_out, ray_features = self.ray_head(f, H=H, W=W, patch_start_idx=self.patch_start_idx, pos=p)
+            ray_out, camera, pooled = self.ray_head(f, H, W, self.patch_start_idx, p, return_geometry=True)
             depth_out, _ = recompute(self.training and self.refiner.tiled and not cache_depth, self.depth_head,
                                      f, H, W, self.patch_start_idx, p)
             rays.append(ray_out)
             depth.append(depth_out)
-            cam_tokens.append(ray_features[:, 0])
+            cam_tokens.append(camera)
+            geometry.append(pooled)
         cat = lambda xs: xs[0] if len(xs) == 1 else torch.cat(xs, dim=0)  # noqa: E731
         rays = cat(rays).movedim(1, -1).contiguous().view(S, H, W, 6)
         depth, conf = torch.split(cat(depth).movedim(1, -1).contiguous(), [1, 1], dim=-1)
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
-        camera_features = cat(cam_tokens)
-        pose_enc = self.camera_head(camera_features)
-        geometry = torch.cat((camera_features[0], camera_features.mean(0)))
-        gravity = F.normalize(self.gravity_head(geometry).float(), dim=-1)
-        log_scale = self.scale_head(geometry).float()
+        pose_enc = self.camera_head(cat(cam_tokens))
+        gravity, log_scale = self.decode_geometry(cat(geometry), pose_enc)
         return {
             "gravity": gravity, "log_scale": log_scale,
             "world_points": world_points,

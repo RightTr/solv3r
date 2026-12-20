@@ -108,9 +108,15 @@ Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
 extends the crop by one tile on a random side before coverage filtering. Validation and inference
 skip this augmentation. Labels use the resulting crop transform.
 
-The UAV decoder concatenates the first and mean camera features from the
-ray decoder. Two heads predict absolute log scale in pixels per canonical
-unit and the unit world-up vector. The final SAH attention reads the same view
+For each frame, the ray decoder supplies the camera token and mean spatial
+token at the midpoint and final layer. Both heads also receive the predicted
+normalized focal lengths (`fx/W`, `fy/H`) with gradients detached. The chunk
+uses the mean log pixel scale across all frames. Each camera predicts a unit
+up vector, which its predicted camera-to-world rotation maps into the common
+reconstruction frame before averaging and normalization. GSD converts pixels
+to metres outside the decoder.
+
+The final SAH attention reads the same view
 twice with shared QKV projections. XY RoPE and relative values use mosaic-axis
 offsets from prior XY. The predicted XY residual is added directly in those
 axes in units of 256 pixels. Yaw RoPE rotates patch offsets around the full
@@ -118,7 +124,7 @@ mosaic centre into the prior heading frame. The yaw readout uses unmodified
 values and predicts an angular residual in radians. Both start at zero. Without a
 prior, the reference is the mosaic centre with yaw zero. The height decoder
 keeps its mosaic coordinates. Start from the Solv3R base weights when
-switching from the old eight-output alignment head.
+switching from an older head with a different feature width.
 
 ## Satellite ablation
 

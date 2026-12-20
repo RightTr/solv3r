@@ -108,18 +108,28 @@ class DecoderHead(nn.Module):
         else:
             self.head = nn.Linear(embed_dim, out_dim * patch_size * patch_size)
 
-    def tokens(self, x, pos=None):
-        """Transformer features (B, N, embed_dim) before the final norm; token 0 feeds the camera head."""
+    def tokens(self, x, pos=None, *, return_mid=False):
+        """Read the midpoint and final layer in the same transformer pass."""
         x = self.proj_in(x)
-        for blk in self.blocks:
+        for i, blk in enumerate(self.blocks):
+            if return_mid and i == len(self.blocks) // 2:
+                mid = x
             x = blk(x, pos=pos)
-        return x
+        if return_mid and not self.blocks:
+            mid = x
+        return (mid, x) if return_mid else x
 
-    def forward(self, x, H, W, patch_start_idx=0, pos=None):
-        """x (B, N, in_dim) -> (B, out_dim, H, W) and the transformer features."""
+    def forward(self, x, H, W, patch_start_idx=0, pos=None, *, return_geometry=False):
+        """Decode dense outputs and optionally pool per-frame geometry for alignment."""
         B = x.shape[0]
         ph, pw = H // self.patch_size, W // self.patch_size
-        features = self.tokens(x, pos)
+        if return_geometry:
+            mid, features = self.tokens(x, pos, return_mid=True)
+            # Keep the camera token separate from spatial pooling. Skip all registers.
+            geometry = torch.cat((mid[:, 0], mid[:, patch_start_idx:].mean(1),
+                                  features[:, 0], features[:, patch_start_idx:].mean(1)), dim=-1)
+        else:
+            features = self.tokens(x, pos)
         x = self.norm(features)[:, patch_start_idx:]
         if self.head_type == "conv":
             x = x.permute(0, 2, 1).reshape(B, -1, ph, pw)
@@ -129,6 +139,8 @@ class DecoderHead(nn.Module):
                 x = self.head(x.float())
                 x = x.transpose(-1, -2).view(B, -1, ph, pw)
                 x = F.pixel_shuffle(x, self.patch_size)
+        if return_geometry:
+            return x, features[:, 0], geometry
         return x, features
 
     def _conv(self, x, output_hw, origins=None, margin=0):
