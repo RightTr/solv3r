@@ -61,7 +61,7 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
-                                                     self.block.g_frame, absolute_xy=bool(tile_size))
+                                                     self.block.g_frame, absolute=bool(tile_size))
         if tile_size:
             self.alignment_head.final_frame.attn.rope.sparse = True
             head_kw['rope'] = self.alignment_head.final_frame.attn.rope

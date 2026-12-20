@@ -33,8 +33,8 @@ def load_inference_model(weights, config, initialization=None):
     model = Terra3RNetwork(**config)
     if initialization is None:
         initialization = 'initial_correction_view_v1'
-    if initialization == 'initial_correction_view_v1':
-        model.alignment_head.absolute_xy = False
+    if initialization in ('initial_correction_view_v1', 'absolute_xy_view_v2'):
+        model.alignment_head.initialization = initialization
     elif initialization != model.alignment_head.initialization:
         raise ValueError(f'Incompatible SAH initialization: {initialization}')
     state = {k: v for k, v in weights.items() if not k.startswith('matching_head.')}

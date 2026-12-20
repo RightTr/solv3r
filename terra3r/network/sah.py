@@ -16,22 +16,20 @@ def activate_phi(raw):
 
 class SatelliteAlignmentHead(nn.Module):
     """Predict alignment in the satellite raster's pixel coordinates."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, absolute_xy=True):
+    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, absolute=True):
         super().__init__()
-        self.absolute_xy = absolute_xy
+        self.initialization = 'absolute_view_v3' if absolute else 'initial_correction_view_v1'
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.norm = nn.LayerNorm(embed_dim)
         self.readout = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 8))
         nn.init.normal_(self.readout[-1].weight, std=1e-4)
         nn.init.zeros_(self.readout[-1].bias)
-        if absolute_xy:
-            nn.init.zeros_(self.readout[-1].weight[6:])
         self.register_buffer('phi0', torch.tensor((0., 0., 1., 1., 0., math.log(256.), 0., 0.)))
-
-    @property
-    def initialization(self):
-        return 'absolute_xy_view_v2' if self.absolute_xy else 'initial_correction_view_v1'
+        if absolute:
+            nn.init.zeros_(self.readout[-1].weight[6:])
+            with torch.no_grad():
+                self.readout[-1].bias.copy_(self.phi0)
 
     def initialize_from(self, satellite_frame, satellite_gates):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
@@ -45,17 +43,19 @@ class SatelliteAlignmentHead(nn.Module):
         batch = satellite_tokens.shape[0]
         view = self.final_frame(satellite_tokens, self.final_gates, satellite_pos, mask)[:, 0]
         raw = self.readout(self.norm(view)).float()
-        base = self.phi0.expand(batch, -1) if alignment_init is None else torch.as_tensor(
-            alignment_init, device=raw.device, dtype=raw.dtype).reshape(batch, 8)
-        if not self.absolute_xy and alignment_init is not None:
-            return activate_phi(base + raw)
+        if self.initialization != 'absolute_view_v3':
+            base = self.phi0 if alignment_init is None else torch.as_tensor(
+                alignment_init, device=raw.device, dtype=raw.dtype).reshape(batch, 8)
+            if self.initialization == 'initial_correction_view_v1' and alignment_init is not None:
+                return activate_phi(base + raw)
+            raw = torch.cat((base[..., :6] + raw[:, :6], raw[:, 6:]), dim=-1)
         wh = torch.as_tensor(satellite_hw, device=raw.device, dtype=raw.dtype).reshape(batch, 2).flip(-1)
-        if self.absolute_xy:
+        if self.initialization != 'initial_correction_view_v1':
             # Pixel centres start at zero. Leave XY unbounded for off-map cameras.
             xy = (raw[:, 6:] + .5) * wh - .5
         else:
             xy = raw[:, 6:] + wh / 2
-        return activate_phi(torch.cat((base[:, :6] + raw[:, :6], xy), dim=-1))
+        return activate_phi(torch.cat((raw[:, :6], xy), dim=-1))
 
 
 def satellite_axes(phi):

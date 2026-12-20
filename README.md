@@ -108,8 +108,8 @@ Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
 extends the crop by one tile on a random side before coverage filtering. Validation and inference
 skip this augmentation. Labels use the resulting crop transform.
 
-The tiled SAH reads the shared view token and predicts eight values. Gravity,
-yaw and log scale refine the pose prior. The last two values directly predict
+The tiled SAH predicts gravity, yaw and log scale directly from the shared
+view token without adding a pose prior. The last two values directly predict
 the first camera's XY in normalized mosaic coordinates, which are converted
 to pixels without clipping. The XY prior selects tiles and provides the
 evaluation baseline. The map decoder predicts relative height only.
