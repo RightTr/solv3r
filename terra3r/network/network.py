@@ -10,6 +10,7 @@ from torch import nn
 from .block import SolverBlock, SatelliteCrossBlock
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead
+from .layers import recompute
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
@@ -103,16 +104,18 @@ class Terra3RNetwork(nn.Module):
         encoder = self.satellite_encoder
         if encoder.side and satellite_mask is None:
             satellite_mask = encoder.tile_mask(satellite, None)
+        # An all-true mask can prevent SDPA from using its fastest unmasked kernel.
+        mask = None if satellite.get('all_tiles_valid') else satellite_mask
         initial = encoder.restore(satellite, sat0) if encoder.side else sat0
         if schedule is None:
-            z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
+            z, sat = self.solve_iterations(x0, pos, initial, sat_pos, mask, calls=calls,
                                            initial_z=initial_z, satellite0=sat0)
         else:
-            z, sat = self._masked_solve(x0, pos, sat0, sat_pos, satellite_mask, schedule,
+            z, sat = self._masked_solve(x0, pos, sat0, sat_pos, mask, schedule,
                                         x0 if initial_z is None else initial_z, initial)
         if encoder.side:
             encoder.remember(satellite, sat, satellite_mask)
-        geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], satellite_mask, alignment_init)
+        geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], mask, alignment_init)
         return z, geo
 
     def _masked_solve(self, x0, pos, sat0, sat_pos, mask, schedule, z, sat):
@@ -137,11 +140,12 @@ class Terra3RNetwork(nn.Module):
             seen.update(active)
             previous = active
             inputs, positions = x0[f][None], pos[f][None]
-            base, coords, valid = sat0[:, t], sat_pos[:, t], mask[:, t]
+            base, coords = sat0[:, t], sat_pos[:, t]
+            valid = None if mask is None else mask[:, t]
             injections = uav_inj[f], sat_inj[:, t]
             for _ in range(steps):
-                uav, spatial = self.solver_step(uav, inputs, positions, base, spatial, coords, valid,
-                                                injections=injections)
+                uav, spatial = self._step(uav, inputs, positions, base, spatial, coords, valid,
+                                          injections=injections)
             z = z.index_copy(0, f, uav[0])
             sat = sat.index_copy(1, t, spatial)
         return z, sat
@@ -160,15 +164,14 @@ class Terra3RNetwork(nn.Module):
         return geo
 
     def decode_satellite_height(self, satellite, satellite_pos, height, width, mask=None):
-        """Attend across active patches, then upsample the whole mosaic once."""
+        """Tile batches share a single global height transformer and map coordinate frame."""
         patches, pos = satellite[:, 1:], satellite_pos[:, 1:]
-        indices = None
-        if mask is not None:
-            valid = mask[0, 1:].nonzero().flatten()
-            patches, pos = patches[:, valid], pos[:, valid]
-            y, x = (pos[0] - 1).unbind(-1)
-            indices = y * (width // self.patch_size) + x
-        height_map, _ = self.satellite_height_head(patches, height, width, pos=pos, patch_indices=indices)
+        if self.satellite_encoder.side:
+            grid_hw = height // self.patch_size, width // self.patch_size
+            valid = mask[0, 1:] if mask is not None else None
+            return self.satellite_height_head.tiled_height(
+                patches, pos, valid, grid_hw, self.satellite_encoder.side, self.decode_chunk_size)
+        height_map, _ = self.satellite_height_head(patches, height, width, pos=pos)
         return height_map[:, 0]
 
     def solve_uav_only(self, x0, pos, calls=16):
@@ -181,6 +184,13 @@ class Terra3RNetwork(nn.Module):
         uav = self.block.inj(norm(x0.flatten(0, 1)))
         sat = None if satellite0 is None else self.refiner.satellite_inj(norm(satellite0))
         return uav, sat
+
+    def _step(self, z, x0, pos, base, sat, coords, mask, metrics=None, injections=None):
+        enabled = self.training and self.refiner.tiled and metrics is None and sat is not None
+        # Small stages save little compute. Large mosaics need the full memory savings.
+        tokens = z.size(1) * z.size(2) + sat.size(1) if enabled else 0
+        return recompute(enabled, self.solver_step, z, x0, pos, base, sat, coords, mask, metrics, injections,
+                         cache_attention=z.is_cuda and 8192 <= tokens <= 12288)
 
     def solver_step(self, z, x0, pos, satellite0=None, satellite_state=None, satellite_pos=None,
                     satellite_mask=None, metrics=None, injections=None):
@@ -213,8 +223,8 @@ class Terra3RNetwork(nn.Module):
         injections = self._injections(x0, satellite0) if calls > 0 else None
         for _ in range(calls):
             metrics = {} if satellite0 is not None and cross_metrics is not None else None
-            z, satellite = self.solver_step(z, x0, pos, satellite0, satellite, satellite_pos,
-                                             satellite_mask, metrics, injections)
+            z, satellite = self._step(z, x0, pos, satellite0, satellite, satellite_pos,
+                                      satellite_mask, metrics, injections)
             if metrics is not None:
                 valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
                 metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
@@ -232,7 +242,8 @@ class Terra3RNetwork(nn.Module):
         for s in range(0, S, self.decode_chunk_size):
             f, p = z[s:s + self.decode_chunk_size], pos[s:s + self.decode_chunk_size]
             ray_out, ray_features = self.ray_head(f, H=H, W=W, patch_start_idx=self.patch_start_idx, pos=p)
-            depth_out, _ = self.depth_head(f, H=H, W=W, patch_start_idx=self.patch_start_idx, pos=p)
+            depth_out, _ = recompute(self.training and self.refiner.tiled, self.depth_head,
+                                     f, H, W, self.patch_start_idx, p)
             rays.append(ray_out)
             depth.append(depth_out)
             cam_tokens.append(ray_features[:, 0])

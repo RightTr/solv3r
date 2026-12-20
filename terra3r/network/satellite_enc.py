@@ -76,12 +76,20 @@ class SatelliteEnc(nn.Module):
             image = F.pad(image, (0, -w % n, 0, -h % n))
         tiles = image.unfold(1, n, n).unfold(2, n, n)
 
+        if memory is None:
+            # Independent DINO sequences, batched only along the image dimension.
+            grid = tiles.permute(1, 2, 0, 3, 4)
+            indices = torch.as_tensor(slots, device=image.device)
+            rows, cols = indices // grid.size(1), indices % grid.size(1)
+            active = grid[rows, cols]
+            if len(active) <= 16:
+                return encode(active)
+            return torch.cat([encode(batch) for batch in active.split(16)])
+
         def encode_tile(slot):
             row, col = divmod(slot, tiles.size(2))
             return encode(tiles[:, row, col].unsqueeze(0))[0]
 
-        if memory is None:
-            return torch.stack([encode_tile(slot) for slot in slots])
         return memory.gather(ids, slots, encode_tile, images.device)
 
     def forward(self, images, features=None, *, ids=(), slots=None, memory=None):

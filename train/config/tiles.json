@@ -1,6 +1,7 @@
 {
   "model": {
-    "tile_size": 252
+    "tile_size": 252,
+    "decode_chunk_size": 4
   },
   "paths": {
     "split": "train/config/movingdrone.json",

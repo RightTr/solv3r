@@ -7,6 +7,34 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
+
+
+_FUSED_ATTENTION = {
+    torch.ops.aten._scaled_dot_product_flash_attention.default,
+    torch.ops.aten._scaled_dot_product_efficient_attention.default,
+    torch.ops.aten._scaled_dot_product_cudnn_attention.default,
+}
+
+
+def _attention_policy(ctx, op, *args, **kwargs):
+    # Cache fused global/cross attention outputs only. Never retain a dense score matrix.
+    if op in _FUSED_ATTENTION and args[0].size(-2) >= 2048:
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _attention_contexts():
+    return create_selective_checkpoint_contexts(_attention_policy)
+
+
+def recompute(enabled, fn, *args, cache_attention=False, **kwargs):
+    """The solver and dense heads are deterministic and have no dropout."""
+    if enabled and torch.is_grad_enabled():
+        if cache_attention:
+            kwargs['context_fn'] = _attention_contexts
+        return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=False, **kwargs)
+    return fn(*args, **kwargs)
 
 
 class Attention(nn.Module):

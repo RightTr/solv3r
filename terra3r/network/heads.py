@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .layers import Block
+from .layers import Block, recompute
 
 
 def uv_grid(width, height, aspect_ratio, dtype=None, device=None):
@@ -49,6 +49,18 @@ def _concat_uv(x: Tensor, aspect_ratio: float) -> Tensor:
     uv = uv_grid(w, h, aspect_ratio=aspect_ratio, dtype=x.dtype, device=x.device)
     uv = uv.permute(2, 0, 1).unsqueeze(0).expand(x.shape[0], -1, -1, -1)
     return torch.cat([x, uv], dim=1)
+
+
+def _tile_uv(x, origins, grid_hw, scale, margin):
+    """Sample the full mosaic's UV grid at tile pixel centres, including the halo."""
+    h, w = (n * scale for n in grid_hw)
+    offsets = torch.arange(x.size(-1), device=x.device) - margin
+    y, col = (origins[..., None] * scale + offsets).unbind(1)
+    diagonal = (h * h + w * w) ** .5
+    u = (2 * col + 1 - w) / diagonal
+    v = (2 * y + 1 - h) / diagonal
+    uv = torch.stack(torch.broadcast_tensors(u[:, None, :], v[:, :, None]), 1)
+    return torch.cat((x, uv.to(x.dtype)), 1)
 
 
 class ResidualConvBlock(nn.Module):
@@ -103,39 +115,96 @@ class DecoderHead(nn.Module):
             x = blk(x, pos=pos)
         return x
 
-    def forward(self, x, H, W, patch_start_idx=0, pos=None, patch_indices=None):
+    def forward(self, x, H, W, patch_start_idx=0, pos=None):
         """x (B, N, in_dim) -> (B, out_dim, H, W) and the transformer features."""
         B = x.shape[0]
         ph, pw = H // self.patch_size, W // self.patch_size
         features = self.tokens(x, pos)
         x = self.norm(features)[:, patch_start_idx:]
-        if patch_indices is not None:
-            # Restore raster order only after joint attention, leaving missing tiles zero.
-            x = x.new_zeros(B, ph * pw, x.size(-1)).index_copy_(1, patch_indices, x)
         if self.head_type == "conv":
-            aspect_ratio = W / H
             x = x.permute(0, 2, 1).reshape(B, -1, ph, pw)
-            for block in self.upsample_blocks:
-                x = _concat_uv(x, aspect_ratio)
-                for layer in block:
-                    x = layer(x)
-            x = F.interpolate(x, (H, W), mode="bilinear", align_corners=False)
-            x = _concat_uv(x, aspect_ratio)
-            with torch.amp.autocast("cuda", enabled=False):
-                x = self.output_block(x.float())
+            x = self._conv(x, (H, W))
         else:
             with torch.amp.autocast("cuda", enabled=False):
                 x = self.head(x.float())
                 x = x.transpose(-1, -2).view(B, -1, ph, pw)
                 x = F.pixel_shuffle(x, self.patch_size)
-        if patch_indices is not None:
-            valid = torch.zeros(ph * pw, device=x.device, dtype=torch.bool)
-            valid[patch_indices] = True
-            blocks = x.unflatten(-2, (ph, self.patch_size)).unflatten(-1, (pw, self.patch_size))
-            blocks.masked_fill_(~valid.view(ph, 1, pw, 1), 0.)
-            if x.size(1) == 2:
-                blocks[:, 1].masked_fill_(~valid.view(ph, 1, pw, 1), -torch.inf)
         return x, features
+
+    def _conv(self, x, output_hw, origins=None, margin=0):
+        h, w = output_hw
+        grid_hw = h // self.patch_size, w // self.patch_size
+        scale = 1
+        for block in self.upsample_blocks:
+            x = (_concat_uv(x, w / h) if origins is None else
+                 _tile_uv(x, origins, grid_hw, scale, margin))
+            for layer in block:
+                x = layer(x)
+            scale *= 2
+            if margin:
+                # Each stage doubles the halo then consumes five pixels in 3x3 convolutions.
+                x = x[..., margin:-margin, margin:-margin]
+        if origins is None:
+            x = F.interpolate(x, output_hw, mode="bilinear", align_corners=False)
+            x = _concat_uv(x, w / h)
+        else:
+            # Keep half a patch per edge so interpolation has the same 14/8 ratio as the full image.
+            trim = margin - scale // 2
+            x = x[..., trim:-trim, trim:-trim]
+            size = x.size(-1) * self.patch_size // scale
+            x = F.interpolate(x, (size, size), mode="bilinear", align_corners=False)
+            x = _tile_uv(x, origins, grid_hw, self.patch_size, self.patch_size // 2)
+        with torch.amp.autocast("cuda", enabled=False):
+            return self.output_block(x.float())
+
+    def _tile_batch(self, features, lookup, origins, side):
+        margin = 5
+        offsets = torch.arange(-margin, side + margin, device=features.device)
+        rows, cols = (origins[..., None] + offsets).unbind(1)
+        ids = lookup[rows.clamp(0, lookup.size(0) - 1)[:, :, None],
+                     cols.clamp(0, lookup.size(1) - 1)[:, None, :]]
+        x = features[ids].permute(0, 3, 1, 2)
+        return self._conv(x, tuple(n * self.patch_size for n in lookup.shape), origins, margin)
+
+    def tiled_height(self, patches, pos, mask, grid_hw, side, chunk_size):
+        """Attend jointly, decode overlapping tile batches and blend single-channel heights."""
+        ph, pw = grid_hw
+        p = self.patch_size
+        origins = pos[0, ::side ** 2] - 1
+        if mask is not None:
+            valid = mask.nonzero().flatten()
+            if not valid.numel():
+                return patches.new_zeros((1, ph * p, pw * p), dtype=torch.float32)
+            patches, pos = patches[:, valid], pos[:, valid]
+            origins = origins[mask.view(-1, side ** 2).any(1)]
+        features = self.norm(recompute(self.training, self.tokens, patches, pos))[0]
+        # Store only integer indices over the bounding rectangle. Index 0 denotes a missing patch.
+        lookup = pos.new_zeros((ph, pw))
+        y, x = (pos[0] - 1).unbind(-1)
+        lookup[y, x] = torch.arange(1, len(x) + 1, device=pos.device)
+        features = F.pad(features, (0, 0, 1, 0))
+        tiles = torch.cat([recompute(self.training, self._tile_batch, features, lookup, batch, side)
+                           for batch in origins.split(chunk_size)])
+        return self._blend_tiles(tiles, origins, lookup, side)
+
+    def _blend_tiles(self, tiles, origins, lookup, side):
+        # Taper the half-patch overlap and normalize only where a neighbour contributed.
+        ph, pw = lookup.shape
+        p = self.patch_size
+        n = side * p
+        k = tiles.size(-1)
+        distance = torch.arange(k, device=tiles.device, dtype=tiles.dtype)
+        weight = torch.minimum(distance, distance.flip(0)).clamp(max=p)
+        weight = torch.outer(weight, weight)[None, None]
+        weighted = torch.cat((tiles * weight, weight.expand_as(tiles)), 1)
+        rows, cols = ((s + side - 1) // side for s in lookup.shape)
+        slots = origins[:, 0] // side * cols + origins[:, 1] // side
+        blocks = tiles.new_zeros((rows * cols, 2 * k * k)).index_copy_(0, slots, weighted.flatten(1))
+        values, weights = F.fold(blocks.T[None], (rows * n + p, cols * n + p), k, stride=n)[0]
+        start = p // 2
+        height = (values / weights.clamp_min(1))[start:start + ph * p, start:start + pw * p]
+        height = height.view(ph, p, pw, p).masked_fill((lookup == 0)[:, None, :, None], 0.)
+        return height.reshape(1, ph * p, pw * p)
 
 
 class CameraHead(nn.Module):

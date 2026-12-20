@@ -164,6 +164,10 @@ class TerraDataset(Dataset):
         if crop is None:
             raise RuntimeError('Noisy-prior crop initialization failed')
         sample.update(crop_sample(sample['rgb'], crop, initialization.noisy_prior, manager.patch_size))
+        if crop.tile_ids:
+            # Empty slots contain no valid patches. Check the active tiles in the CPU worker.
+            count = len(crop.tile_ids) * (manager.tile_size // manager.patch_size) ** 2
+            sample['all_tiles_valid'] = int(sample['satellite_patch_mask'].sum()) == count
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
 

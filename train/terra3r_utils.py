@@ -148,11 +148,15 @@ class TrainingStep(torch.nn.Module):
         model = self.model
         x0, pos, h, w = uav_inputs(model, sample)
         encoded, mask = satellite_inputs(model, sample)
+        encoded['all_tiles_valid'] = sample.get('all_tiles_valid', False)
         probs = self.visibility_probs
         mode = random.choices(list(probs), weights=list(probs.values()))[0] if model.training else 'offline'
         mode, schedule = visibility_schedule(len(x0), encoded['ids'], calls, mode)
+        side = model.satellite_encoder.side
+        rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
         self.rollout_info = dict(backprop_mode='full', train_solver_calls=calls, grad_calls=calls,
                                  visibility_mode=mode, visibility_probs=probs, active_tiles=len(encoded['slots']),
+                                 mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]),
                                  visibility=[stage._asdict() for stage in schedule] if schedule else [])
         z, geo = model.solve(x0, pos, encoded, calls=calls, satellite_mask=mask,
                              alignment_init=sample['alignment_init'], schedule=schedule)
