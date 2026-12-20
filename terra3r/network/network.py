@@ -98,57 +98,19 @@ class Terra3RNetwork(nn.Module):
         return tokens, torch.cat((pos.new_zeros(1, 1, 2), pos), dim=1)
 
     def solve(self, x0, pos, satellite, calls=16,
-              initial_z=None, satellite_mask=None, alignment_init=None, schedule=None):
-        """Solve one window with recurrent UAV and satellite states."""
+              initial_z=None, satellite_mask=None, alignment_init=None):
+        """Solve one window, optionally continuing a streaming tile memory."""
         sat0, sat_pos = self.satellite_tokens(satellite)
         encoder = self.satellite_encoder
         if encoder.side and satellite_mask is None:
             satellite_mask = encoder.tile_mask(satellite, None)
-        # An all-true mask can prevent SDPA from using its fastest unmasked kernel.
-        mask = None if satellite.get('all_tiles_valid') else satellite_mask
         initial = encoder.restore(satellite, sat0) if encoder.side else sat0
-        if schedule is None:
-            z, sat = self.solve_iterations(x0, pos, initial, sat_pos, mask, calls=calls,
-                                           initial_z=initial_z, satellite0=sat0)
-        else:
-            z, sat = self._masked_solve(x0, pos, sat0, sat_pos, mask, schedule,
-                                        x0 if initial_z is None else initial_z, initial)
+        z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
+                                       initial_z=initial_z, satellite0=sat0)
         if encoder.side:
             encoder.remember(satellite, sat, satellite_mask)
-        geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], mask, alignment_init)
+        geo = self.satellite_readout(sat, sat_pos, satellite['grid_size'], satellite_mask, alignment_init)
         return z, geo
-
-    def _masked_solve(self, x0, pos, sat0, sat_pos, mask, schedule, z, sat):
-        """One differentiable state per original frame and tile, with a fixed reference."""
-        encoder = self.satellite_encoder
-        uav_inj, sat_inj = self._injections(x0[None], sat0)
-        seen, previous = set(), set()
-        for steps, frames, tiles in schedule:
-            # Gather before both self- and cross-attention. Inactive states
-            # cannot affect attention, normalization or the active state scale.
-            f = torch.as_tensor(frames, device=x0.device)
-            t = encoder.token_indices(tiles, x0.device)
-            uav, spatial = z[f][None], sat[:, t]
-            active = set(tiles)
-            returning = [i for i, key in enumerate(tiles) if key in seen and key not in previous]
-            if returning:
-                # Only re-entering tiles need the same history adapter as real streaming.
-                # The shared view and continuously visible patches stay recurrent.
-                idx = encoder.token_indices(returning, x0.device)[1:]
-                restored = encoder.with_history(sat0[:, t[idx]], spatial[:, idx])
-                spatial = spatial.index_copy(1, idx, restored)
-            seen.update(active)
-            previous = active
-            inputs, positions = x0[f][None], pos[f][None]
-            base, coords = sat0[:, t], sat_pos[:, t]
-            valid = None if mask is None else mask[:, t]
-            injections = uav_inj[f], sat_inj[:, t]
-            for _ in range(steps):
-                uav, spatial = self._step(uav, inputs, positions, base, spatial, coords, valid,
-                                          injections=injections)
-            z = z.index_copy(0, f, uav[0])
-            sat = sat.index_copy(1, t, spatial)
-        return z, sat
 
     def satellite_readout(self, sat, sat_pos, grid_hw, satellite_mask=None, alignment_init=None):
         """Decode the final alignment and relative height from satellite tokens."""

@@ -1,6 +1,5 @@
 """Terra3R validation metrics, convergence tracing and ablations."""
 import math
-import random
 from pathlib import Path
 from itertools import zip_longest
 
@@ -10,7 +9,6 @@ import torch.nn.functional as F
 from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 from .terra3r_utils import satellite_inputs
-from .visibility import visibility_schedule
 
 
 def satellite_ablation_inputs(dataset, sample, patch_size, seed):
@@ -286,8 +284,7 @@ def token_rms_delta(current, previous):
 DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_error_increase': .05}
 
 
-def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16,
-                       stream_seed=None, canonical_options=None):
+def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
     """Evaluate fixed calls, with optional extra evaluations for adaptive stopping."""
     x0, pos, h, w = uav_inputs(model, sample)
     encoded, sat_mask = satellite_inputs(model, sample)
@@ -325,18 +322,6 @@ def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_input
                 values[call].update({key: float(value) for key, value in cross[0].items()})
             if call == baseline_call:
                 outputs[call] = output
-    if stream_seed is not None and model.satellite_encoder.side and len(x0) >= 4 and baseline_call >= 2:
-        # Same input, reference frame and solver budget as the full-visibility baseline.
-        _, schedule = visibility_schedule(len(x0), encoded['ids'], baseline_call, 'streaming',
-                                          rng=random.Random(stream_seed))
-        z, geo = model.solve(x0, pos, encoded, calls=baseline_call, satellite_mask=sat_mask,
-                             alignment_init=sample['alignment_init'], schedule=schedule)
-        pred = model.decode(z, h, w, pos)
-        canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **(canonical_options or {}))
-        xy = project_to_satellite(canonical['cameras'], geo['phi'])
-        error = (xy - sample['satellite_camera_pixels']).norm(dim=-1) * sample['satellite_gsd']
-        values[baseline_call].update(masked_stream_xy_m=float(error.mean()),
-                                     masked_stream_tail_xy_m=float(error[schedule[-1].frames[2:]].mean()))
     return values, trace, outputs
 
 

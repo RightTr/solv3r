@@ -168,7 +168,7 @@ class SatelliteCropManager:
             if mask.any():
                 tiles[r, c] = image, mask
         if not tiles:
-            raise ValueError('No valid DOP tiles intersect the predicted footprint')
+            return None
 
         # Keep geographic IDs stable and rebase the mosaic on the retained tiles.
         ids = tuple(sorted(tiles))
@@ -216,7 +216,9 @@ class SatelliteCropManager:
         pose, intrinsics = (torch.as_tensor(x, device=self.image.device, dtype=torch.float64) for x in (c2w, intrinsics))
         corners, valid = self.ground_corners(pose, intrinsics, image_hw, ground_z)
         if valid.sum() < (4 if self.tile_size else 3):
-            raise ValueError('camera rays do not intersect the requested ground plane in front of the camera')
+            if self.tile_size:
+                return None
+            raise ValueError('Invalid ground footprint')
         heading = float(torch.atan2(pose[1, 0], pose[0, 0])) if heading_rad is None else heading_rad
         return self.crop_from_footprint(corners[valid], heading,
                                         gsd=gsd, extra_padding_m=extra_padding_m)

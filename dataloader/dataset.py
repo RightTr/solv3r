@@ -103,7 +103,19 @@ class TerraDataset(Dataset):
         return cached
 
     def __getitem__(self, index):
-        return self.window_with_prior(index)[0]
+        result = self.window_with_prior(index)
+        if result is not None:
+            return result[0]
+
+        # Only training can skip an empty crop. Never draw the same window twice.
+        original, frames, epoch = index
+        rng = Random(self._noise_seed + epoch * len(self) + int(original))
+        for other in rng.sample(range(len(self) - 1), min(4, len(self) - 1)):
+            replacement = other + int(other >= original)
+            result = self.window_with_prior((replacement, frames, epoch))
+            if result is not None:
+                return result[0]
+        raise ValueError(f'No usable training window for index={original}, epoch={epoch}')
 
     def _map_offset(self, sequence, frame, epoch):
         # Explicit legacy modes sample independent offsets in the initializer.
@@ -123,7 +135,8 @@ class TerraDataset(Dataset):
     def window_with_prior(self, index, *, full_map=False):
         """Expose the exact initial crop and noisy prior for recursive evaluation."""
         epoch = 0
-        if isinstance(index, tuple) and len(index) == 3:
+        training = isinstance(index, tuple) and len(index) == 3
+        if training:
             index, epoch = index[:2], index[2]
         sample = self.dataset[index]
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
@@ -148,7 +161,7 @@ class TerraDataset(Dataset):
         sample_index = index[0] if isinstance(index, tuple) else index
         sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
                        else self.crop_seed + epoch * len(self) + int(sample_index))
-        # Sample independently of pose noise and the joint mask, reproducibly per window.
+        # Sample independently of pose noise, reproducibly per window.
         if self.tile_expand_prob:
             rng = Random(sample_seed)
             if rng.random() < self.tile_expand_prob:
@@ -162,6 +175,8 @@ class TerraDataset(Dataset):
         initialization = initializer.initialize(prior, self.dataset.image_size, xy_offset_m=offset)
         crop = initialization.crop
         if crop is None:
+            if training and manager.tile_size:
+                return None
             raise RuntimeError('Noisy-prior crop initialization failed')
         sample.update(crop_sample(sample['rgb'], crop, initialization.noisy_prior, manager.patch_size))
         if crop.tile_ids:

@@ -12,7 +12,8 @@ import torch
 from safetensors.torch import load_file
 from torch.nn.utils.rnn import pad_sequence
 
-from .visibility import visibility_probabilities, visibility_schedule
+# Main-stage rollout from Solv3R, Appendix A. The tile curriculum warms up the new heads first.
+SOLV3R_STAGE = dict(start=0, pre_calls=[16, 40], grad_calls=8, perturb_prob=.15)
 
 # Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
 _CHECKPOINT_KEYS = [
@@ -118,48 +119,91 @@ def predict(model, sample, steps=16, *, overlap=0):
     return output
 
 
+def _noisy_state(state, sigma, mask=None):
+    power = state.detach().float().square()
+    if mask is None:
+        rms = power.mean().sqrt()
+    else:
+        rms = ((power * mask[..., None]).sum() / (mask.sum() * state.size(-1))).sqrt()
+    return state + torch.randn_like(state) * (sigma * rms).to(state.dtype)
+
+
+def _reset_indices(count):
+    return random.sample(range(count), random.randint(1, count // 2)) if count > 1 else []
+
+
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, rdd=None, backprop_mode=None, joint_mask_prob=0.8):
+    def __init__(self, model, criterion, rdd=None, backprop_mode=None, rollout_stages=None, seed=42):
         super().__init__()
         self.model = model
         self.criterion = criterion
         self.rdd = None if backprop_mode == 'full' else rdd
-        self.visibility_probs = visibility_probabilities(1., joint_mask_prob)
+        self.mode = backprop_mode or ('rdd' if self.rdd else 'full')
+        self.stages = rollout_stages
+        self.seed, self.step = seed, 0
         self.rollout_info = {}
 
+    def _perturb(self, z, x0, sat, base, mask, pre_calls):
+        # A reset before any refinement would leave the state unchanged.
+        if not pre_calls or random.random() < .5:
+            sigma = random.uniform(0., .5)
+            self.rollout_info.update(perturbation='noise', noise_sigma=sigma)
+            return _noisy_state(z, sigma), _noisy_state(sat, sigma, mask)
+
+        encoder = self.model.satellite_encoder
+        views = _reset_indices(len(z))
+        count = (base.size(1) - 1) // encoder.tile_length
+        fresh = set(_reset_indices(count))
+        self.rollout_info.update(perturbation='reset', reset_views=len(views), reset_tiles=len(fresh))
+        z = z.clone()
+        z[views] = x0[views].to(z.dtype)
+        # Re-enter the shared view and retained tiles through the same projection as streaming.
+        # The prefix has no graph, but both the projection and static features need gradients.
+        kept = [i for i in range(count) if i not in fresh]
+        idx = encoder.token_indices(kept, base.device)
+        restored = encoder.with_history(base[:, idx], sat[:, idx])
+        return z, base.index_copy(1, idx, restored)
+
     def solve_states(self, x0, pos, tokens, positions, mask, calls):
-        total = grad_calls = calls
-        if self.rdd is not None:
-            total, grad_calls = random.choice(self.rdd['train_calls']), self.rdd['grad_calls']
-        pre_calls = total - grad_calls
-        self.rollout_info = dict(backprop_mode='full' if self.rdd is None else 'rdd',
-                                 train_solver_calls=total, pre_calls=pre_calls, grad_calls=grad_calls)
-        z, satellite = None, tokens
+        pre_calls, grad_calls, prob = 0, calls, 0.
+        self.rollout_info = dict(backprop_mode=self.mode, perturbation='none')
+        if self.model.training and self.stages:
+            stage = next(s for s in reversed(self.stages) if self.step >= s['start'])
+            # Match rollout length across DDP ranks while keeping perturbations independent.
+            pre_calls = random.Random(self.seed + self.step).randint(*stage['pre_calls'])
+            grad_calls, prob = stage['grad_calls'], stage['perturb_prob']
+            self.rollout_info.update(stage_start=stage['start'], perturb_prob=prob)
+        elif self.model.training and self.rdd is not None:
+            grad_calls = self.rdd['grad_calls']
+            pre_calls = random.choice(self.rdd['train_calls']) - grad_calls
+        self.rollout_info.update(train_solver_calls=pre_calls + grad_calls,
+                                 pre_calls=pre_calls, grad_calls=grad_calls)
+        z, sat = x0, tokens
         if pre_calls:
             with torch.no_grad():
-                z, satellite = self.model.solve_iterations(x0, pos, satellite, positions, mask, calls=pre_calls,
-                                                            initial_z=z, satellite0=tokens)
-            z, satellite = z.detach(), satellite.detach()
-        return self.model.solve_iterations(x0, pos, satellite, positions, mask, calls=grad_calls,
+                z, sat = self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=pre_calls)
+            # Do not reuse parameter casts created in no_grad for the differentiable suffix.
+            if torch.is_autocast_enabled():
+                torch.clear_autocast_cache()
+        if prob and random.random() < prob:
+            z, sat = self._perturb(z, x0, sat, tokens, mask, pre_calls)
+        return self.model.solve_iterations(x0, pos, sat, positions, mask, calls=grad_calls,
                                            initial_z=z, satellite0=tokens)
 
     def _tile_window(self, sample, calls):
-        """Encode once, update visible states and supervise the original full chunk."""
+        """Use the full window throughout and supervise only the final state."""
         model = self.model
         x0, pos, h, w = uav_inputs(model, sample)
         encoded, mask = satellite_inputs(model, sample)
-        encoded['all_tiles_valid'] = sample.get('all_tiles_valid', False)
-        probs = self.visibility_probs
-        mode = random.choices(list(probs), weights=list(probs.values()))[0] if model.training else 'offline'
-        mode, schedule = visibility_schedule(len(x0), encoded['ids'], calls, mode)
+        if sample.get('all_tiles_valid'):
+            mask = None
+        tokens, positions = model.satellite_tokens(encoded)
+        z, sat = self.solve_states(x0, pos, tokens, positions, mask, calls)
+        geo = model.satellite_readout(sat, positions, encoded['grid_size'], mask, sample['alignment_init'])
         side = model.satellite_encoder.side
         rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
-        self.rollout_info = dict(backprop_mode='full', train_solver_calls=calls, grad_calls=calls,
-                                 visibility_mode=mode, visibility_probs=probs, active_tiles=len(encoded['slots']),
-                                 mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]),
-                                 visibility=[stage._asdict() for stage in schedule] if schedule else [])
-        z, geo = model.solve(x0, pos, encoded, calls=calls, satellite_mask=mask,
-                             alignment_init=sample['alignment_init'], schedule=schedule)
+        self.rollout_info.update(active_tiles=len(encoded['slots']), mosaic_tiles=rows * cols,
+                                 mosaic_hw=list(sample['satellite'].shape[-2:]))
         pred = dict(model.decode(z, h, w, pos), geo_state=geo)
         return pred, self.criterion(pred, sample)
 
@@ -299,17 +343,14 @@ def make_args(default_config=None):
     for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
         parser.add_argument('--' + name, type=float)
     parser.add_argument('--image-size', type=int, nargs=2)
-    parser.add_argument('--joint-mask-prob', type=float, default=0.8,
-                        help='Final masked fraction for tiled training. Set to 0 for offline only.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
     parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
-    parser.add_argument('--backprop-mode', choices=('full', 'rdd'), default='rdd' if config.get('rdd') else 'full',
-                        help='full: backpropagate through every solver call; rdd: use truncated RDD')
+    default_mode = 'curriculum' if defaults.get('rollout_stages') else 'rdd' if config.get('rdd') else 'full'
+    parser.add_argument('--backprop-mode', choices=('full', 'rdd', 'curriculum', 'solv3r'), default=default_mode,
+                        help='Tiled training uses the configured curriculum or the Solv3R main-stage rollout.')
     parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25, crop_jitter_patches=0)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
-    if not 0 <= args.joint_mask_prob <= 1:
-        parser.error('--joint-mask-prob must be in [0, 1]')
     args.canonical_options = config.get('canonical', {})
     args.frame_sampling = config.get('frame_sampling')
     args.satellite_crop = config.get('satellite_crop', {})
@@ -318,8 +359,15 @@ def make_args(default_config=None):
         args.satellite_crop['tile_size'] = args.model['tile_size']
         if args.tile_angle_deg is not None:
             args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
-        if args.backprop_mode == 'rdd':
-            parser.error('Use full backpropagation to train the tile history projection')
+    if args.backprop_mode in ('curriculum', 'solv3r') and not args.model.get('tile_size'):
+        parser.error('The joint UAV and satellite rollout requires tiled inputs')
+    if args.backprop_mode == 'solv3r':
+        args.rollout_stages = [SOLV3R_STAGE]
+    elif args.backprop_mode == 'curriculum':
+        if not defaults.get('rollout_stages'):
+            parser.error('The curriculum requires train.rollout_stages')
+    else:
+        args.rollout_stages = None
     args.rdd = config.get('rdd')
     if args.backprop_mode == 'rdd' and args.rdd is None:
         parser.error('--backprop-mode rdd requires an rdd configuration')

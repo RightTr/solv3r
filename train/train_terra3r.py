@@ -15,7 +15,6 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
-from .visibility import visibility_probabilities
 from .validation import (se3_xy_trajectory_error, trajectory_metrics,
                          validation_rollout, geometry_metrics, alignment_metrics,
                          average_metrics, satellite_ablation_inputs)
@@ -102,8 +101,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
         del state
     step_module = (training_step_factory(model, criterion, config) if training_step_factory
-                   else TrainingStep(model, criterion, rdd=config.get('rdd'), backprop_mode=args.backprop_mode,
-                                     joint_mask_prob=args.joint_mask_prob))
+                   else TrainingStep(model, criterion, rdd=args.rdd, backprop_mode=args.backprop_mode,
+                                     rollout_stages=args.rollout_stages, seed=args.seed))
     training_step = step_module
     if world_size > 1:
         training_step = DistributedDataParallel(step_module, device_ids=[local_rank], broadcast_buffers=False,
@@ -136,9 +135,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                     desc="Terra3R", unit='step', disable=rank != 0)
     last_log_time, last_log_step = time.monotonic(), start
     for step in progress:
-        if training_step_factory is None and model.satellite_encoder.side:
-            step_module.visibility_probs = visibility_probabilities(
-                (step + 1) / args.steps, args.joint_mask_prob, config['train'].get('visibility_curriculum'))
+        if training_step_factory is None:
+            step_module.step = step
         optimizer.zero_grad(set_to_none=True)
         validate = (step + 1) % args.validate_every == 0 or step + 1 == args.steps
         measure = rank == 0 and ((step + 1) % args.log_every == 0 or validate)
@@ -175,7 +173,8 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                    'optimizer_time_ms': events[2].elapsed_time(events[3]),
                    **geometry_metrics(pred, sample), 'step': step+1,
                    **getattr(step_module, 'rollout_info', {}),
-                   'solver_calls': args.solver_calls, 'frames': len(samples[0]['frame_ids']),
+                   'solver_calls': getattr(step_module, 'rollout_info', {}).get('train_solver_calls', args.solver_calls),
+                   'frames': len(samples[0]['frame_ids']),
                    'batch_size_per_gpu': args.batch_size,
                    'frame_sampling': [item.get('frame_sampling', 'fixed') for item in samples],
                    'frame_sampling_metrics': [item.get('frame_sampling_metrics', {}) for item in samples],
@@ -222,13 +221,11 @@ def main(default_config=None, training_step_factory=None, configure_extra=None):
                                     **geometry_metrics(prediction, val), **trajectory_metrics(prediction, val, args.canonical_options),
                                     **alignment_metrics(prediction, val, config.get('canonical'))}
 
-                        def rollout(calls, stream_seed=None):
+                        def rollout(calls):
                             return validation_rollout(model, val, calls, None, ablation_metrics,
-                                                      uav_inputs, baseline_call=args.solver_calls, stream_seed=stream_seed,
-                                                      canonical_options=args.canonical_options)[0]
+                                                      uav_inputs, baseline_call=args.solver_calls)[0]
 
-                        seed = args.seed + index if model.satellite_encoder.side and args.joint_mask_prob else None
-                        for call, metrics in rollout(eval_calls, seed).items():
+                        for call, metrics in rollout(eval_calls).items():
                             records[call].append(metrics)
                         for name, image in variants.items():
                             val['satellite'] = image

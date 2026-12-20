@@ -43,53 +43,40 @@ Set the data split and released base checkpoint paths in the configuration.
 Base-weight name remapping lives in `train/terra3r_utils.py`; loading those
 weights does not require the original Solv3R Python implementation.
 
-The default training configuration uses 55,000 optimizer steps, 8 frames
-per chunk and 16 solver calls. Training supervises relative geometry,
-camera and point XY, relative satellite height and overlapping cameras.
-Tile training uses full backpropagation
-through the supervised calls. Non-tiled models also support RDD.
-The finetune configuration retains its variable frame counts and additional
-camera XY / point-3D alignment supervision.
+The default run uses 80,000 optimizer steps. Each sample contains one
+eight-frame UAV window and one satellite mosaic. Every call sees all views
+and active tiles. Only the final state is decoded and supervised using UAV
+geometry, camera and point XY, and relative satellite height.
 
-Each tiled solver call runs satellite-to-UAV and UAV-to-satellite cross attention
-followed by global attention across the active tiles. DINO encodes each tile
-independently. The mosaic has one shared view token followed by 324 spatial
-tokens per 252-pixel tile. SAH reads the shared view after the final call.
-Streaming carries the latest view once per flight and saves spatial states
-by tile ID. Both use the same history projection.
-The height decoder attends jointly to valid patches using mosaic coordinates.
-It scatters their features into a single grid before convolutional upsampling
-and zeros missing patches in the final relative height map.
+| Completed steps | Calls without gradients | Calls with gradients | Perturbation probability |
+| --- | --- | --- | --- |
+| 0–14,999 | 0 | 16 | 0% |
+| 15,000–39,999 | 0–8 | 8 | 15% |
+| 40,000 onward | 8–24 | 8 | 25% |
 
-With `--config train/config/tiles.json`, each sample uses one 8-frame chunk
-and one crop. The default `--joint-mask-prob 0.5` selects half the samples
-on average for joint UAV and tile masking. For these samples, calls 1–8 run
-without gradients on frames 0–3 and the active tiles intersecting their
-estimated ground footprints. Training uses relative camera motion anchored
-to the noisy first pose to select these tiles. If all tiles are visible and
-there is more than one, a random outer row or column is hidden. The prefix
-gets its own local tile coordinates. DINO encodes each image and tile once.
+The prefix length is drawn uniformly for each optimizer step. All ranks use
+the same length. Each sample independently draws a perturbation before the
+differentiable calls. Noise adds Gaussian errors scaled by each branch's
+state RMS and a shared factor drawn uniformly from 0 to 0.5. Partial reset
+returns up to half the views and tiles to their initial encodings. The
+remaining views retain their solved state. The shared satellite view and
+remaining tiles use `S0 + history_proj(H)`, as in streaming. Noise and reset
+are equally likely when a prefix exists. With a zero-length prefix, any
+selected perturbation uses noise. Validation uses 16 clean calls by default.
 
-Calls 9–16 see frames 2–7 and the full crop. Frame 2 becomes the reference.
-The prefix prediction supplies the new gravity and heading priors. The
-overlapping frames carry their UAV residuals. The shared view and returning
-tiles start from `S0 + history_proj(H)` via the streaming cache. New tiles
-start at `S0`. History is detached and discarded after each sample. Geometry
-and alignment use the six current frames. The height target retains all eight
-frames to supervise previously observed terrain. For overlapping cameras,
-`lambda_overlap` (0.25) weights a smooth L1 loss on XY error in metres plus
-any increase over the detached prefix error. This includes off-crop cameras.
-The transition simulates a crop change within one mosaic. It does not sample
-a second window or crop the map from predicted points.
+To use the [Solv3R main-stage call schedule](https://ubc-vision.github.io/solv3r/solv3r.pdf#page=16)
+from the first step, run `bash train/run.sh --backprop-mode solv3r --output experiments/terra3r_tiles_solv3r`.
+This selects 16–40 prefix calls, 8 differentiable calls and a 15% perturbation
+probability. Both schedules retain Terra3R's eight-frame inputs, frozen
+UAV solver, trainable geometry heads and satellite supervision. The log
+records the sampled call counts and perturbation for each logged window.
+The non-tiled finetune configuration still supports RDD.
 
-Ordinary training samples and the main validation run use all eight frames
-for 16 calls. With masking enabled, validation also compares the same
-transition with and without latent history at a fixed predicted pose prior.
-`stream_history_gain_m` is the decrease in mean XY error on the four new
-frames. Positive values favor history. `stream_overlap_before_m` and
-`stream_overlap_after_m` track the two returning cameras. These metrics
-do not affect checkpoint selection. Use `--joint-mask-prob 0` to disable both
-masked training and the extra comparison.
+DINO encodes each active tile independently in batches of up to 16. A single
+shared view token and 324 spatial tokens per tile participate in bidirectional
+cross attention and satellite global attention. The height decoder attends
+jointly to valid patches, upsamples overlapping tile batches using mosaic UV
+coordinates and blends the heights along tile boundaries.
 
 Training and validation share one satellite crop per UAV window. Following
 [MoM Appendix B.2](https://arxiv.org/html/2612.28885v1#A2.SS2), each sequence
@@ -99,7 +86,7 @@ offset at its first frame using the original video FPS. The defaults here are
 a 5 s correlation time. Each window starts from its first ground-truth camera
 rotation. Independent Gaussian errors have standard deviations of 20° for
 heading and 10° each for roll and pitch. The same noisy orientation drives
-the crop, prefix tile mask and initial SAH readout. Training resamples each epoch.
+tile selection and initial SAH readout. Training resamples each epoch.
 Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
 extends the crop by one tile on a random side before coverage filtering. Validation and inference
 skip this augmentation. Labels use the resulting crop transform.
