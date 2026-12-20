@@ -11,6 +11,7 @@ from itertools import islice
 import math
 from pathlib import Path
 import sys
+import warnings
 
 import numpy as np
 import torch
@@ -35,6 +36,9 @@ def load_inference_model(weights, config, initialization=None):
     elif initialization != model.alignment_head.initialization:
         raise ValueError(f'Incompatible SAH initialization: {initialization}')
     state = {k: v for k, v in weights.items() if not k.startswith('matching_head.')}
+    if model.refiner.tiled and 'refiner.satellite_gates' in state:
+        warnings.warn('Skipping removed Tile Local Attention weights. Predictions may differ from the old model.')
+        state = {k: v for k, v in state.items() if not k.startswith(('refiner.satellite_frame.', 'refiner.satellite_gates'))}
     # Earlier checkpoints passed the satellite residual directly to the UAV solver.
     if not any(k.startswith('refiner.uav_proj.') for k in state):
         model.refiner.uav_proj = torch.nn.Identity()

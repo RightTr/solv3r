@@ -71,31 +71,33 @@ class SatelliteCrossBlock(nn.Module):
     """Update satellite from UAV features, then write satellite context to UAV."""
     def __init__(self, block, tile_side=0):
         super().__init__()
-        self.tile_length = tile_side ** 2 + 1 if tile_side else 0
+        self.tiled = bool(tile_side)
         if tile_side:
             self.satellite_global = deepcopy(block.global_attn).requires_grad_(True)
             self.satellite_global.attn.rope = deepcopy(block.frame_attn.attn.rope)
             self.satellite_global.attn.rope.sparse = True
             self.global_gates = nn.Parameter(block.g_global.detach().clone())
+        else:
+            self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
+            self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
-        self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
-        self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
         self.satellite_cross = deepcopy(block.global_attn).requires_grad_(True)
         self.uav_cross = deepcopy(block.global_attn).requires_grad_(True)
         self.uav_proj = nn.Linear(block.inj.out_features, block.inj.out_features)
         nn.init.zeros_(self.uav_proj.weight)
         nn.init.zeros_(self.uav_proj.bias)
 
+    @torch.no_grad()
     def initialize_from(self, block):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
-        self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
         self.satellite_cross.load_state_dict(block.global_attn.state_dict())
         self.uav_cross.load_state_dict(block.global_attn.state_dict())
-        with torch.no_grad():
+        if self.tiled:
+            self.satellite_global.load_state_dict(block.global_attn.state_dict())
+            self.global_gates.copy_(block.g_global)
+        else:
+            self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
             self.satellite_gates.copy_(block.g_frame)
-            if self.tile_length:
-                self.satellite_global.load_state_dict(block.global_attn.state_dict())
-                self.global_gates.copy_(block.g_global)
 
     def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None):
         """Update the recurrent satellite state after frame attention."""
@@ -103,13 +105,8 @@ class SatelliteCrossBlock(nn.Module):
         batch = sat_input.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        if self.tile_length:
-            local = sat_input.reshape(-1, self.tile_length, dim)
-            pos = satellite_pos.reshape(-1, self.tile_length, 2)
-            mask = satellite_mask.reshape(-1, 1, 1, self.tile_length)
-            # Restore the tile-local RoPE origin for the independent frame calls.
-            sat = self.satellite_frame(local, self.satellite_gates, pos - pos[:, :1], mask).reshape_as(sat_input)
-        else:
+        sat = sat_input
+        if not self.tiled:
             sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
         # As in Cross-View Splatter, the complete current satellite state is
         # the cross-attention query; there is no fixed/dynamic hybrid query.
@@ -127,7 +124,7 @@ class SatelliteCrossBlock(nn.Module):
         if metrics is not None:
             metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
         uav = uav + uav_update
-        if self.tile_length:
+        if self.tiled:
             sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask)
         if satellite_mask is None:
             sat = block._rescale(sat)

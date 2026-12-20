@@ -51,6 +51,10 @@ through the supervised calls. Non-tiled models also support RDD.
 The finetune configuration retains its variable frame counts and additional
 camera XY / point-3D alignment supervision.
 
+Each tiled solver call runs satellite-to-UAV and UAV-to-satellite cross attention
+followed by global attention across the active tiles. DINO encodes each tile
+independently. The SAH readout runs once after the final call.
+
 With `--config train/config/tiles.json`, each sample uses one 8-frame chunk
 and one crop. The default `--joint-mask-prob 0.5` selects half the samples
 on average for joint UAV and tile masking. For these samples, calls 1–8 run

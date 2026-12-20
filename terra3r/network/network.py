@@ -59,8 +59,8 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
-        self.alignment_head = SatelliteAlignmentHead(embed_dim, self.refiner.satellite_frame,
-                                                     self.refiner.satellite_gates, absolute_xy=bool(tile_size))
+        self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
+                                                     self.block.g_frame, absolute_xy=bool(tile_size))
         if tile_size:
             self.alignment_head.final_frame.attn.rope.sparse = True
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)

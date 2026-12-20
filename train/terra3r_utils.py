@@ -60,7 +60,7 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
-    model.alignment_head.initialize_from(model.refiner.satellite_frame, model.refiner.satellite_gates)
+    model.alignment_head.initialize_from(model.block.frame_attn, model.block.g_frame)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
@@ -276,6 +276,8 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
         raise ValueError('Resume requires the same RDD settings')
+    if model.refiner.tiled and 'refiner.satellite_gates' in state['model']:
+        raise ValueError('This checkpoint used Tile Local Attention. Start a new run from the base checkpoint.')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -341,16 +343,20 @@ def build_optimizer(model, criterion, args):
         parameters = ((m,) if isinstance(m, torch.nn.Parameter) else m.parameters() for m in modules)
         return dict(name=name, lr=lr, params=[p for layer in parameters for p in layer if p.requires_grad])
 
+    satellite = [refiner.satellite_inj, model.satellite_encoder]
+    if not refiner.tiled:
+        satellite.insert(1, refiner.satellite_gates)
     groups = [
         group('geometry_heads', args.geometry_head_lr, model.ray_head, model.depth_head, model.camera_head),
-        group('satellite_frame', args.satellite_lr, refiner.satellite_frame),
         group('bidirectional_cross', args.qkv_lr, refiner.satellite_cross, refiner.uav_cross, refiner.uav_proj),
-        group('satellite', args.satellite_lr, refiner.satellite_inj, refiner.satellite_gates, model.satellite_encoder),
+        group('satellite', args.satellite_lr, *satellite),
         group('alignment', args.alignment_lr, model.alignment_head),
         group('satellite_height', args.height_lr, model.satellite_height_head),
     ]
-    if refiner.tile_length:
+    if refiner.tiled:
         groups.append(group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates))
+    else:
+        groups.insert(1, group('satellite_frame', args.satellite_lr, refiner.satellite_frame))
     optimizer = torch.optim.AdamW([g for g in groups if g['params']], weight_decay=args.weight_decay,
                                   fused=params[0].is_cuda)
     return optimizer, params
