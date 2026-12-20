@@ -40,12 +40,6 @@
     "val_stride": 24,
     "val_max_windows": 36,
     "satellite_ablation": true,
-    "adaptive": {
-      "min_calls": 4,
-      "max_calls": 16,
-      "patience": 2,
-      "max_camera_error_increase": 0.05
-    },
     "eval_solver_calls": [
       4,
       8,

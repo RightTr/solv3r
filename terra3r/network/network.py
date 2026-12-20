@@ -167,8 +167,7 @@ class Terra3RNetwork(nn.Module):
         return block._rescale(uav).reshape(batch, views, patches, dim), satellite
 
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         initial_z=None,
-                         satellite0=None, cross_metrics=None, cache_gib=0., rollout_info=None):
+                         initial_z=None, satellite0=None, cross_metrics=None, cache=None):
         z = x0.clone() if initial_z is None else initial_z.clone()
         single = z.ndim == 3
         if single:
@@ -176,37 +175,17 @@ class Terra3RNetwork(nn.Module):
         if satellite0 is None:
             satellite0 = satellite
         injections = self._injections(x0, satellite0) if calls > 0 else None
-        checkpoint = (self.training and torch.is_grad_enabled() and self.refiner.tiled
-                      and cross_metrics is None and satellite is not None)
-        tokens = z.size(1) * z.size(2) + satellite.size(1) if checkpoint else 0
-        # Reserve a third of the device for later calls, decoders and backward.
-        limit = cached = 0
-        if checkpoint and z.is_cuda and cache_gib > 0 and tokens <= 12288:
-            used = torch.cuda.memory_allocated(z.device)
-            capacity = torch.cuda.get_device_properties(z.device).total_memory
-            limit = min(used + int(cache_gib * 2**30), capacity * 2 // 3)
-            if used >= limit:
-                limit = 0
         for _ in range(calls):
             metrics = {} if satellite0 is not None and cross_metrics is not None else None
-            z, satellite = recompute(checkpoint and not limit, self.solver_step, z, x0, pos, satellite0,
-                                     satellite, satellite_pos, satellite_mask, metrics, injections,
-                                     cache_attention=z.is_cuda and 8192 <= tokens <= 12288)
-            if limit:
-                cached += 1
-                now = torch.cuda.memory_allocated(z.device)
-                # Estimate the next call from the graph just retained. No CUDA sync.
-                if now + max(0, now - used) > limit:
-                    limit = 0
-                used = now
+            z, satellite = recompute(cache is not None and cache.checkpoint(), self.solver_step,
+                                     z, x0, pos, satellite0, satellite, satellite_pos, satellite_mask,
+                                     metrics, injections, cache_attention=cache is not None and cache.attention)
             if metrics is not None:
                 valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
                 metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
                                                   (valid.sum() * satellite.size(-1))).sqrt().detach()
                 metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
                 cross_metrics.append(metrics)
-        if rollout_info is not None:
-            rollout_info.update(cached_calls=cached, checkpointed_calls=calls - cached if checkpoint else 0)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs

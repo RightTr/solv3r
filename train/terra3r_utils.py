@@ -10,7 +10,8 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
-from torch.nn.utils.rnn import pad_sequence
+
+from terra3r.network.layers import ActivationCache
 
 # Main-stage rollout from Solv3R, Appendix A. The tile curriculum warms up the new heads first.
 SOLV3R_STAGE = dict(start=0, pre_calls=[16, 40], grad_calls=8, perturb_prob=.15)
@@ -133,17 +134,37 @@ def _reset_indices(count):
 
 
 class TrainingStep(torch.nn.Module):
-    def __init__(self, model, criterion, rdd=None, backprop_mode=None, rollout_stages=None, seed=42,
-                 solver_cache_gib=0.):
+    def __init__(self, model, criterion, args):
         super().__init__()
-        self.model = model
-        self.criterion = criterion
-        self.rdd = None if backprop_mode == 'full' else rdd
-        self.mode = backprop_mode or ('rdd' if self.rdd else 'full')
-        self.stages = rollout_stages
-        self.solver_cache_gib = solver_cache_gib
-        self.seed, self.step = seed, 0
+        self.model, self.criterion, self.args = model, criterion, args
         self.rollout_info = {}
+        self.target_gib = getattr(args, 'gpu_target_gib', None)
+        self.cache_gib = args.solver_cache_gib
+        if self.target_gib and self.cache_gib is None:
+            self.cache_gib = max(0., self.target_gib - 7.)
+
+    def adjust_cache(self, peak_bytes):
+        """Tune each rank independently using the last training interval."""
+        if self.target_gib and self.args.solver_cache_gib is None:
+            # Leave 1 GiB for CUDA and NCCL outside the PyTorch allocation counter.
+            spare = self.target_gib - 1 - peak_bytes / 2**30
+            self.cache_gib = max(0., min(self.target_gib - 4, self.cache_gib + min(1., spare)))
+
+    def _schedule(self, step):
+        args = self.args
+        pre, grad, prob = 0, args.solver_calls, 0.
+        self.rollout_info = dict(backprop_mode=args.backprop_mode)
+        if self.model.training and args.rollout_stages:
+            stage = next(s for s in reversed(args.rollout_stages) if step >= s['start'])
+            # Same prefix length across ranks, independent perturbations per window.
+            pre = random.Random(args.seed + step).randint(*stage['pre_calls'])
+            grad, prob = stage['grad_calls'], stage['perturb_prob']
+            self.rollout_info.update(stage_start=stage['start'], perturb_prob=prob)
+        elif self.model.training and args.backprop_mode == 'rdd':
+            grad = args.rdd['grad_calls']
+            pre = random.choice(args.rdd['train_calls']) - grad
+        self.rollout_info.update(train_solver_calls=pre + grad, pre_calls=pre, grad_calls=grad)
+        return pre, grad, prob
 
     def _perturb(self, z, x0, sat, base, mask, pre_calls):
         # A reset before any refinement would leave the state unchanged.
@@ -166,95 +187,54 @@ class TrainingStep(torch.nn.Module):
         restored = encoder.with_history(base[:, idx], sat[:, idx])
         return z, base.index_copy(1, idx, restored)
 
-    def solve_states(self, x0, pos, tokens, positions, mask, calls):
-        pre_calls, grad_calls, prob = 0, calls, 0.
-        self.rollout_info = dict(backprop_mode=self.mode, perturbation='none')
-        if self.model.training and self.stages:
-            stage = next(s for s in reversed(self.stages) if self.step >= s['start'])
-            # Match rollout length across DDP ranks while keeping perturbations independent.
-            pre_calls = random.Random(self.seed + self.step).randint(*stage['pre_calls'])
-            grad_calls, prob = stage['grad_calls'], stage['perturb_prob']
-            self.rollout_info.update(stage_start=stage['start'], perturb_prob=prob)
-        elif self.model.training and self.rdd is not None:
-            grad_calls = self.rdd['grad_calls']
-            pre_calls = random.choice(self.rdd['train_calls']) - grad_calls
-        self.rollout_info.update(train_solver_calls=pre_calls + grad_calls,
-                                 pre_calls=pre_calls, grad_calls=grad_calls)
-        z, sat = x0, tokens
-        if pre_calls:
-            with torch.no_grad():
-                z, sat = self.model.solve_iterations(x0, pos, tokens, positions, mask, calls=pre_calls)
-            # Do not reuse parameter casts created in no_grad for the differentiable suffix.
-            if torch.is_autocast_enabled():
-                torch.clear_autocast_cache()
-        if prob and random.random() < prob:
-            z, sat = self._perturb(z, x0, sat, tokens, mask, pre_calls)
-        return self.model.solve_iterations(x0, pos, sat, positions, mask, calls=grad_calls,
-                                           initial_z=z, satellite0=tokens, cache_gib=self.solver_cache_gib,
-                                           rollout_info=self.rollout_info)
-
-    def _tile_window(self, sample, calls):
-        """Use the full window throughout and supervise only the final state."""
+    def _window(self, sample, pre, grad, prob):
         model = self.model
         x0, pos, h, w = uav_inputs(model, sample)
         encoded, mask = satellite_inputs(model, sample)
         if sample.get('all_tiles_valid'):
             mask = None
-        tokens, positions = model.satellite_tokens(encoded)
-        z, sat = self.solve_states(x0, pos, tokens, positions, mask, calls)
-        geo = model.satellite_readout(sat, positions, encoded['grid_size'], mask, sample['alignment_init'])
-        # Recheck after DSM readout. Keep the fast path within the normal 8-view pixel budget.
-        cache_depth = (self.rollout_info['cached_calls'] > 0 and len(z) * h * w <= 8 * 252 * 448
-                       and torch.cuda.memory_allocated(z.device) + 9 * 2**30
-                       <= torch.cuda.get_device_properties(z.device).total_memory)
+        base, coords = model.satellite_tokens(encoded)
+
+        z, sat = x0, base
+        if pre:
+            with torch.no_grad():
+                z, sat = model.solve_iterations(x0, pos, base, coords, mask, calls=pre)
+            # Parameter casts from no_grad must not leak into the differentiable suffix.
+            if torch.is_autocast_enabled():
+                torch.clear_autocast_cache()
+        self.rollout_info['perturbation'] = 'none'
+        if prob and random.random() < prob:
+            z, sat = self._perturb(z, x0, sat, base, mask, pre)
+
         side = model.satellite_encoder.side
-        rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
-        self.rollout_info.update(depth_cached=cache_depth, active_tiles=len(encoded['slots']), mosaic_tiles=rows * cols,
-                                 mosaic_hw=list(sample['satellite'].shape[-2:]))
-        pred = dict(model.decode(z, h, w, pos, cache_depth=cache_depth), geo_state=geo)
+        cache = None
+        if side and model.training and torch.is_grad_enabled():
+            tokens = x0.size(0) * x0.size(1) + base.size(1)
+            cache = ActivationCache(x0.device, tokens, self.cache_gib or 0., self.target_gib)
+        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=grad,
+                                        initial_z=z, satellite0=base, cache=cache)
+        geo = model.satellite_readout(sat, coords, encoded['grid_size'], mask, sample['alignment_init'])
+        keep_depth = cache is not None and cache.keep_depth(len(z) * h * w)
+        if cache is not None:
+            rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
+            self.rollout_info.update(solver_cache_gib=self.cache_gib, cached_calls=cache.cached,
+                                     checkpointed_calls=grad - cache.cached,
+                                     depth_cached=keep_depth, active_tiles=len(encoded['slots']),
+                                     mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
+        pred = dict(model.decode(z, h, w, pos, cache_depth=keep_depth), geo_state=geo)
         return pred, self.criterion(pred, sample)
 
-    def forward(self, samples, calls):
-        model = self.model
-        if model.satellite_encoder.side:
-            # A different number of active tiles per window would make global padding quadratic.
-            rows = [self._tile_window(sample, calls) for sample in samples]
-            if len(rows) == 1:
-                return rows[0]
-            return rows[-1][0], {k: torch.stack([loss[k] for _, loss in rows]).mean() for k in rows[0][1]}
-        x0, pos, h, w = zip(*(uav_inputs(model, sample) for sample in samples))
-        tokens, positions, masks = [], [], []
-        for sample in samples:
-            encoded, mask = satellite_inputs(model, sample)
-            token, position = model.satellite_tokens(encoded)
-            tokens.append(token[0])
-            positions.append(position[0])
-            masks.append(mask[0])
-
-        # Padding each crop's validity mask with False also excludes batch padding.
-        lengths = [len(token) for token in tokens]
+    def forward(self, samples, step):
+        schedule = self._schedule(step)
         if len(samples) == 1:
-            x0, pos, tokens, positions, mask = (rows[0].unsqueeze(0) for rows in (x0, pos, tokens, positions, masks))
-        else:
-            x0, pos = torch.stack(x0), torch.stack(pos)
-            tokens, positions, mask = (pad_sequence(rows, batch_first=True) for rows in (tokens, positions, masks))
-        z, satellite = self.solve_states(x0, pos, tokens, positions, mask, calls)
-        inits = [alignment_init(sample, tokens.device) for sample in samples]
-        if any(value is None for value in inits):
-            raise ValueError('Initialization-correction SAH requires alignment_init for every training sample')
-        sizes = [sample['satellite'].shape[-2:] for sample in samples]
-        phi = model.alignment_head(satellite, positions, mask, satellite_hw=sizes, alignment_init=torch.stack(inits))
-        decoded = model.decode(z.flatten(0, 1), h[0], w[0], pos.flatten(0, 1))
-        decoded = {key: value.unflatten(0, z.shape[:2]) for key, value in decoded.items()}
+            return self._window(samples[0], *schedule)
+        # Keep windows independent so smaller maps never pay for padding to the largest one.
+        schedule_info = self.rollout_info
         losses = []
-        for i, sample in enumerate(samples):
-            n = lengths[i]
-            height = model.decode_satellite_height(satellite[i:i + 1, :n], positions[i:i + 1, :n], *sizes[i])[0]
-            pred = {key: value[i] for key, value in decoded.items()}
-            pred['geo_state'] = dict(phi=phi[i], alignment_init=inits[i], satellite_height=height)
-            losses.append(self.criterion(pred, sample))
-        if len(losses) == 1:
-            return pred, losses[0]
+        for sample in samples:
+            self.rollout_info = schedule_info.copy()
+            pred, loss = self._window(sample, *schedule)
+            losses.append(loss)
         return pred, {key: torch.stack([row[key] for row in losses]).mean() for key in losses[0]}
 
 
@@ -303,7 +283,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
         temporary.replace(output / 'best.pt')
 
 
-def load_training_state(state, model, criterion, optimizer, scheduler, args):
+def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
+    state = torch.load(path, map_location='cpu', weights_only=False)
     if state.get('architecture') != 'terra_ortho_height_v2':
         raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
@@ -321,6 +302,11 @@ def load_training_state(state, model, criterion, optimizer, scheduler, args):
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
+    rng = state['rank_rng'][rank]
+    torch.set_rng_state(rng['torch'])
+    random.setstate(rng['python'])
+    torch.cuda.set_rng_state(rng['cuda'])
+    return int(state['step']), state.get('best_score', float('inf'))
 
 
 def configure_trainable(model):
@@ -350,8 +336,10 @@ def make_args(default_config=None):
     for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
         parser.add_argument('--' + name, type=float)
     parser.add_argument('--image-size', type=int, nargs=2)
-    parser.add_argument('--solver-cache-gib', type=float, default=0.,
-                        help='Soft per-GPU budget for retaining solver activations. Use 0 for full checkpointing.')
+    parser.add_argument('--tile-balance-window', type=int, default=1,
+                        help='Number of local DDP batches to pair by active tile count. Use 1 to disable.')
+    parser.add_argument('--solver-cache-gib', type=float,
+                        help='Override automatic solver cache sizing. Use 0 for full checkpointing.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
     parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
     default_mode = 'curriculum' if defaults.get('rollout_stages') else 'rdd' if config.get('rdd') else 'full'

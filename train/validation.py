@@ -1,4 +1,5 @@
-"""Terra3R validation metrics, convergence tracing and ablations."""
+"""Terra3R validation metrics and satellite ablations."""
+import json
 import math
 from pathlib import Path
 from itertools import zip_longest
@@ -8,7 +9,9 @@ import torch.nn.functional as F
 
 from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
-from .terra3r_utils import satellite_inputs
+from tqdm.auto import tqdm
+
+from .terra3r_utils import move, satellite_inputs, uav_inputs
 
 
 def satellite_ablation_inputs(dataset, sample, patch_size, seed):
@@ -276,99 +279,75 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
     return metrics
 
 
-def token_rms_delta(current, previous):
-    """Mean over tokens of channel-wise RMS changes, in float32."""
-    return (current.float() - previous.float()).square().mean(-1).sqrt().mean().item()
-
-
-DEFAULT_ADAPTIVE = {'min_calls': 4, 'max_calls': 16, 'patience': 2, 'max_camera_error_increase': .05}
-
-
-def validation_rollout(model, sample, fixed_calls, adaptive, evaluate, uav_inputs, baseline_call=16):
-    """Evaluate fixed calls, with optional extra evaluations for adaptive stopping."""
-    x0, pos, h, w = uav_inputs(model, sample)
-    encoded, sat_mask = satellite_inputs(model, sample)
-    sat0, sat_pos = model.satellite_tokens(encoded)
-    sat = sat0
-    required = set(fixed_calls) | {baseline_call}
-    if adaptive is not None:
-        required.update(range(adaptive['min_calls'], adaptive['max_calls'] + 1))
-    values, outputs, trace = {}, {}, []
-    z = None
-    for call in range(1, max(required) + 1):
-        previous_z, previous_sat = z, sat
-        cross = [] if call in (1, 4, 8, 12, 16) else None
-        z, sat = model.solve_iterations(x0, pos, sat, sat_pos, sat_mask, calls=1, initial_z=z, satellite0=sat0,
-                                        cross_metrics=cross)
-        if adaptive is not None:
-            entry = {'solver_call': call}
-            if previous_z is not None:
-                entry.update(sat_spatial_delta=token_rms_delta(sat[:, 1:], previous_sat[:, 1:]),
-                             sat_view_delta=token_rms_delta(sat[:, :1], previous_sat[:, :1]),
-                             uav_camera_delta=token_rms_delta(z[:, :1], previous_z[:, :1]),
-                             uav_spatial_delta=token_rms_delta(z[:, model.patch_start_idx:],
-                                                              previous_z[:, model.patch_start_idx:]))
-                entry['adaptive_delta'] = (entry['uav_camera_delta'] + entry['uav_spatial_delta']
-                                           + entry['sat_view_delta'])
-            if cross:
-                entry.update({key: float(value) for key, value in cross[0].items()})
-            trace.append(entry)
-        if call in required:
-            geo = model.satellite_readout(sat, sat_pos, encoded['grid_size'], sat_mask,
-                                          alignment_init=sample.get('alignment_init'))
-            output = dict(model.decode(z, h, w, pos), geo_state=geo)
-            values[call] = evaluate(output)
-            if cross:
-                values[call].update({key: float(value) for key, value in cross[0].items()})
-            if call == baseline_call:
-                outputs[call] = output
-    return values, trace, outputs
-
-
-def simulate_adaptive(trace, threshold, min_calls=4, max_calls=16, patience=2):
-    """Offline stopping based on the sum of camera, UAV spatial and satellite view deltas."""
-    streak = 0
-    for entry in trace:
-        call = entry['solver_call']
-        if call < min_calls:
+def _evaluate_window(model, criterion, sample, uav, calls, canonical):
+    """Continue one solve and decode only the requested calls."""
+    x0, pos, h, w = uav
+    encoded, mask = satellite_inputs(model, sample)
+    base, coords = model.satellite_tokens(encoded)
+    z, sat = x0, base
+    for call in range(1, max(calls) + 1):
+        cross = [] if call in calls and call in (1, 4, 8, 12, 16) else None
+        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=1, initial_z=z,
+                                        satellite0=base, cross_metrics=cross)
+        if call not in calls:
             continue
-        if call > max_calls:
-            break
-        streak = streak + 1 if entry['adaptive_delta'] < threshold else 0
-        if streak >= patience:
-            return call
-    return max_calls
+        geo = model.satellite_readout(sat, coords, encoded['grid_size'], mask, sample.get('alignment_init'))
+        pred = dict(model.decode(z, h, w, pos), geo_state=geo)
+        metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
+        metrics.update(geometry_metrics(pred, sample))
+        metrics.update(trajectory_metrics(pred, sample, canonical))
+        metrics.update(alignment_metrics(pred, sample, canonical))
+        if cross:
+            metrics.update({k: float(v) for k, v in cross[0].items()})
+        yield call, metrics
 
 
-def calibrate_adaptive(windows, options):
-    """Scan validation-derived thresholds; selection is in-sample, not a test estimate."""
-    min_calls, max_calls = options['min_calls'], options['max_calls']
-    patience = options['patience']
-    deltas = [entry['adaptive_delta'] for window in windows for entry in window['trace']
-              if min_calls <= entry['solver_call'] <= max_calls and math.isfinite(entry['adaptive_delta'])]
-    if not deltas:
-        return {'status': 'no_finite_deltas', 'candidates': []}
-    quantiles = torch.tensor(deltas).quantile(torch.tensor([.1, .25, .5, .75, .9])).unique().tolist()
-    comparable = [i for i, window in enumerate(windows) if all(
-        'camera_xy_error_px' in window['values'][call]
-        and math.isfinite(window['values'][call]['camera_xy_error_px'])
-        for call in range(min_calls, max_calls + 1))]
-    base_error = (sum(windows[i]['values'][max_calls]['camera_xy_error_px'] for i in comparable) / len(comparable)
-                  if comparable else None)
-    candidates = []
-    for threshold in quantiles:
-        stops = [simulate_adaptive(window['trace'], threshold, min_calls, max_calls, patience) for window in windows]
-        rows = [window['values'][call] for window, call in zip(windows, stops)]
-        metrics = average_metrics(rows)
-        error = (sum(windows[i]['values'][stops[i]]['camera_xy_error_px'] for i in comparable) / len(comparable)
-                 if comparable else None)
-        eligible = error is not None and error <= base_error * (1 + options['max_camera_error_increase'])
-        candidates.append({'threshold': threshold, 'mean_solver_calls': sum(stops) / len(stops),
-                           'stops': stops, 'within_error_limit': eligible, **metrics})
-    eligible = [row for row in candidates if row['within_error_limit']]
-    selected = min(eligible, key=lambda row: row['mean_solver_calls']) if eligible else None
-    return {'status': 'selected' if selected else 'no_candidate_within_error_limit',
-            'baseline_solver_calls': max_calls, 'baseline_camera_xy_error_px': base_error,
-            'camera_comparison_windows': len(comparable),
-            'selection_note': 'Threshold selected and evaluated on the same validation windows.',
-            'selected': selected, 'candidates': candidates}
+def _ablation_report(correct, variants, calls):
+    key = 'camera_trajectory_satellite_xy_rmse_m'
+    conditions = {'correct': average_metrics(correct)}
+    gaps = {}
+    for name, rows in variants.items():
+        conditions[name] = average_metrics(rows)
+        paired = [other[key] - ref[key] for other, ref in zip(rows, correct)
+                  if key in other and key in ref and math.isfinite(other[key]) and math.isfinite(ref[key])]
+        gaps[name] = dict(paired_windows=len(paired), correct_wins=sum(v > 0 for v in paired),
+                          mean_rmse_increase_m=sum(paired) / len(paired) if paired else None)
+    return dict(solver_calls=calls, windows=len(correct), conditions=conditions, paired_xy_rmse=gaps)
+
+
+@torch.no_grad()
+def run_validation(model, criterion, loader, args, step, output, write_log):
+    baseline = args.solver_calls
+    records = {n: [] for n in sorted(set(getattr(args, 'eval_solver_calls', [])) | {baseline})}
+    variants = {}
+    device = next(model.parameters()).device
+    dataset = loader.dataset
+    if isinstance(dataset, torch.utils.data.Subset):
+        dataset = dataset.dataset
+    for index, sample in enumerate(tqdm(loader, desc='Validation', unit='window', leave=False)):
+        sample = move(sample, device)
+        images = {'correct': sample['satellite']}
+        if getattr(args, 'satellite_ablation', False):
+            images.update(satellite_ablation_inputs(dataset, sample, model.patch_size, args.seed + index))
+            sample.pop('satellite_features', None)
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            uav = uav_inputs(model, sample)
+            for name, image in images.items():
+                sample['satellite'] = image
+                calls = records if name == 'correct' else (baseline,)
+                for call, metrics in _evaluate_window(model, criterion, sample, uav, calls, args.canonical_options):
+                    rows = records[call] if name == 'correct' else variants.setdefault(name, [])
+                    rows.append(metrics)
+
+    results = {n: dict(solver_calls=n, **average_metrics(rows)) for n, rows in records.items() if rows}
+    for n, metrics in results.items():
+        write_log(dict(split='validation', step=step, **metrics))
+        tqdm.write(f"step={step} solver_calls={n} val={metrics['total']:.4f}")
+    report = dict(step=step, results=list(results.values()))
+    if variants:
+        ablation = _ablation_report(records[baseline], variants, baseline)
+        report['satellite_ablation'] = ablation
+        write_log(dict(split='validation_satellite_ablation', step=step, **ablation))
+    (output / 'val').mkdir(exist_ok=True)
+    (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
+    return results.get(baseline, {}).get('total')

@@ -37,6 +37,37 @@ def recompute(enabled, fn, *args, cache_attention=False, **kwargs):
     return fn(*args, **kwargs)
 
 
+class ActivationCache:
+    """Per-window budget for solver and depth activations during tile training."""
+
+    def __init__(self, device, tokens, gib, target_gib=None):
+        self.device = device
+        self.cached = 0
+        self.attention = device.type == 'cuda' and 8192 <= tokens <= 12288
+        self.limit = 0
+        if device.type == 'cuda' and gib > 0 and tokens <= 12288:
+            capacity = torch.cuda.get_device_properties(device).total_memory
+            self.target = min(capacity, int(target_gib * 2**30)) if target_gib else capacity
+            self.used = torch.cuda.memory_allocated(device)
+            self.limit = min(self.used + int(gib * 2**30), capacity * 2 // 3, self.target - 4 * 2**30)
+
+    def checkpoint(self):
+        if not self.limit:
+            return True
+        used = torch.cuda.memory_allocated(self.device)
+        # Estimate the next call from the previous call's retained activations.
+        if used >= self.limit or used + max(0, used - self.used) > self.limit:
+            self.limit = 0
+            return True
+        self.used = used
+        self.cached += 1
+        return False
+
+    def keep_depth(self, pixels):
+        return (self.cached > 0 and pixels <= 8 * 252 * 448
+                and torch.cuda.memory_allocated(self.device) + 6 * 2**30 <= self.target)
+
+
 class Attention(nn.Module):
     """Multi-head self-attention with optional QK normalization and 2D RoPE."""
 

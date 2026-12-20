@@ -22,9 +22,10 @@
     "grad_clip": 1.0,
     "seed": 42,
     "num_workers": 4,
+    "tile_balance_window": 4,
     "log_every": 25,
     "solver_calls": 16,
-    "solver_cache_gib": 14,
+    "gpu_target_gib": 20,
     "rollout_stages": [
       {"start": 0,     "pre_calls": [0, 0],  "grad_calls": 16, "perturb_prob": 0.0},
       {"start": 15000, "pre_calls": [0, 8],  "grad_calls": 8,  "perturb_prob": 0.15},

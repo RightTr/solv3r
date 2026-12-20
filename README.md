@@ -72,18 +72,22 @@ UAV solver, trainable geometry heads and satellite supervision. The log
 records the sampled call counts and perturbation for each logged window.
 The non-tiled finetune configuration still supports RDD.
 
-Tiled training uses `--solver-cache-gib 14` per GPU by default. For windows
-with at most 12,288 combined tokens, the solver retains full activations
-until the next call would exceed the estimated budget or two thirds of the GPU's
-capacity. Remaining calls and larger windows use gradient checkpointing.
-The budget is a soft target for the solver only. When a window caches solver
-calls and fits the standard eight-frame pixel budget, the UAV decoder can
-process all frames together and retain depth activations. This requires
-at least 9 GiB between PyTorch's allocated memory and device capacity after
-satellite readout. Set the budget to zero to restore solver and depth
-checkpointing throughout. Training logs include `cached_calls`,
-`checkpointed_calls` and `depth_cached` for the logged window on rank 0, plus peak allocated
-GiB per rank over the training interval in `gpu_peak_gib_by_rank`.
+For multi-GPU tile training, each rank groups four prefetched batches and
+sorts them by total active tile count. All ranks apply the same random
+permutation so small windows tend to run together, as do large ones. This
+keeps each rank's samples and batch sizes intact. Set `--tile-balance-window 1`
+to disable reordering.
+
+Tiled training targets about 20 GiB per GPU on 24 GiB cards (`train.gpu_target_gib`).
+Each rank starts with a 13 GiB solver cache budget and adjusts it at each
+logging interval using peak PyTorch allocations, allowing 1 GiB for runtime
+overhead. This is a soft target. Large windows can exceed it, and allocator
+reservations can make process memory higher than the logged allocations.
+Windows over 12,288 tokens use checkpointing throughout. Set
+`--solver-cache-gib` to override automatic sizing or use zero for full
+checkpointing. Logs include `solver_cache_gib`, `cached_calls`,
+`checkpointed_calls` and `depth_cached` on rank 0 and interval peaks for
+all ranks in `gpu_peak_gib_by_rank`.
 
 DINO encodes each active tile independently in batches of up to 16. A single
 shared view token and 324 spatial tokens per tile participate in bidirectional
