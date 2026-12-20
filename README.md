@@ -108,11 +108,11 @@ Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
 extends the crop by one tile on a random side before coverage filtering. Validation and inference
 skip this augmentation. Labels use the resulting crop transform.
 
-The tiled SAH predicts gravity, yaw and log scale directly from the shared
-view token without adding a pose prior. The last two values directly predict
-the first camera's XY in normalized mosaic coordinates, which are converted
-to pixels without clipping. The XY prior selects tiles and provides the
-evaluation baseline. The map decoder predicts relative height only.
+The SAH places the view token at the prior XY for RoPE and projects patch-centre
+offsets in mosaic coordinates into spatial values. It predicts absolute gravity,
+yaw and log scale. The XY correction uses units of 256 pixels along the raster
+axes. Without an XY prior it uses the mosaic centre.
+The map decoder predicts relative height only.
 
 ## Satellite ablation
 

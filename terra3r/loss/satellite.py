@@ -12,15 +12,17 @@ def _pixel_loss(pred, target, beta):
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """The dataset masks specify which satellite labels are supervised."""
+    """Supervise all finite camera XY targets and only covered point labels."""
     weights = {'camera_xy': 0., 'point_xy': 1., 'point_3d': 0., **(weights or {})}
     phi = outputs['geo_state']['phi']
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
 
-    mask = targets['camera_mask'].bool() if 'camera_mask' in targets else slice(None)
-    camera_xy = project_to_satellite(canonical['cameras'][mask], phi)
-    camera_loss = _pixel_loss(camera_xy, targets['satellite_camera_pixels'][mask].float(), delta)
+    # An oblique camera can observe the crop while its centre lies outside it.
+    camera_gt = targets['satellite_camera_pixels'].float()
+    valid_camera = torch.isfinite(camera_gt).all(dim=-1)
+    camera_xy = project_to_satellite(canonical['cameras'][valid_camera], phi)
+    camera_loss = _pixel_loss(camera_xy, camera_gt[valid_camera], delta)
 
     mask = targets['satellite_point_mask'].bool()
     points = canonical['points'][mask]

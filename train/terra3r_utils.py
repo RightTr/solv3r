@@ -271,8 +271,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
                  architecture='terra_ortho_height_v2', sah_parameterization='pixel_v1',
-                 rank_rng=rank_rng, best_score=best_score,
-                 sah_single_initialization=model.alignment_head.initialization)
+                 rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
     torch.save(state, temporary)
@@ -289,8 +288,6 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
     if state.get('sah_parameterization') != 'pixel_v1':
         raise ValueError('Resume checkpoint uses incompatible SAH coordinates')
-    if state.get('sah_single_initialization') != model.alignment_head.initialization:
-        raise ValueError('Cannot resume across different SAH XY parameterizations. Start from the base checkpoint.')
     old_args = state.get('args', {})
     if old_args.get('canonical_options') != args.canonical_options:
         raise ValueError('Resume requires the same canonical scale settings')

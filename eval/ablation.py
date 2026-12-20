@@ -145,7 +145,7 @@ def main():
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
                            **config.get('satellite_crop', resolved.get('satellite_crop', {})))
     state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
-    model = load_inference_model(state['model'], resolved.get('model', {}), state.get('sah_single_initialization'))
+    model = load_inference_model(state['model'], resolved.get('model', {}))
     step = state.get('step', 0)
     del state
     model.to(args.device).eval()

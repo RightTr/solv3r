@@ -42,6 +42,7 @@
     ]
   },
   "validation": {
+    "satellite_ablation": true,
     "validate_every": 1000,
     "val_stride": 24,
     "val_max_windows": 36

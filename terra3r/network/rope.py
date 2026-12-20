@@ -56,9 +56,10 @@ class RotaryPositionEmbedding2D(nn.Module):
         if self.sparse:
             # In a sparse mosaic a patch coordinate can exceed the number of active tokens.
             exponent = torch.arange(0, feature_dim, 2, device=tokens.device).float() / feature_dim
-            phase = (positions[..., None] * (1. / self.base_frequency**exponent)).to(tokens.dtype)
+            inv_freq = 1. / self.base_frequency**exponent
+            phase = positions.float()[..., None] * inv_freq
             phase = torch.cat((phase, phase), -1)[:, None]
-            cos, sin = phase.cos(), phase.sin()
+            cos, sin = phase.cos().to(tokens.dtype), phase.sin().to(tokens.dtype)
         else:
             # A full H x W grid has 1-based coordinates <= H*W.
             size = 1 << positions.size(1).bit_length()

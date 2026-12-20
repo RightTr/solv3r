@@ -72,7 +72,8 @@ def alignment_metrics(pred, sample, canonical_options=None):
     canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
     predicted = project_to_satellite(canonical['cameras'], phi)
     truth = sample['satellite_camera_pixels'].float()
-    mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1) & sample['camera_mask'].bool()
+    # A valid camera can lie outside its observed ground footprint.
+    mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
     depth_valid = torch.isfinite(sample['depth']) & (sample['depth'] > 0)
     if 'depth_mask' in sample:
         depth_valid &= sample['depth_mask'].bool()
@@ -162,8 +163,6 @@ def _poses_and_scales(outputs, targets, canonical_options=None):
     n = encoding.shape[0]
     mask = torch.isfinite(encoding[:, :7]).all(-1) & (torch.nan_to_num(encoding[:, 3:7]).norm(dim=-1) > 1e-8)
     mask = mask & torch.isfinite(gt[:, :3, :4]).all(dim=(-1, -2))
-    if 'camera_mask' in targets:
-        mask = mask & targets['camera_mask'].bool()
     safe_encoding = torch.nan_to_num(encoding)
     safe_encoding = torch.where(mask[:, None], safe_encoding,
                                 safe_encoding.new_tensor([0., 0., 0., 0., 0., 0., 1.] + [0.] * (encoding.shape[-1] - 7)))
@@ -346,6 +345,9 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     report = dict(step=step, results=list(results.values()))
     if variants:
         ablation = _ablation_report(records[baseline], variants, baseline)
+        key = 'camera_trajectory_satellite_xy_rmse_m'
+        scores = '  '.join(f"{name}={row[key]:.2f} m" for name, row in ablation['conditions'].items() if key in row)
+        tqdm.write(f"step={step} satellite XY RMSE  {scores}")
         report['satellite_ablation'] = ablation
         write_log(dict(split='validation_satellite_ablation', step=step, **ablation))
     (output / 'val').mkdir(exist_ok=True)

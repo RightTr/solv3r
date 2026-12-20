@@ -295,8 +295,7 @@ def main():
     args.tile_min_coverage = grid.get('tile_min_coverage', 0.)
     args.crop_expansion_ratio = grid.get('crop_expansion_ratio', 1.3)
     args.crop_padding_m = grid.get('crop_padding_m', 10.)
-    model = load_inference_model(checkpoint['model'], saved.get('model', config.get('model', {})),
-                                 checkpoint.get('sah_single_initialization')).to(device).eval()
+    model = load_inference_model(checkpoint['model'], saved.get('model', config.get('model', {}))).to(device).eval()
     del checkpoint
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size

@@ -81,7 +81,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_bias=None) -> Tensor:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, N, C = x.shape
         if context is None:
@@ -93,6 +93,8 @@ class Attention(nn.Module):
             bq, bkv = (None, None) if bias is None else bias.split((C, 2 * C))
             q = F.linear(x, wq, bq)
             k, v = F.linear(context, wkv, bkv).chunk(2, dim=-1)
+        if value_bias is not None:
+            v = v + value_bias.to(v.dtype)
         q, k, v = (t.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2) for t in (q, k, v))
         q, k = self.q_norm(q), self.k_norm(k)
         if self.rope is not None and pos is not None:
