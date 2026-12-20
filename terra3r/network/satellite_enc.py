@@ -100,7 +100,7 @@ class SatelliteEnc(nn.Module):
         if features is None:
             features = self.features(images, ids, slots, memory)
         static = self.output_projection(features if self.side else features[0])
-        return dict(features=static, grid_size=(h // self.patch_size, w // self.patch_size),
+        return dict(features=static, anchor_features=features.flatten(0, 1), grid_size=(h // self.patch_size, w // self.patch_size),
                     ids=ids, memory=memory, slots=list(slots) if self.side else None)
 
     def tile_tokens(self, encoded, position_getter):

@@ -221,6 +221,8 @@ class TrainingStep(torch.nn.Module):
                                      mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
         pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
                                     sample['alignment_init'], (h, w), cache_depth=keep_depth)
+        if model.matching_head is not None:
+            pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
         return pred, self.criterion(pred, sample)
 
     def forward(self, samples, step):
@@ -312,6 +314,8 @@ def configure_trainable(model):
                    model.refiner, model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
                    model.ray_head, model.depth_head, model.camera_head):
         module.requires_grad_(True)
+    if model.matching_head is not None:
+        model.matching_head.requires_grad_(True)
     if model.satellite_encoder.side:
         model.satellite_encoder.history_proj.requires_grad_(True)
 
@@ -345,7 +349,6 @@ def make_args(default_config=None):
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
-    args.frame_sampling = config.get('frame_sampling')
     args.satellite_crop = config.get('satellite_crop', {})
     args.model = config.setdefault('model', {})
     if args.model.get('tile_size'):
@@ -389,6 +392,8 @@ def build_optimizer(model, criterion, args):
         groups.append(group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates))
     else:
         groups.insert(1, group('satellite_frame', args.satellite_lr, refiner.satellite_frame))
+    if model.matching_head is not None:
+        groups.append(group('matching_head', args.qkv_lr, model.matching_head))
     optimizer = torch.optim.AdamW([g for g in groups if g['params']], weight_decay=args.weight_decay,
                                   fused=params[0].is_cuda)
     return optimizer, params

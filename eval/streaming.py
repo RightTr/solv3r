@@ -28,10 +28,8 @@ from train.terra3r_utils import predict
 
 
 def load_inference_model(weights, config):
-    config = dict(config)
-    config.pop('matching_head', None)
     model = Terra3RNetwork(**config)
-    state = {k: v for k, v in weights.items() if not k.startswith('matching_head.')}
+    state = dict(weights)
     if model.refiner.tiled and 'refiner.satellite_gates' in state:
         warnings.warn('Skipping removed Tile Local Attention weights. Predictions may differ from the old model.')
         state = {k: v for k, v in state.items() if not k.startswith(('refiner.satellite_frame.', 'refiner.satellite_gates'))}
@@ -95,8 +93,7 @@ class TerraStreamingAlignment:
     """Carry overlapping UAV states and fixed-grid satellite states across windows."""
 
     def __init__(self, model, manager, prior, *, calls=16,
-                 canonical_options=None, seed=42, xy_noise_std_m=0.,
-                 heading_noise_std_deg=0., agl_relative_noise_std=0., infer=None,
+                 canonical_options=None, infer=None,
                  initial_crop=None, bootstrap_calls=None, tile_history=True, tile_cache=None, initial_padding_m=None):
         if calls < 1 or (bootstrap_calls is not None and bootstrap_calls < 1):
             raise ValueError('calls must be positive')
@@ -109,9 +106,7 @@ class TerraStreamingAlignment:
             self.tile_memory = TileMemory(directory=tile_cache, history=tile_history)
         self.overlap_offset = None
         self.options = canonical_options or {}
-        self.initializer = PriorAssistedInitializer(manager, seed=seed, xy_noise_std_m=xy_noise_std_m,
-                            initial_padding_m=initial_padding_m,
-                            heading_noise_std_deg=heading_noise_std_deg, agl_relative_noise_std=agl_relative_noise_std)
+        self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
         self.infer = infer or partial(predict, overlap=2)
         self.trajectory = {}
         self.windows = 0
@@ -129,8 +124,7 @@ class TerraStreamingAlignment:
         if self.windows:
             candidate = self.manager.crop_from_points(self.footprint, prior.heading, center_xy=prior.xy)
         elif candidate is None:
-            initial = self.initializer.initialize(prior, images.shape[-2:])
-            candidate, prior = initial.crop, initial.noisy_prior
+            candidate, prior = self.initializer.initialize(prior, images.shape[-2:])
         if candidate is None or not candidate.valid_mask.any():
             raise ValueError('chunk crop is entirely outside the DOP')
         sample = crop_sample(images, candidate, prior, self.model.patch_size)
@@ -201,10 +195,6 @@ def main():
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed grid rotation in degrees for a tiled checkpoint')
     parser.add_argument('--tile-cache', type=Path, help='Persist frozen DINO features across runs')
     parser.add_argument('--no-tile-history', action='store_true', help='Reuse DINO only, without recurrent tile states')
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--xy-noise-std-m', type=float, default=0.)
-    parser.add_argument('--heading-noise-std-deg', type=float, default=0.)
-    parser.add_argument('--agl-relative-noise-std', type=float, default=0.)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
     if args.stride < 1 or any(n < 14 or n % 14 for n in args.image_size):
@@ -246,9 +236,7 @@ def main():
                     initial_padding_m=grid.get('initial_padding_m'),
                     tile_history=not args.no_tile_history,
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
-                    calls=args.calls, canonical_options=config.get('canonical_options', {}), seed=args.seed,
-                    xy_noise_std_m=args.xy_noise_std_m, heading_noise_std_deg=args.heading_noise_std_deg,
-                    agl_relative_noise_std=args.agl_relative_noise_std)
+                    calls=args.calls, canonical_options=config.get('canonical_options', {}))
         with (out / 'windows.jsonl').open('w') as log:
             for ids in indices:
                 images = load_images([paths[i] for i in ids], tuple(args.image_size)).to(args.device)

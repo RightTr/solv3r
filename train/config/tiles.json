@@ -1,5 +1,6 @@
 {
   "model": {
+    "matching_head": true,
     "tile_size": 252,
     "decode_chunk_size": 4
   },
@@ -32,7 +33,7 @@
       {"start": 40000, "pre_calls": [8, 24], "grad_calls": 8,  "perturb_prob": 0.25}
     ],
     "tile_expand_prob": 0.5,
-    "output": "experiments/terra3r_tiles_rollout",
+    "output": "experiments/terra3r_tiles_matching",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
@@ -48,6 +49,8 @@
     "val_max_windows": 36
   },
   "loss": {
+    "lambda_matching": 0.1,
+    "matching_queries": 128,
     "lambda_geometry": 1.0,
     "lambda_alignment": 1.0,
     "lambda_height": 1.0,
@@ -73,11 +76,10 @@
     "crop_expansion_ratio": 1.1,
     "crop_padding_m": 0.0,
     "initial_padding_m": 20.0,
-    "xy_noise_std_m": 20.0,
-    "heading_noise_std_deg": 20.0,
-    "tilt_noise_std_deg": 10.0,
-    "ou_sigma_m": 5.0,
-    "ou_tau_s": 5.0,
+    "xy_noise_max_m": 20.0,
+    "heading_noise_max_deg": 20.0,
+    "tilt_noise_max_deg": 10.0,
+    "agl_relative_noise_max": 0.2,
     "tile_gsd": 0.2,
     "tile_min_coverage": 0.0,
     "tile_angle_deg": 0.0

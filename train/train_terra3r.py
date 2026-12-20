@@ -50,7 +50,7 @@ def make_loaders(args, start, rank, world_size, point_3d):
     if args.num_workers:
         options.update(prefetch_factor=1, multiprocessing_context='spawn')
     train = TerraDataset(split['train'], stride=args.stride, crop_jitter_patches=args.crop_jitter_patches,
-                         tile_expand_prob=getattr(args, 'tile_expand_prob', 0.), frame_sampling=args.frame_sampling,
+                         tile_expand_prob=getattr(args, 'tile_expand_prob', 0.),
                          satellite_resize_range=args.satellite_resize_range, **data)
     sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
     batches = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
@@ -95,8 +95,6 @@ def training_metrics(pred, losses, samples, args, optimizer, events):
             **alignment_metrics(pred, sample, args.canonical_options), **se3_xy_trajectory_error(pred, sample),
             'forward_time_ms': times[0], 'backward_time_ms': times[1], 'optimizer_time_ms': times[2],
             'frames': len(sample['frame_ids']), 'batch_size_per_gpu': len(samples),
-            'frame_sampling': [s.get('frame_sampling', 'fixed') for s in samples],
-            'frame_sampling_metrics': [s.get('frame_sampling_metrics', {}) for s in samples],
             'learning_rates': rates, 'lr': optimizer.param_groups[0]['lr']}
 
 
@@ -126,7 +124,8 @@ def main(default_config=None):
     configure_trainable(model)
     model.to(device).train()
     keep_frozen_eval(model)
-    criterion = Terra3RLoss(**config['loss'], canonical_options=args.canonical_options).to(device)
+    criterion = Terra3RLoss(**config['loss'], canonical_options=args.canonical_options,
+                            patch_size=model.patch_size).to(device)
     optimizer, params = build_optimizer(model, criterion, args)
 
     def schedule(step):

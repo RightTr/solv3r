@@ -17,8 +17,6 @@ class BaseSequenceDataset(Dataset):
         self.sequence_fps = {}
         self.index = []
         self.indices_by_scene = {}
-        self.sequence_frame_ids = {}
-        self.frame_sampler = None
 
         for sequence in sequence_paths:
             sequence = Path(sequence)
@@ -34,7 +32,6 @@ class BaseSequenceDataset(Dataset):
                 ids = [frame_id for frame_id in ids if start <= frame_id < stop]
             if not ids:
                 continue
-            self.sequence_frame_ids[sequence] = ids
             entries = self._make_entries(sequence, ids, mode, window_size, stride, frame_step)
             self.indices_by_scene.setdefault(scene, []).extend(
                 range(len(self.index), len(self.index) + len(entries))
@@ -66,10 +63,6 @@ class BaseSequenceDataset(Dataset):
             frame_ids = frame_ids[:frame_count]
         else:
             sequence, frame_ids = self.index[index]
-        sampling = {}
-        if self.frame_sampler is not None:
-            frame_ids, metrics = self.frame_sampler(sequence, frame_ids[0], len(frame_ids))
-            sampling = {'frame_sampling': metrics['actual_mode'], 'frame_sampling_metrics': metrics}
         fps = self.sequence_fps[sequence]
 
         sample = {
@@ -77,7 +70,6 @@ class BaseSequenceDataset(Dataset):
             "timestamps": torch.tensor([frame_id / fps for frame_id in frame_ids], dtype=torch.float64),
             "scene": sequence.parent.name,
             "variant": sequence.name,
-            **sampling,
         }
         sample["rgb"] = self.load_images(sequence, frame_ids)
         sample.update(self.load_requested_fields(sequence, frame_ids))

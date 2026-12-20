@@ -1,14 +1,11 @@
 """MovingDrone windows with noisy-prior local DOP crops."""
 from collections import OrderedDict
-from pathlib import Path
 from random import Random
-from zlib import crc32
 import numpy as np
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
-from .map_noise import sequence_offsets
 from .movingdrone import MovingDroneDataset
 from terra3r.satellite import SatelliteCropManager
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample, roll_pitch_from_up
@@ -59,17 +56,16 @@ def _height_raster(crop, pixels, heights, valid):
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
-                 satellite_resize_range=(1., 1.), frame_sampling=None,
-                 full_dop_cache_size=2, xy_noise_std_m=20., heading_noise_std_deg=20.,
-                 agl_relative_noise_std=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
-                 crop_seed=None, ground_z=0., tilt_noise_std_deg=10., xy_noise_mode=None,
-                 ou_sigma_m=5., ou_tau_s=5., tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
+                 satellite_resize_range=(1., 1.),
+                 full_dop_cache_size=2, xy_noise_max_m=20., heading_noise_max_deg=20.,
+                 agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
+                 crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
+                 tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
                  initial_padding_m=None, tile_min_coverage=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size, satellite_crop_max_side=crop_max_side,
-                                          satellite_crop_jitter_patches=crop_jitter_patches,
-                                          frame_sampling=frame_sampling)
+                                          satellite_crop_jitter_patches=crop_jitter_patches)
         self.satellite_resize_range = satellite_resize_range
         self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
                                  tile_min_coverage=tile_min_coverage)
@@ -80,13 +76,12 @@ class TerraDataset(Dataset):
         self.full_dop_cache_size = int(full_dop_cache_size)
         self.crop_seed = None if crop_seed is None else int(crop_seed)
         self._noise_seed = torch.initial_seed() if crop_seed is None else self.crop_seed
-        self.xy_noise_mode, self.xy_noise_std_m = xy_noise_mode, float(xy_noise_std_m)
-        self.ou_sigma_m, self.ou_tau_s = ou_sigma_m, ou_tau_s
-        self.heading_noise_std_deg = float(heading_noise_std_deg)
-        self.agl_relative_noise_std = float(agl_relative_noise_std)
+        self.xy_noise_max_m = float(xy_noise_max_m)
+        self.heading_noise_max_deg = float(heading_noise_max_deg)
+        self.agl_relative_noise_max = float(agl_relative_noise_max)
         self.ground_z = float(ground_z)
-        self.tilt_noise_std_deg = float(tilt_noise_std_deg)
-        self._offsets, self._dop_cache = {}, OrderedDict()
+        self.tilt_noise_max_deg = float(tilt_noise_max_deg)
+        self._dop_cache = OrderedDict()
 
     def __len__(self):
         return len(self.dataset)
@@ -116,21 +111,6 @@ class TerraDataset(Dataset):
             if result is not None:
                 return result[0]
         raise ValueError(f'No usable training window for index={original}, epoch={epoch}')
-
-    def _map_offset(self, sequence, frame, epoch):
-        # Explicit legacy modes sample independent offsets in the initializer.
-        if self.xy_noise_mode is not None:
-            return None
-        cached_epoch, offsets = self._offsets.get(sequence, (None, None))
-        if cached_epoch != epoch:
-            video = Path(sequence)
-            identity = crc32(f'{video.parent.name}/{video.name}'.encode())
-            offsets = sequence_offsets(
-                self.dataset.sequence_frame_ids[video][-1] + 1, self.dataset.sequence_fps[video],
-                seed=[self._noise_seed, identity, epoch], base_std_m=self.xy_noise_std_m,
-                sigma_m=self.ou_sigma_m, tau_s=self.ou_tau_s)
-            self._offsets[sequence] = epoch, offsets
-        return offsets[frame]
 
     def window_with_prior(self, index, *, full_map=False):
         """Expose the exact initial crop and noisy prior for recursive evaluation."""
@@ -166,19 +146,17 @@ class TerraDataset(Dataset):
             rng = Random(sample_seed)
             if rng.random() < self.tile_expand_prob:
                 manager.tile_extension = rng.choice(((-1, 0), (1, 0), (0, -1), (0, 1)))
-        offset = self._map_offset(sample['sequence'], int(sample['frame_ids'][0]), epoch)
         initializer = PriorAssistedInitializer(
-            manager, seed=sample_seed, xy_noise_std_m=self.xy_noise_std_m, xy_noise_mode=self.xy_noise_mode,
-            heading_noise_std_deg=self.heading_noise_std_deg, tilt_noise_std_deg=self.tilt_noise_std_deg,
-            agl_relative_noise_std=self.agl_relative_noise_std, ground_z=self.ground_z,
+            manager, seed=sample_seed, xy_noise_max_m=self.xy_noise_max_m,
+            heading_noise_max_deg=self.heading_noise_max_deg, tilt_noise_max_deg=self.tilt_noise_max_deg,
+            agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
             initial_padding_m=self.initial_padding_m)
-        initialization = initializer.initialize(prior, self.dataset.image_size, xy_offset_m=offset)
-        crop = initialization.crop
+        crop, noisy_prior = initializer.initialize(prior, self.dataset.image_size)
         if crop is None:
             if training and manager.tile_size:
                 return None
             raise RuntimeError('Noisy-prior crop initialization failed')
-        sample.update(crop_sample(sample['rgb'], crop, initialization.noisy_prior, manager.patch_size))
+        sample.update(crop_sample(sample['rgb'], crop, noisy_prior, manager.patch_size))
         if crop.tile_ids:
             # Empty slots contain no valid patches. Check the active tiles in the CPU worker.
             count = len(crop.tile_ids) * (manager.tile_size // manager.patch_size) ** 2
@@ -206,7 +184,7 @@ class TerraDataset(Dataset):
         else:
             sample['camera_mask'] = crop.valid_pixels(camera_pixels)
             sample['satellite_point_mask'] = point_mask
-        return sample, manager, initialization.noisy_prior
+        return sample, manager, noisy_prior
 
 
 class AdjacentWindows(Dataset):

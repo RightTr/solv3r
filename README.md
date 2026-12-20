@@ -46,7 +46,20 @@ weights does not require the original Solv3R Python implementation.
 The default run uses 80,000 optimizer steps. Each sample contains one
 eight-frame UAV window and one satellite mosaic. Every call sees all views
 and active tiles. Only the final state is decoded and supervised using UAV
-geometry, camera and point XY, and relative satellite height.
+geometry, camera and point XY, relative satellite height, and cross-view patch matching.
+
+The default tile run writes to `experiments/terra3r_tiles_matching`. The matching
+head adds a learned residual of norm at most 0.5 to each normalized frozen DINO
+descriptor, then normalizes the result. Both branches start with zero residuals.
+The GT projection at the exact UAV patch centre selects one satellite cell.
+At least half the pixels must be valid, all four centre pixels must be valid,
+and the depth standard deviation must be at most 25% of the mean.
+Each frame contributes up to 128 evenly spaced eligible queries. The forward
+loss classifies the target cell. The reverse loss credits all selected UAV
+patches projecting to that cell. The two directions have equal weight, with
+temperature 0.1 and total matching weight 0.1. Validation reports exact-cell
+`match_recall1`, `match_loss` and `match_queries`. The model checkpoint includes
+the head. Normal streaming inference skips it.
 
 | Completed steps | Calls without gradients | Calls with gradients | Perturbation probability |
 | --- | --- | --- | --- |
@@ -95,14 +108,13 @@ cross attention and satellite global attention. The height decoder attends
 jointly to valid patches, upsamples overlapping tile batches using mosaic UV
 coordinates and blends the heights along tile boundaries.
 
-Training and validation share one satellite crop per UAV window. Following
-[MoM Appendix B.2](https://arxiv.org/html/2612.28885v1#A2.SS2), each sequence
-gets a uniform XY shift plus Ornstein–Uhlenbeck drift. Each window reads the
-offset at its first frame using the original video FPS. The defaults here are
-20 m per-axis standard deviation for the uniform shift, 5 m for the drift and
-a 5 s correlation time. Each window starts from its first ground-truth camera
-rotation. Independent Gaussian errors have standard deviations of 20° for
-heading and 10° each for roll and pitch. The same noisy orientation drives
+Training and validation share one satellite crop per UAV window. Each
+window independently samples an XY offset uniformly over a disk centred on
+the first camera. The radius limit is `satellite_crop.xy_noise_max_m`
+(default 20 m). Heading, roll, pitch and relative height errors are sampled
+independently from symmetric uniform distributions. The default limits are
+±20° for heading, ±10° each for roll and pitch, and ±20% for height above
+ground. Set any limit to zero to disable that error. The same noisy orientation drives
 tile selection and initial SAH readout. Training resamples each epoch.
 Validation keeps it fixed. In tiled training, `train.tile_expand_prob` (0.5)
 extends the crop by one tile on a random side before coverage filtering. Validation and inference
@@ -194,8 +206,7 @@ Each overlapping view starts from its new input tokens plus its previous
 `z - x0` residual. All eight views are solved together. Tiled models reuse
 cached DINO features and add projected history for previously seen tile IDs.
 The latest estimates replace earlier results for overlapping frames.
-All three inference noise arguments default to zero; nonzero values are only
-needed for explicit noise robustness experiments. Training retains crop noise.
+Streaming and incremental inference add no synthetic prior noise.
 
 Outputs are `trajectory.csv`, `windows.jsonl` and per-frame geometry archives.
 Geometry Z is relative to the window's first camera, not absolute altitude.

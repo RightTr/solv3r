@@ -1,5 +1,6 @@
 """Compare correct, wrong and shuffled satellite inputs across Terra3R inference modes."""
 import argparse
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -141,9 +142,13 @@ def main():
         if extra:
             args.frames -= extra
             print(f'Using {args.frames} frames in all modes to keep complete 8-frame chunks')
+    # Historical experiments may contain retired crop settings.
+    saved_crop = config.get('satellite_crop', resolved.get('satellite_crop', {}))
+    supported = inspect.signature(TerraDataset).parameters
+    crop = {key: value for key, value in saved_crop.items() if key in supported}
     dataset = TerraDataset(paths, frames=args.frames, stride=config['val_stride'], image_size=config['image_size'],
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
-                           **config.get('satellite_crop', resolved.get('satellite_crop', {})))
+                           **crop)
     state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
     model = load_inference_model(state['model'], resolved.get('model', {}))
     step = state.get('step', 0)

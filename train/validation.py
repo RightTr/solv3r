@@ -292,6 +292,8 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
             continue
         pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
                                     sample.get('alignment_init'), (h, w))
+        if model.matching_head is not None:
+            pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
         metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
         metrics.update(geometry_metrics(pred, sample))
         metrics.update(trajectory_metrics(pred, sample, canonical))

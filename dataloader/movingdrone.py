@@ -11,13 +11,11 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from .base import BaseSequenceDataset
-from .frame_sampling import MixedFrameSampler
 
 
 class MovingDroneDataset(BaseSequenceDataset):
     def __init__(self, sequence_paths, output="rgb", dop_year=None,
-                 satellite_crop_max_side=1036, satellite_crop_jitter_patches=0,
-                 frame_sampling=None, **kwargs):
+                 satellite_crop_max_side=1036, satellite_crop_jitter_patches=0, **kwargs):
         if output not in ("rgb", "pose", "geometry", "training"):
             raise ValueError("output must be rgb, pose, geometry, or training")
         self.output = output
@@ -27,8 +25,6 @@ class MovingDroneDataset(BaseSequenceDataset):
         self.scene_cache = {}
         self.paths = [Path(path) for path in sequence_paths]
         super().__init__(self.paths, **kwargs)
-        if frame_sampling is not None:
-            self.frame_sampler = MixedFrameSampler(self, **frame_sampling)
 
     def _index_frame_ids(self, sequence, video_frame_count):
         if self.output == "rgb":

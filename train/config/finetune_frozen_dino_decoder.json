@@ -71,20 +71,6 @@
   "canonical": {
     "min_scale": 0.0001
   },
-  "frame_sampling": {
-    "weights": [
-      0.4,
-      0.4,
-      0.2
-    ],
-    "stride_range": [
-      2,
-      8
-    ],
-    "min_overlap": 0.1,
-    "min_gap": 16,
-    "candidates": 12
-  },
   "rdd": {
     "train_calls": [
       4,
@@ -104,8 +90,9 @@
     "grad_calls": 1
   },
   "satellite_crop": {
-    "xy_noise_std_m": 20.0,
-    "ou_sigma_m": 5.0,
-    "ou_tau_s": 5.0
+    "xy_noise_max_m": 20.0,
+    "heading_noise_max_deg": 20.0,
+    "tilt_noise_max_deg": 10.0,
+    "agl_relative_noise_max": 0.2
   }
 }
