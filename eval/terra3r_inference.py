@@ -188,10 +188,7 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
         images = load_images(paths, size).to(device)
         solver = TerraOfflineAlignment(model, satellite.to(device), gsd, origin, args.bootstrap_calls, options)
         output = solver.predict(images)['output']
-        for start in range(0, len(paths), 3):
-            indices = list(range(start, min(start + 3, len(paths))))
-            batch_output = {key: value[indices] for key, value in output.items()}
-            archive_window(archive, indices, batch_output, images[indices], solver.state)
+        archive_window(archive, range(len(paths)), output, images, solver.state)
         state = solver.state
     elif mode == 'incremental':
         state = run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history)

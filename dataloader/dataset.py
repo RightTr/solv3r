@@ -32,15 +32,6 @@ def target_points(targets):
     return points, valid & torch.isfinite(points).all(-1)
 
 
-def rasterize_relative_height(points, valid, crop, reference_z, *, pixels=None):
-    """Max-pool valid heights, reusing the XY projection when available."""
-    if pixels is None:
-        pixels = crop.global_to_pixels(points[..., :2])
-    heights = (points[..., 2] - reference_z) / crop.gsd
-    keep = valid & crop.valid_pixels(pixels) & torch.isfinite(points).all(-1)
-    return _height_raster(crop, pixels, heights, keep)
-
-
 def _height_raster(crop, pixels, heights, valid):
     h, w = crop.hw
     keep = valid & torch.isfinite(heights)
@@ -55,7 +46,7 @@ def _height_raster(crop, pixels, heights, valid):
 
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
-                 image_size=(252, 448), crop_max_side=1036, crop_jitter_patches=0,
+                 image_size=(252, 448), crop_max_side=1036,
                  satellite_resize_range=(1., 1.),
                  full_dop_cache_size=2, xy_noise_max_m=20., heading_noise_max_deg=20.,
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
@@ -64,8 +55,7 @@ class TerraDataset(Dataset):
                  initial_padding_m=None, tile_min_coverage=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
-                                          image_size=image_size, satellite_crop_max_side=crop_max_side,
-                                          satellite_crop_jitter_patches=crop_jitter_patches)
+                                          image_size=image_size)
         self.satellite_resize_range = satellite_resize_range
         self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
                                  tile_min_coverage=tile_min_coverage)
@@ -185,20 +175,3 @@ class TerraDataset(Dataset):
             sample['camera_mask'] = crop.valid_pixels(camera_pixels)
             sample['satellite_point_mask'] = point_mask
         return sample, manager, noisy_prior
-
-
-class AdjacentWindows(Dataset):
-    """Consecutive indexed windows belonging to the same sequence."""
-    def __init__(self, dataset, stride):
-        self.dataset = dataset
-        entries = dataset.dataset.index
-        self.pairs = [(i - 1, i) for i in range(1, len(entries))
-                      if entries[i - 1][0] == entries[i][0]
-                      and entries[i][1][0] - entries[i - 1][1][0] == stride]
-
-    def __len__(self):
-        return len(self.pairs)
-
-    def __getitem__(self, index):
-        previous, current = self.pairs[index]
-        return self.dataset[previous], self.dataset[current]

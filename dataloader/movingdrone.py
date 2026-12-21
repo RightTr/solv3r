@@ -14,14 +14,11 @@ from .base import BaseSequenceDataset
 
 
 class MovingDroneDataset(BaseSequenceDataset):
-    def __init__(self, sequence_paths, output="rgb", dop_year=None,
-                 satellite_crop_max_side=1036, satellite_crop_jitter_patches=0, **kwargs):
+    def __init__(self, sequence_paths, output="rgb", dop_year=None, **kwargs):
         if output not in ("rgb", "pose", "geometry", "training"):
             raise ValueError("output must be rgb, pose, geometry, or training")
         self.output = output
         self.dop_year = None if dop_year is None else str(dop_year)
-        self.satellite_crop_max_side = int(satellite_crop_max_side)
-        self.satellite_crop_jitter_patches = int(satellite_crop_jitter_patches)
         self.scene_cache = {}
         self.paths = [Path(path) for path in sequence_paths]
         super().__init__(self.paths, **kwargs)
@@ -31,11 +28,6 @@ class MovingDroneDataset(BaseSequenceDataset):
             return list(range(video_frame_count))
         return [frame_id for frame_id in sorted(self.load_poses(sequence))
                 if 0 <= frame_id < video_frame_count]
-
-    def __getitem__(self, index):
-        sample = super().__getitem__(index)
-        sample["sequence"] = str(self.index[index[0] if isinstance(index, tuple) else index][0])
-        return sample
 
     def load_poses(self, sequence):
         cache = self.scene_cache.setdefault(sequence, {})
@@ -93,12 +85,7 @@ class MovingDroneDataset(BaseSequenceDataset):
         if self.output == "rgb":
             return {}
         poses = self.load_poses(sequence)
-        pose_mats, quaternions = [], []
-        for frame_id in frame_ids:
-            pose, quaternion = poses[frame_id]
-            pose_mats.append(torch.from_numpy(pose.copy()))
-            quaternions.append(torch.from_numpy(quaternion.copy()))
-        pose_mats = torch.stack(pose_mats)
+        pose_mats = torch.from_numpy(np.stack([poses[i][0] for i in frame_ids]))
         if self.output == "training":
             out_h, out_w = self.image_size
             K = self.scaled_intrinsics(sequence)
@@ -128,7 +115,7 @@ class MovingDroneDataset(BaseSequenceDataset):
         values = {
             "pose_c2w": pose_mats,
             "position_xyz": pose_mats[:, :3, 3],
-            "quaternion_wxyz": torch.stack(quaternions),
+            "quaternion_wxyz": torch.from_numpy(np.stack([poses[i][1] for i in frame_ids])),
         }
         if self.output == "pose":
             if self.mode == "frame":

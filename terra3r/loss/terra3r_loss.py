@@ -1,7 +1,4 @@
 """Combine geometry and satellite-alignment losses."""
-from contextlib import nullcontext
-
-import torch
 from torch import nn
 
 from .satellite import satellite_height_loss, satellite_loss
@@ -12,8 +9,8 @@ from ..network.cameras import canonicalize_geometry
 
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_alignment=1., lambda_height=1., lambda_geometry=1., alignment_weights=None,
-                 canonical_options=None, monitor_geometry=False,
-                 geometry_weights=None, lambda_matching=0., matching_queries=128, patch_size=14):
+                 canonical_options=None, geometry_weights=None, lambda_matching=0.,
+                 matching_queries=128, patch_size=14):
         super().__init__()
         self.lambda_alignment = lambda_alignment
         self.lambda_geometry = lambda_geometry
@@ -21,7 +18,6 @@ class Terra3RLoss(nn.Module):
         self.lambda_matching = lambda_matching
         self.matching_queries = matching_queries
         self.patch_size = patch_size
-        self.monitor_geometry = monitor_geometry
         self.geometry_weights = geometry_weights or {}
         self.alignment_weights = alignment_weights
         self.canonical_options = canonical_options or {}
@@ -30,9 +26,8 @@ class Terra3RLoss(nn.Module):
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **self.canonical_options)
         alignment = satellite_loss(outputs, targets, self.alignment_weights, canonical=canonical)
         height = satellite_height_loss(outputs['geo_state']['satellite_height'], targets)
-        with torch.no_grad() if self.monitor_geometry else nullcontext():
-            geometry = relative_geometry_loss(outputs, targets, canonical=canonical,
-                                              canonical_options=self.canonical_options, **self.geometry_weights)
+        geometry = relative_geometry_loss(outputs, targets, canonical=canonical,
+                                          canonical_options=self.canonical_options, **self.geometry_weights)
         total = (self.lambda_geometry * geometry['geo_total'] + self.lambda_alignment * alignment['sat_total']
                  + self.lambda_height * height['sat_height_total'])
         auxiliary = {}

@@ -15,19 +15,13 @@ class TerraIncrementalAlignment(TerraStreamingAlignment):
         super().__init__(model, manager, prior, bootstrap_calls=bootstrap_calls, calls=incremental_calls, **kwargs)
 
     def bootstrap(self, images, frame_ids=None):
-        if self.windows:
-            raise ValueError('This incremental session has already been initialized')
         result = self.process(images, range(8) if frame_ids is None else frame_ids)
         self.tail = images[-2:].detach().clone()
         return result
 
     def add_frames(self, new_images, frame_ids=None):
-        if not self.windows:
-            raise ValueError('Call bootstrap before adding frames')
-        if len(new_images) != 6:
-            raise ValueError('Each update requires six new images')
         start = self.overlap_ids[-1] + 1
-        ids = list(range(start, start + 6) if frame_ids is None else frame_ids)
+        ids = list(range(start, start + len(new_images)) if frame_ids is None else frame_ids)
         result = self.process(torch.cat((self.tail, new_images)), self.overlap_ids + ids)
         self.tail = new_images[-2:].detach().clone()
         return result

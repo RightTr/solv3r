@@ -92,15 +92,20 @@ keeps each rank's samples and batch sizes intact. Set `--tile-balance-window 1`
 to disable reordering.
 
 Tiled training targets about 20 GiB per GPU on 24 GiB cards (`train.gpu_target_gib`).
-Each rank starts with a 13 GiB solver cache budget and adjusts it at each
-logging interval using peak PyTorch allocations, allowing 1 GiB for runtime
-overhead. This is a soft target. Large windows can exceed it, and allocator
-reservations can make process memory higher than the logged allocations.
-Windows over 12,288 tokens use checkpointing throughout. Set
-`--solver-cache-gib` to override automatic sizing or use zero for full
-checkpointing. Logs include `solver_cache_gib`, `cached_calls`,
-`checkpointed_calls` and `depth_cached` on rank 0 and interval peaks for
-all ranks in `gpu_peak_gib_by_rank`.
+Each rank computes a budget per window from available device memory and
+reusable allocator blocks. The solver reserves space for decoding, backward
+recomputation and recurrent states. It estimates the first call from the state
+size, then uses measured allocation growth. Each call can retain its full
+activations, selectively save fused attention outputs, or recompute everything.
+The budget adapts to each rank's peak allocations at logging intervals.
+The target is soft and particularly large windows can still exceed it.
+
+Use `--solver-cache-gib` to cap the solver budget or zero to force full
+recomputation. Rank 0 logs the effective budget in `solver_cache_gib`,
+full calls in `cached_calls`, and all other calls in `checkpointed_calls`.
+`attention_cache_calls` counts the subset using selective attention caching.
+`depth_cached` reports depth activation retention. `gpu_peak_gib_by_rank`
+reports the interval peak for each GPU.
 
 DINO encodes each active tile independently in batches of up to 16. A single
 shared view token and 324 spatial tokens per tile participate in bidirectional

@@ -68,6 +68,7 @@ class BaseSequenceDataset(Dataset):
         sample = {
             "frame_ids": torch.tensor(frame_ids, dtype=torch.long),
             "timestamps": torch.tensor([frame_id / fps for frame_id in frame_ids], dtype=torch.float64),
+            "sequence": str(sequence),
             "scene": sequence.parent.name,
             "variant": sequence.name,
         }

@@ -56,7 +56,8 @@
     "lambda_height": 1.0,
     "alignment_weights": {
       "point_xy": 1.0,
-      "camera_xy": 1.0
+      "camera_xy": 1.0,
+      "point_3d": 0.2
     },
     "geometry_weights": {
       "point_weight": 10.0,

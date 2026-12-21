@@ -95,8 +95,6 @@ class TerraStreamingAlignment:
     def __init__(self, model, manager, prior, *, calls=16,
                  canonical_options=None, infer=None,
                  initial_crop=None, bootstrap_calls=None, tile_history=True, tile_cache=None, initial_padding_m=None):
-        if calls < 1 or (bootstrap_calls is not None and bootstrap_calls < 1):
-            raise ValueError('calls must be positive')
         self.model, self.manager, self.prior = model, manager, prior
         self.calls = calls
         self.bootstrap_calls = bootstrap_calls or calls
@@ -114,12 +112,6 @@ class TerraStreamingAlignment:
     @torch.inference_mode()
     def process(self, images, frame_ids, *, features=None):
         frame_ids = list(frame_ids)
-        if len(images) != 8 or len(frame_ids) != 8 or len(set(frame_ids)) != 8:
-            raise ValueError('each chunk requires exactly 8 images and 8 distinct frame IDs')
-        if self.windows and frame_ids[:2] != self.overlap_ids:
-            raise ValueError('each chunk must overlap the previous chunk by its last 2 frames')
-        if self.windows and any(frame in self.trajectory for frame in frame_ids[2:]):
-            raise ValueError('the six trailing frames must be new')
         candidate, prior = self.initial_crop, self.prior
         if self.windows:
             candidate = self.manager.crop_from_points(self.footprint, prior.heading, center_xy=prior.xy)
@@ -171,8 +163,6 @@ class TerraStreamingAlignment:
         """Read 8 frames initially, then 6 new frames for each subsequent chunk."""
         frames = iter(images)
         chunk = list(islice(frames, 8))
-        if len(chunk) < 8:
-            raise ValueError('streaming requires at least 8 frames')
         start = 0
         while len(chunk) == 8:
             yield self.process(torch.stack(chunk), range(start, start + 8))

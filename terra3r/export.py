@@ -87,16 +87,6 @@ def write_html(path, xyz, rgb, c2w=None, max_points=300000, title="Solv3R"):
         f.write(_VIEWER.replace("__TITLE__", title).replace("__DATA__", json.dumps(data)))
 
 
-def unproject(depth, c2w, K):
-    """depth (S, H, W), c2w (S, 4, 4), K (S, 3, 3) -> world points (S, H, W, 3)."""
-    S, H, W = depth.shape
-    v, u = np.mgrid[0:H, 0:W].astype(np.float32)
-    x = (u[None] - K[:, 0, 2, None, None]) / K[:, 0, 0, None, None] * depth
-    y = (v[None] - K[:, 1, 2, None, None]) / K[:, 1, 1, None, None] * depth
-    cam = np.stack([x, y, depth], -1)
-    return np.einsum("sij,shwj->shwi", c2w[:, :3, :3], cam) + c2w[:, None, None, :3, 3]
-
-
 def save_solve(prefix, images, pred, names=None, keep=1.0, sky=False, html=False, view_keep=1.0):
     """Saves a decoded solve (Terra3RNetwork.decode) as <prefix>.npz (c2w, K, depth, depth_conf) and <prefix>.ply, the points the
     viewer shows (scene_points; view_keep: meta["view_keep"] of the viewer's pack). sky=True leaves the sky out.
@@ -133,20 +123,3 @@ def scene_points(points, conf, depth, images, keep=1.0, sky=False, view_keep=1.0
     from terra3r.viewer.pack import solve_export
 
     return solve_export(points, conf, depth, images, view_keep, keep, sky)
-
-
-def confident_points(points, conf, images, keep=0.5, valid=None):
-    """Points (S, H, W, 3) of the most confident `keep` fraction of each view, with their colours from images
-    (S, 3, H, W) in [0, 1].  valid (S, H, W) bool: only these pixels are used (e.g. ~sky_mask(images))."""
-    points, conf = np.asarray(points), np.asarray(conf)
-    rgb = (torch.as_tensor(images).permute(0, 2, 3, 1).clamp(0, 1) * 255).round().byte().numpy()
-    xyz, col = [], []
-    for v in range(len(points)):
-        if valid is None:
-            m = np.isfinite(points[v]).all(-1) & (conf[v] >= np.quantile(conf[v], 1 - keep))
-        else:
-            ok = np.isfinite(points[v]).all(-1) & valid[v]
-            m = ok & (conf[v] >= np.quantile(conf[v][ok], 1 - keep)) if ok.any() else ok
-        xyz.append(points[v][m])
-        col.append(rgb[v][m])
-    return np.concatenate(xyz), np.concatenate(col)

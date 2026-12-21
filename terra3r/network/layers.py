@@ -38,34 +38,56 @@ def recompute(enabled, fn, *args, cache_attention=False, **kwargs):
 
 
 class ActivationCache:
-    """Per-window budget for solver and depth activations during tile training."""
+    """Choose how much of each differentiable solver call to retain on this GPU."""
 
-    def __init__(self, device, tokens, gib, target_gib=None):
+    def __init__(self, device, state_bytes, calls, gib, target_gib):
         self.device = device
-        self.cached = 0
-        self.attention = device.type == 'cuda' and 8192 <= tokens <= 12288
-        self.limit = 0
-        if device.type == 'cuda' and gib > 0 and tokens <= 12288:
-            capacity = torch.cuda.get_device_properties(device).total_memory
-            self.target = min(capacity, int(target_gib * 2**30)) if target_gib else capacity
-            self.used = torch.cuda.memory_allocated(device)
-            self.limit = min(self.used + int(gib * 2**30), capacity * 2 // 3, self.target - 4 * 2**30)
+        self.cached = self.attention_calls = 0
+        self.budget = 0
+        if device.type != 'cuda' or gib == 0:
+            return
 
-    def checkpoint(self):
-        if not self.limit:
-            return True
+        # Driver-free memory excludes reusable blocks in PyTorch's allocator.
+        free, _ = torch.cuda.mem_get_info(device)
+        available = free + torch.cuda.memory_reserved(device) - 2**30
+        target = min(available, int(target_gib * 2**30)) if target_gib is not None else available
+        self.start = torch.cuda.memory_allocated(device)
+        # Estimate the first call in units of one FP32 joint state. Leave space for
+        # decoder/loss work, a backward recomputation and all checkpoint inputs.
+        self.call_bytes = 48 * state_bytes
+        self.min_call_bytes = self.call_bytes // 2
+        self.attention_bytes = 3 * state_bytes
+        self.reserve = 4 * 2**30 + self.call_bytes
+        self.target = target
+        budget = target - self.start - self.reserve - calls * state_bytes
+        if gib is not None:
+            budget = min(budget, int(gib * 2**30))
+        self.budget = max(0, budget)
+        self.before_call = None
+
+    def policy(self):
+        """Return (checkpoint, save fused attention) for the next solver call."""
+        if not self.budget:
+            return True, False
         used = torch.cuda.memory_allocated(self.device)
-        # Estimate the next call from the previous call's retained activations.
-        if used >= self.limit or used + max(0, used - self.used) > self.limit:
-            self.limit = 0
-            return True
-        self.used = used
-        self.cached += 1
-        return False
+        if self.before_call is not None:
+            # Only full calls measure retained activations. Include 10% slack.
+            growth = used - self.before_call
+            self.call_bytes = max(self.min_call_bytes, growth + growth // 10)
+            self.before_call = None
+        remaining = self.start + self.budget - used
+        if remaining >= self.call_bytes:
+            self.before_call = used
+            self.cached += 1
+            return False, False
+        if remaining >= self.attention_bytes:
+            self.attention_calls += 1
+            return True, True
+        return True, False
 
     def keep_depth(self, pixels):
         return (self.cached > 0 and pixels <= 8 * 252 * 448
-                and torch.cuda.memory_allocated(self.device) + 6 * 2**30 <= self.target)
+                and torch.cuda.memory_allocated(self.device) + self.reserve + 2 * 2**30 <= self.target)
 
 
 class Attention(nn.Module):

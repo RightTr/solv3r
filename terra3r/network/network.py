@@ -199,9 +199,10 @@ class Terra3RNetwork(nn.Module):
         injections = self._injections(x0, satellite0) if calls > 0 else None
         for _ in range(calls):
             metrics = {} if satellite0 is not None and cross_metrics is not None else None
-            z, satellite = recompute(cache is not None and cache.checkpoint(), self.solver_step,
+            checkpoint, save_attention = cache.policy() if cache is not None else (False, False)
+            z, satellite = recompute(checkpoint, self.solver_step,
                                      z, x0, pos, satellite0, satellite, satellite_pos, satellite_mask,
-                                     metrics, injections, cache_attention=cache is not None and cache.attention)
+                                     metrics, injections, cache_attention=save_attention)
             if metrics is not None:
                 valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
                 metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /

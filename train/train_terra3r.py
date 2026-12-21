@@ -27,8 +27,14 @@ def training_batches(loader, sampler, start, seed, window):
     epoch, offset = divmod(start, len(loader))
     while True:
         sampler.set_epoch(epoch)
-        batches = iter(loader)
         rng = random.Random(seed + epoch)
+        # Skip complete groups before image decoding, preserving the group's shuffle sequence.
+        skip = offset - offset % window
+        loader.batch_sampler.skip_batches = skip
+        for _ in range(skip // window):
+            rng.shuffle(list(range(window)))
+        offset -= skip
+        batches = iter(loader)
         while group := list(islice(batches, window)):
             if window > 1:
                 group.sort(key=lambda batch: sum(len(sample['tile_slots']) for sample in batch))
@@ -49,7 +55,7 @@ def make_loaders(args, start, rank, world_size, point_3d):
     options = dict(num_workers=args.num_workers, pin_memory=True)
     if args.num_workers:
         options.update(prefetch_factor=1, multiprocessing_context='spawn')
-    train = TerraDataset(split['train'], stride=args.stride, crop_jitter_patches=args.crop_jitter_patches,
+    train = TerraDataset(split['train'], stride=args.stride,
                          tile_expand_prob=getattr(args, 'tile_expand_prob', 0.),
                          satellite_resize_range=args.satellite_resize_range, **data)
     sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
@@ -136,6 +142,9 @@ def main(default_config=None):
     start, best_score = 0, float('inf')
     if args.resume:
         start, best_score = load_training_state(args.resume, model, criterion, optimizer, scheduler, args, rank)
+        # A new output directory tracks its own best score when the objective changes.
+        if Path(args.resume).resolve().parent != output.resolve():
+            best_score = float('inf')
 
     module = TrainingStep(model, criterion, args)
     train = module

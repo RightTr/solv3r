@@ -88,12 +88,6 @@ def satellite_token_mask(sample, features):
     return torch.cat((torch.ones(1, dtype=torch.bool, device=features.device), patch.bool())).unsqueeze(0)
 
 
-def alignment_init(sample, device):
-    """Keep the crop-frame prior for heading and alignment metrics."""
-    value = sample.get('alignment_init')
-    return None if value is None else torch.as_tensor(value, device=device, dtype=torch.float32)
-
-
 def satellite_inputs(model, sample):
     ids = tuple(map(tuple, sample.get('tile_ids', ())))
     sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'),
@@ -113,10 +107,20 @@ def predict(model, sample, steps=16, *, overlap=0):
         initial_z = x0.clone()
         initial_z[:overlap] += sample['overlap_offset']
     z, output = model.solve(x0, pos, sat, (h, w), calls=steps, initial_z=initial_z,
-                            satellite_mask=mask, alignment_init=alignment_init(sample, x0.device))
+                            satellite_mask=mask, alignment_init=sample.get('alignment_init'))
     if overlap:
         output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
     return output
+
+
+def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, *, cache_depth=False):
+    """Decode the same alignment and optional matching descriptors for both losses and validation."""
+    x0, pos, h, w = uav
+    pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
+                                sample.get('alignment_init'), (h, w), cache_depth=cache_depth)
+    if model.matching_head is not None:
+        pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
+    return pred
 
 
 def _noisy_state(state, sigma, mask=None):
@@ -139,15 +143,13 @@ class TrainingStep(torch.nn.Module):
         self.rollout_info = {}
         self.target_gib = getattr(args, 'gpu_target_gib', None)
         self.cache_gib = args.solver_cache_gib
-        if self.target_gib and self.cache_gib is None:
-            self.cache_gib = max(0., self.target_gib - 7.)
+        self.margin_gib = 0.
 
     def adjust_cache(self, peak_bytes):
-        """Tune each rank independently using the last training interval."""
-        if self.target_gib and self.args.solver_cache_gib is None:
-            # Leave 1 GiB for CUDA and NCCL outside the PyTorch allocation counter.
-            spare = self.target_gib - 1 - peak_bytes / 2**30
-            self.cache_gib = max(0., min(self.target_gib - 4, self.cache_gib + min(1., spare)))
+        """Back off after peak overshoots and recover up to 1 GiB per interval."""
+        if self.target_gib and self.cache_gib is None:
+            excess = peak_bytes / 2**30 - (self.target_gib - 1)
+            self.margin_gib = min(self.target_gib, max(0., self.margin_gib + max(-1., excess)))
 
     def _schedule(self, step):
         args = self.args
@@ -188,7 +190,8 @@ class TrainingStep(torch.nn.Module):
 
     def _window(self, sample, pre, grad, prob):
         model = self.model
-        x0, pos, h, w = uav_inputs(model, sample)
+        uav = uav_inputs(model, sample)
+        x0, pos, h, w = uav
         encoded, mask = satellite_inputs(model, sample)
         if sample.get('all_tiles_valid'):
             mask = None
@@ -208,21 +211,20 @@ class TrainingStep(torch.nn.Module):
         side = model.satellite_encoder.side
         cache = None
         if side and model.training and torch.is_grad_enabled():
-            tokens = x0.size(0) * x0.size(1) + base.size(1)
-            cache = ActivationCache(x0.device, tokens, self.cache_gib or 0., self.target_gib)
+            state_bytes = (x0.numel() + base.numel()) * 4
+            target = self.target_gib - self.margin_gib if self.target_gib else None
+            cache = ActivationCache(x0.device, state_bytes, grad, self.cache_gib, target)
         z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=grad,
                                         initial_z=z, satellite0=base, cache=cache)
         keep_depth = cache is not None and cache.keep_depth(len(z) * h * w)
         if cache is not None:
             rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
-            self.rollout_info.update(solver_cache_gib=self.cache_gib, cached_calls=cache.cached,
+            self.rollout_info.update(solver_cache_gib=round(cache.budget / 2**30, 3), cached_calls=cache.cached,
+                                     attention_cache_calls=cache.attention_calls,
                                      checkpointed_calls=grad - cache.cached,
                                      depth_cached=keep_depth, active_tiles=len(encoded['slots']),
                                      mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
-        pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
-                                    sample['alignment_init'], (h, w), cache_depth=keep_depth)
-        if model.matching_head is not None:
-            pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
+        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, cache_depth=keep_depth)
         return pred, self.criterion(pred, sample)
 
     def forward(self, samples, step):
@@ -245,11 +247,14 @@ class RandomFrameBatchSampler(torch.utils.data.BatchSampler):
         super().__init__(sampler, batch_size, drop_last=True)
         self.min_frames, self.max_frames = min_frames, max_frames
         self.seed = seed
+        self.skip_batches = 0
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(self.seed + self.sampler.epoch)
-        for batch in super().__iter__():
+        for i, batch in enumerate(super().__iter__()):
             count = torch.randint(self.min_frames, self.max_frames + 1, (), generator=generator).item()
+            if i < self.skip_batches:
+                continue
             # Persistent workers receive the epoch with the sample, including after resume.
             yield [(index, count, self.sampler.epoch) for index in batch]
 
@@ -294,8 +299,6 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
         raise ValueError('Resume requires the same RDD settings')
-    if model.refiner.tiled and 'refiner.satellite_gates' in state['model']:
-        raise ValueError('This checkpoint used Tile Local Attention. Start a new run from the base checkpoint.')
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -331,7 +334,7 @@ def make_args(default_config=None):
         parser.add_argument('--' + name)
     for name in ('steps', 'batch-size', 'solver-calls', 'frames', 'min-frames', 'stride', 'warmup',
                  'validate-every', 'seed', 'crop-max-side', 'val-stride', 'val-max-windows',
-                 'num-workers', 'log-every', 'crop-jitter-patches'):
+                 'num-workers', 'log-every'):
         parser.add_argument('--' + name, type=int)
     for name in ('satellite-lr', 'qkv-lr', 'alignment-lr', 'height-lr', 'geometry-head-lr', 'weight-decay', 'grad-clip'):
         parser.add_argument('--' + name, type=float)
@@ -345,7 +348,7 @@ def make_args(default_config=None):
     default_mode = 'curriculum' if defaults.get('rollout_stages') else 'rdd' if config.get('rdd') else 'full'
     parser.add_argument('--backprop-mode', choices=('full', 'rdd', 'curriculum', 'solv3r'), default=default_mode,
                         help='Tiled training uses the configured curriculum or the Solv3R main-stage rollout.')
-    parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25, crop_jitter_patches=0)
+    parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})

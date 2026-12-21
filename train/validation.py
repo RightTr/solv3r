@@ -11,7 +11,7 @@ from terra3r.network.sah import activate_phi, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 from tqdm.auto import tqdm
 
-from .terra3r_utils import move, satellite_inputs, uav_inputs
+from .terra3r_utils import decode_supervised, move, satellite_inputs, uav_inputs
 
 
 def satellite_ablation_inputs(dataset, sample, patch_size, seed):
@@ -68,9 +68,27 @@ def first_camera_metrics(sample, prior, prediction):
 
 def alignment_metrics(pred, sample, canonical_options=None):
     """Camera and point alignment metrics in satellite pixels."""
+    projection = alignment_projection(pred, sample, canonical_options)
+    return projected_metrics(pred, sample, *projection)
+
+
+def alignment_projection(pred, sample, canonical_options=None):
+    """Use the same SAH projection and in-crop point selection for metrics and exports."""
     phi = pred['geo_state']['phi'].detach().float()
     canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
     predicted = project_to_satellite(canonical['cameras'], phi)
+    mask_points = sample['satellite_point_mask'].bool()
+    predicted_points = project_to_satellite(canonical['points'], phi)
+    truth_points = sample['satellite_point_pixels'].float()
+    h, w = sample['satellite'].shape[-2:]
+    mask_points = (mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
+                   & (truth_points[..., 0] >= -.5) & (truth_points[..., 0] < w - .5)
+                   & (truth_points[..., 1] >= -.5) & (truth_points[..., 1] < h - .5))
+    return canonical, predicted, predicted_points, truth_points, mask_points
+
+
+def projected_metrics(pred, sample, canonical, predicted, predicted_points, truth_points, mask_points):
+    phi = pred['geo_state']['phi'].detach().float()
     truth = sample['satellite_camera_pixels'].float()
     # A valid camera can lie outside its observed ground footprint.
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
@@ -124,13 +142,6 @@ def alignment_metrics(pred, sample, canonical_options=None):
                   canonical_sampled_points=canonical['sampled_points'],
                   sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()),
                   pixel_scale=float(phi[5].exp() / canonical['scale']))
-    mask_points = sample['satellite_point_mask'].bool()
-    predicted_points = project_to_satellite(canonical['points'], phi)
-    truth_points = sample['satellite_point_pixels'].float()
-    h, w = sample['satellite'].shape[-2:]
-    mask_points = (mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
-                   & (truth_points[..., 0] >= -.5) & (truth_points[..., 0] < w - .5)
-                   & (truth_points[..., 1] >= -.5) & (truth_points[..., 1] < h - .5))
     if mask_points.any():
         p, t = predicted_points[mask_points], truth_points[mask_points]
         result['point_pixel_error_px'] = float((p - t).norm(dim=-1).mean())
@@ -188,12 +199,11 @@ def _poses_and_scales(outputs, targets, canonical_options=None):
     rays = torch.einsum('ij,hwj->hwi', inverse, pixels)
     points = (rays * torch.where(valid, depth, 0.)[..., None]) @ gt[0, :3, :3].T + gt[0, :3, 3]
     points = torch.where(valid[..., None], points, torch.full_like(points, float('nan')))
-    gt_encoding = torch.zeros_like(safe_encoding[:1])
-    gt_encoding[:, :3] = gt[:1, :3, 3]
-    gt_encoding[:, 6] = 1.
+    # Canonical scale only samples the first view.
+    options = canonical_options or {}
     try:
-        pred_scale = canonicalize_geometry(outputs['world_points'].detach(), safe_encoding.detach(), **(canonical_options or {}))['scale']
-        gt_scale = canonicalize_geometry(points[None], gt_encoding, **(canonical_options or {}))['scale']
+        pred_scale = canonicalize_geometry(outputs['world_points'][:1].detach(), safe_encoding[:1].detach(), **options)['scale']
+        gt_scale = canonicalize_geometry(points[None], gt[:1, :3, 3], **options)['scale']
     except ValueError:
         return None
     return pred, gt, mask, pred_scale, gt_scale
@@ -280,7 +290,7 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
 
 def _evaluate_window(model, criterion, sample, uav, calls, canonical):
     """Continue one solve and decode only the requested calls."""
-    x0, pos, h, w = uav
+    x0, pos, _, _ = uav
     encoded, mask = satellite_inputs(model, sample)
     base, coords = model.satellite_tokens(encoded)
     z, sat = x0, base
@@ -290,10 +300,7 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
                                         satellite0=base, cross_metrics=cross)
         if call not in calls:
             continue
-        pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
-                                    sample.get('alignment_init'), (h, w))
-        if model.matching_head is not None:
-            pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
+        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
         metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
         metrics.update(geometry_metrics(pred, sample))
         metrics.update(trajectory_metrics(pred, sample, canonical))

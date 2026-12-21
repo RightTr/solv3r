@@ -22,7 +22,6 @@
     "log_every": 25,
     "solver_calls": 16,
     "backprop_mode": "full",
-    "crop_jitter_patches": 16,
     "output": "experiments/terra3r_ortho_height",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
