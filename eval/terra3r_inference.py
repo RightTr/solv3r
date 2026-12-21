@@ -6,9 +6,8 @@ The 2D trajectory plot is always saved; --html also exports a 3D viewer.
 GSD is the original crop's metres per pixel; an optional origin gives absolute coordinates.
 """
 import argparse
-import base64
-import csv
 import io
+import csv
 import json
 import os
 import sys
@@ -17,19 +16,16 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import matplotlib.patheffects as path_effects
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from terra3r.images import list_images, load_images  # noqa: E402
 from terra3r.export import write_html, write_ply  # noqa: E402
-from eval.incremental import TerraIncrementalAlignment, animate_history  # noqa: E402
+from eval.incremental import Terra3rIncremental, animate_history
+from eval.plot_utils import plot_map, plt, save_figure  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
 from terra3r.network.sah import project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
-from eval.offline import TerraOfflineAlignment, TerraOfflineState
+from eval.offline import Terra3rOffline, Terra3rOfflineState
 from eval.streaming import chunk_indices, load_inference_model
 from terra3r.satellite import InitialPosePrior, SatelliteCropManager
 
@@ -62,6 +58,28 @@ def archive_window(directory, ids, output, images, state, rotation=None, transla
                             points=xyz[valid].cpu().numpy(),
                             rgb=(color[valid].clamp(0, 1) * 255).byte().cpu().numpy(),
                             pose=pose.cpu().numpy())
+
+
+def add_map_overlay(out, satellite, bounds, c2w):
+    import base64
+    image = Image.fromarray((satellite.permute(1, 2, 0).numpy() * 255).astype(np.uint8))
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    positions = c2w[:, :2, 3]
+    lo, hi = bounds[:2].numpy(), bounds[2:].numpy()
+    coords = np.stack(((positions[:, 0] - lo[0]) / (hi[0] - lo[0]),
+                       (hi[1] - positions[:, 1]) / (hi[1] - lo[1])), axis=-1)
+    data = json.dumps({'image': base64.b64encode(buffer.getvalue()).decode(), 'path': coords.tolist()})
+    overlay = '''<div style="position:absolute;left:12px;bottom:12px;background:#111;padding:6px;color:white">
+<div>Satellite crop · latest global alignment</div><canvas id="terra-map" style="width:320px;max-width:40vw"></canvas></div>
+<script>const TERRA=__TERRA__;const tc=document.getElementById('terra-map');const ti=new Image();
+ti.onload=()=>{tc.width=ti.width;tc.height=ti.height;const c=tc.getContext('2d');c.drawImage(ti,0,0);
+c.strokeStyle='#ffdd33';c.lineWidth=Math.max(2,tc.width/300);c.beginPath();
+TERRA.path.forEach((p,i)=>{const x=p[0]*tc.width,y=p[1]*tc.height;i?c.lineTo(x,y):c.moveTo(x,y)});c.stroke();
+c.fillStyle='#ff4433';TERRA.path.forEach(p=>{c.beginPath();c.arc(p[0]*tc.width,p[1]*tc.height,Math.max(3,tc.width/200),0,7);c.fill()})};
+ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', data)
+    html = out / 'solve.html'
+    html.write_text(html.read_text().replace('</body>', overlay + '</body>'))
 
 
 def export_result(out, satellite, state, names, title, html=False):
@@ -111,24 +129,7 @@ def export_result(out, satellite, state, names, title, html=False):
     write_ply(str(out / 'solve.ply'), xyz, rgb)
     write_html(str(out / 'solve.html'), xyz, rgb, c2w=c2w, title=title)
     # Add the fixed DOP and the final trajectory to the same viewer page.
-    image = Image.fromarray((satellite.permute(1, 2, 0).numpy() * 255).astype(np.uint8))
-    buffer = io.BytesIO()
-    image.save(buffer, format='PNG')
-    positions = c2w[:, :2, 3]
-    lo, hi = bounds[:2].numpy(), bounds[2:].numpy()
-    coords = np.stack(((positions[:, 0] - lo[0]) / (hi[0] - lo[0]),
-                       (hi[1] - positions[:, 1]) / (hi[1] - lo[1])), axis=-1)
-    data = json.dumps({'image': base64.b64encode(buffer.getvalue()).decode(), 'path': coords.tolist()})
-    overlay = '''<div style="position:absolute;left:12px;bottom:12px;background:#111;padding:6px;color:white">
-<div>Satellite crop · latest global alignment</div><canvas id="terra-map" style="width:320px;max-width:40vw"></canvas></div>
-<script>const TERRA=__TERRA__;const tc=document.getElementById('terra-map');const ti=new Image();
-ti.onload=()=>{tc.width=ti.width;tc.height=ti.height;const c=tc.getContext('2d');c.drawImage(ti,0,0);
-c.strokeStyle='#ffdd33';c.lineWidth=Math.max(2,tc.width/300);c.beginPath();
-TERRA.path.forEach((p,i)=>{const x=p[0]*tc.width,y=p[1]*tc.height;i?c.lineTo(x,y):c.moveTo(x,y)});c.stroke();
-c.fillStyle='#ff4433';TERRA.path.forEach(p=>{c.beginPath();c.arc(p[0]*tc.width,p[1]*tc.height,Math.max(3,tc.width/200),0,7);c.fill()})};
-ti.src='data:image/png;base64,'+TERRA.image;</script>'''.replace('__TERRA__', data)
-    html = out / 'solve.html'
-    html.write_text(html.read_text().replace('</body>', overlay + '</body>'))
+    add_map_overlay(out, satellite, bounds, c2w)
     return result
 
 
@@ -145,7 +146,7 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
     # Without a pose prior the supplied crop defines the initial footprint.
     crop = manager.crop(center, 0., (w, h))
     prior = InitialPosePrior(center, 0., 0., 0., 1., torch.eye(3))
-    solver = TerraIncrementalAlignment(model, manager, prior, initial_crop=crop, bootstrap_calls=args.bootstrap_calls,
+    solver = Terra3rIncremental(model, manager, prior, initial_crop=crop, bootstrap_calls=args.bootstrap_calls,
                                        incremental_calls=args.calls, canonical_options=options)
     height = 0.
     for ids in chunk_indices(len(paths)):
@@ -162,12 +163,12 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
             raster_phi = phi.clone()
             raster_phi[5] += float(np.log(crop.gsd))
             raster_phi[6:8] = center * center.new_tensor([1., -1.])
-            base = TerraOfflineState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
+            base = Terra3rOfflineState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
                                      torch.tensor(origin, dtype=torch.float64), (h, w))
             base_rotation, base_scale, base_center = rotation, scale, center
         offset = torch.cat((center - base_center, phi.new_tensor([height])))
         translation = base_rotation.T @ offset / base_scale
-        state = TerraOfflineState(geo['origin'], geo['scale'] * base_scale / scale, phi,
+        state = Terra3rOfflineState(geo['origin'], geo['scale'] * base_scale / scale, phi,
                                   base.satellite_gsd, base.satellite_origin_xy, base.satellite_hw)
         archive_window(archive, ids, result['output'], images, state, base_rotation.T @ rotation, translation)
         height += float((geo['cameras'][-2] @ gravity) * scale)
@@ -186,7 +187,7 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
     history = []
     if mode == 'offline':
         images = load_images(paths, size).to(device)
-        solver = TerraOfflineAlignment(model, satellite.to(device), gsd, origin, args.bootstrap_calls, options)
+        solver = Terra3rOffline(model, satellite.to(device), gsd, origin, args.bootstrap_calls, options)
         output = solver.predict(images)['output']
         archive_window(archive, range(len(paths)), output, images, solver.state)
         state = solver.state
@@ -200,26 +201,21 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
     return exported
 
 
+
 def plot_results(results, satellite, bounds, ground_truth, output):
     modes = list(dict.fromkeys(mode for mode, _ in results))
     conditions = list(dict.fromkeys(condition for _, condition in results))
     fig, axes = plt.subplots(len(modes), len(conditions), figsize=(7 * len(conditions), 7 * len(modes)),
                              squeeze=False, constrained_layout=True)
     image = satellite.permute(1, 2, 0).numpy()
-    outline = [path_effects.Stroke(linewidth=4, foreground='white'), path_effects.Normal()]
     summary = {}
     for row, mode in enumerate(modes):
         for col, condition in enumerate(conditions):
             ax = axes[row, col]
             result = results[(mode, condition)]
-            ax.imshow(image, extent=(bounds[0], bounds[2], bounds[1], bounds[3]), origin='upper', alpha=.72)
-            points, colors = result['points'], result['colors']
-            valid = np.isfinite(points).all(axis=1)
-            ax.scatter(points[valid, 0], points[valid, 1], c=colors[valid] / 255., s=.8, alpha=.7,
-                       linewidths=0, rasterized=True)
             pred = result['cameras']
-            ax.plot(pred[:, 0], pred[:, 1], '-o', color='#ed1677', linewidth=2, markersize=4,
-                    path_effects=outline, label='Predicted cameras')
+            plot_map(ax, image, pred, bounds=bounds, gt=ground_truth, cloud=result['points'][:, :2],
+                     colors=result['colors'] / 255., size=.8, alpha=.72)
             metrics = {'sah_scale': float(np.exp(result['phi'][5])), 'canonical_scale': result['canonical_scale'],
                        'pixel_scale': result['pixel_scale'], 'metric_scale_xy': result['metric_scale_xy'],
                        'effective_gsd': result['effective_gsd']}
@@ -229,8 +225,6 @@ def plot_results(results, satellite, bounds, ground_truth, output):
                 metrics.update(trajectory_step_mean_m=float(steps.mean()), trajectory_step_max_m=float(steps.max()))
             title = f'{mode} / {condition}'
             if ground_truth is not None:
-                ax.plot(ground_truth[:, 0], ground_truth[:, 1], '-o', color='black', linewidth=2,
-                        markersize=4, path_effects=outline, label='GT cameras')
                 mask = np.isfinite(pred).all(axis=1) & np.isfinite(ground_truth).all(axis=1)
                 if mask.any():
                     error = np.linalg.norm(pred[mask] - ground_truth[mask], axis=1)
@@ -244,8 +238,7 @@ def plot_results(results, satellite, bounds, ground_truth, output):
             summary.setdefault(mode, {})[condition] = metrics
             ax.set(xlabel='Easting (m)', ylabel='Northing (m)', title=title, aspect='equal')
             ax.legend(loc='best', fontsize=8)
-    fig.savefig(output / 'trajectory_comparison.png', dpi=160)
-    plt.close(fig)
+    save_figure(fig, output / 'trajectory_comparison.png')
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 
@@ -275,10 +268,6 @@ def main():
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride
-    if len(args.gsd) not in (1, 2) or any(value <= 0 for value in args.gsd):
-        parser.error('--gsd requires one or two positive values')
-    if args.stride < 1 or args.gt_stride < 1:
-        parser.error('strides must be positive')
     config = json.loads(Path(args.config).read_text())
     device = torch.device(args.device)
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
@@ -317,13 +306,6 @@ def main():
         perm = torch.randperm(len(patches), generator=torch.Generator().manual_seed(42))
         conditions['shuffled'] = patches[perm].reshape(rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape_as(correct)
     paths = list_images(args.images, args.stride, args.max_frames)
-    if 'incremental' in args.mode:
-        if len(paths) < 8:
-            parser.error('incremental requires at least eight UAV frames')
-        extra = (len(paths) - 8) % 6
-        if extra:
-            print(f'Skipping {extra} trailing frames in all modes to keep complete 8-frame chunks')
-            paths = paths[:-extra]
     ground_truth = None
     if args.gt_csv:
         with open(args.gt_csv, newline='') as file:

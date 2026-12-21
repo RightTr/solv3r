@@ -51,16 +51,9 @@ def _concat_uv(x: Tensor, aspect_ratio: float) -> Tensor:
     return torch.cat([x, uv], dim=1)
 
 
-def _tile_uv(x, origins, grid_hw, scale, margin):
-    """Sample the full mosaic's UV grid at tile pixel centres, including the halo."""
-    h, w = (n * scale for n in grid_hw)
-    offsets = torch.arange(x.size(-1), device=x.device) - margin
-    y, col = (origins[..., None] * scale + offsets).unbind(1)
-    diagonal = (h * h + w * w) ** .5
-    u = (2 * col + 1 - w) / diagonal
-    v = (2 * y + 1 - h) / diagonal
-    uv = torch.stack(torch.broadcast_tensors(u[:, None, :], v[:, :, None]), 1)
-    return torch.cat((x, uv.to(x.dtype)), 1)
+def _pad_uv_channels(x):
+    """Preserve checkpoint channel widths without injecting crop coordinates."""
+    return F.pad(x, (0, 0, 0, 0, 0, 2))
 
 
 class ResidualConvBlock(nn.Module):
@@ -143,20 +136,18 @@ class DecoderHead(nn.Module):
             return x, features[:, 0], geometry
         return x, features
 
-    def _conv(self, x, output_hw, origins=None, margin=0):
-        h, w = output_hw
-        grid_hw = h // self.patch_size, w // self.patch_size
+    def _conv(self, x, output_hw=None, margin=0):
         scale = 1
         for block in self.upsample_blocks:
-            x = (_concat_uv(x, w / h) if origins is None else
-                 _tile_uv(x, origins, grid_hw, scale, margin))
+            x = _pad_uv_channels(x) if margin else _concat_uv(x, output_hw[1] / output_hw[0])
             for layer in block:
                 x = layer(x)
             scale *= 2
             if margin:
                 # Each stage doubles the halo then consumes five pixels in 3x3 convolutions.
                 x = x[..., margin:-margin, margin:-margin]
-        if origins is None:
+        if not margin:
+            h, w = output_hw
             x = F.interpolate(x, output_hw, mode="bilinear", align_corners=False)
             x = _concat_uv(x, w / h)
         else:
@@ -165,7 +156,7 @@ class DecoderHead(nn.Module):
             x = x[..., trim:-trim, trim:-trim]
             size = x.size(-1) * self.patch_size // scale
             x = F.interpolate(x, (size, size), mode="bilinear", align_corners=False)
-            x = _tile_uv(x, origins, grid_hw, self.patch_size, self.patch_size // 2)
+            x = _pad_uv_channels(x)
         with torch.amp.autocast("cuda", enabled=False):
             return self.output_block(x.float())
 
@@ -176,7 +167,7 @@ class DecoderHead(nn.Module):
         ids = lookup[rows.clamp(0, lookup.size(0) - 1)[:, :, None],
                      cols.clamp(0, lookup.size(1) - 1)[:, None, :]]
         x = features[ids].permute(0, 3, 1, 2)
-        return self._conv(x, tuple(n * self.patch_size for n in lookup.shape), origins, margin)
+        return self._conv(x, margin=margin)
 
     def tiled_height(self, patches, pos, mask, grid_hw, side, chunk_size):
         """Attend jointly, decode overlapping tile batches and blend single-channel heights."""

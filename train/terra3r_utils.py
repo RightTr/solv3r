@@ -80,21 +80,11 @@ def uav_inputs(model, sample):
     return x0, pos, h, w
 
 
-def satellite_token_mask(sample, features):
-    """View-token plus patch validity for a single satellite crop."""
-    patch = sample.get('satellite_patch_mask')
-    if patch is None:
-        patch = torch.ones(features.shape[-2], dtype=torch.bool, device=features.device)
-    return torch.cat((torch.ones(1, dtype=torch.bool, device=features.device), patch.bool())).unsqueeze(0)
-
-
 def satellite_inputs(model, sample):
     ids = tuple(map(tuple, sample.get('tile_ids', ())))
     sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'),
-                                 ids=ids, slots=sample.get('tile_slots'), memory=sample.get('tile_memory'))
-    if model.satellite_encoder.side:
-        return sat, model.satellite_encoder.tile_mask(sat, sample.get('satellite_patch_mask'))
-    return sat, satellite_token_mask(sample, sat['features'])
+                                 context=sample.get('satellite_context'), ids=ids, slots=sample.get('tile_slots'), memory=sample.get('tile_memory'))
+    return sat, model.satellite_encoder.tile_mask(sat, sample.get('satellite_patch_mask'))
 
 
 def predict(model, sample, steps=16, *, overlap=0):
@@ -116,7 +106,7 @@ def predict(model, sample, steps=16, *, overlap=0):
 def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, *, cache_depth=False):
     """Decode the same alignment and optional matching descriptors for both losses and validation."""
     x0, pos, h, w = uav
-    pred = model.decode_aligned(z, pos, sat, coords, encoded['grid_size'], mask,
+    pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample.get('alignment_init'), (h, w), cache_depth=cache_depth)
     if model.matching_head is not None:
         pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
@@ -210,7 +200,7 @@ class TrainingStep(torch.nn.Module):
 
         side = model.satellite_encoder.side
         cache = None
-        if side and model.training and torch.is_grad_enabled():
+        if model.training and torch.is_grad_enabled():
             state_bytes = (x0.numel() + base.numel()) * 4
             target = self.target_gib - self.margin_gib if self.target_gib else None
             cache = ActivationCache(x0.device, state_bytes, grad, self.cache_gib, target)
@@ -259,12 +249,10 @@ class RandomFrameBatchSampler(torch.utils.data.BatchSampler):
             yield [(index, count, self.sampler.epoch) for index in batch]
 
 
-def window_batch(samples, *, point_3d=True):
+def window_batch(samples):
     # Discard evaluation-only data before worker IPC and pinned-memory copies.
     for sample in samples:
         sample.pop('satellite_crop', None)
-        if not point_3d:
-            sample.pop('satellite_point_height_px', None)
     return samples
 
 
@@ -299,6 +287,7 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
         raise ValueError('Resume requires the same RDD settings')
+    state['model'].pop('alignment_head.relative_xy_proj.weight', None)
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])
@@ -319,8 +308,7 @@ def configure_trainable(model):
         module.requires_grad_(True)
     if model.matching_head is not None:
         model.matching_head.requires_grad_(True)
-    if model.satellite_encoder.side:
-        model.satellite_encoder.history_proj.requires_grad_(True)
+    model.satellite_encoder.history_proj.requires_grad_(True)
 
 
 def make_args(default_config=None):
@@ -344,7 +332,6 @@ def make_args(default_config=None):
     parser.add_argument('--solver-cache-gib', type=float,
                         help='Override automatic solver cache sizing. Use 0 for full checkpointing.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
-    parser.add_argument('--satellite-resize-range', type=float, nargs=2, default=(1., 1.))
     default_mode = 'curriculum' if defaults.get('rollout_stages') else 'rdd' if config.get('rdd') else 'full'
     parser.add_argument('--backprop-mode', choices=('full', 'rdd', 'curriculum', 'solv3r'), default=default_mode,
                         help='Tiled training uses the configured curriculum or the Solv3R main-stage rollout.')
@@ -354,12 +341,9 @@ def make_args(default_config=None):
     args.canonical_options = config.get('canonical', {})
     args.satellite_crop = config.get('satellite_crop', {})
     args.model = config.setdefault('model', {})
-    if args.model.get('tile_size'):
-        args.satellite_crop['tile_size'] = args.model['tile_size']
-        if args.tile_angle_deg is not None:
-            args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
-    if args.backprop_mode in ('curriculum', 'solv3r') and not args.model.get('tile_size'):
-        parser.error('The joint UAV and satellite rollout requires tiled inputs')
+    args.satellite_crop['tile_size'] = args.model.setdefault('tile_size', 252)
+    if args.tile_angle_deg is not None:
+        args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
     if args.backprop_mode == 'solv3r':
         args.rollout_stages = [SOLV3R_STAGE]
     elif args.backprop_mode == 'curriculum':
@@ -382,8 +366,6 @@ def build_optimizer(model, criterion, args):
         return dict(name=name, lr=lr, params=[p for layer in parameters for p in layer if p.requires_grad])
 
     satellite = [refiner.satellite_inj, model.satellite_encoder]
-    if not refiner.tiled:
-        satellite.insert(1, refiner.satellite_gates)
     groups = [
         group('geometry_heads', args.geometry_head_lr, model.ray_head, model.depth_head, model.camera_head),
         group('bidirectional_cross', args.qkv_lr, refiner.satellite_cross, refiner.uav_cross, refiner.uav_proj),
@@ -391,10 +373,7 @@ def build_optimizer(model, criterion, args):
         group('alignment', args.alignment_lr, model.alignment_head, model.scale_head, model.gravity_head),
         group('satellite_height', args.height_lr, model.satellite_height_head),
     ]
-    if refiner.tiled:
-        groups.append(group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates))
-    else:
-        groups.insert(1, group('satellite_frame', args.satellite_lr, refiner.satellite_frame))
+    groups.append(group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates))
     if model.matching_head is not None:
         groups.append(group('matching_head', args.qkv_lr, model.matching_head))
     optimizer = torch.optim.AdamW([g for g in groups if g['params']], weight_decay=args.weight_decay,

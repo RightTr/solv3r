@@ -1,51 +1,83 @@
-"""Satellite ablation plots in the original DOP coordinate system."""
+"""Shared map, trajectory and point-cloud plotting helpers."""
+from pathlib import Path
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
-import torch.nn.functional as F
+from matplotlib.colors import rgb_to_hsv, hsv_to_rgb
+from matplotlib.animation import PillowWriter
 
-COLORS = {'correct': '#db1676', 'wrong': '#087ac1', 'shuffle': '#ee7800'}
+
+def plot_map(ax, image, track, *, bounds=None, gt=None, cloud=None, colors=None,
+             color='#ed1677', label='Prediction', size=2, alpha=.5):
+    """Draw in image pixels or in (left, bottom, right, top) map bounds."""
+    extent = None if bounds is None else (bounds[0], bounds[2], bounds[1], bounds[3])
+    ax.imshow(image, extent=extent, origin='upper', alpha=alpha)
+    ax.set_autoscale_on(False)
+    if cloud is not None:
+        ax.scatter(*cloud.T, c=colors, s=size, linewidths=0, rasterized=True)
+    gt_line = None
+    if gt is not None:
+        gt_line, = ax.plot(*gt.T, '-o', color='black', mec='white', ms=4, label='GT')
+    line, = ax.plot(*track.T, '-o', color=color, mec='white', ms=4, label=label)
+    return line, gt_line
 
 
-def plot_ablation(dop, bounds, title, gt, rgb, images, results, out):
-    """Use identical map and detail extents across all modes and satellite inputs."""
-    left, bottom, right, top = bounds
-    scale = min(1., 2000 / max(dop.shape[-2:]))
-    background = F.interpolate(dop[None], scale_factor=scale, mode='area')[0].movedim(0, -1).mul(255).byte()
-    cameras = np.concatenate([gt] + [v['track'] for variants in results.values() for v in variants.values()])
-    cameras = cameras[np.isfinite(cameras).all(-1)]
-    if len(cameras):
-        x, y = (cameras.min(0) + cameras.max(0)) / 2
-        r = max(2., np.ptp(cameras, axis=0).max() * .7)
+def track_limits(*tracks, padding=.7, minimum=2., y_down=False):
+    """Shared square view around all finite positions."""
+    points = np.concatenate(tracks)
+    points = points[np.isfinite(points).all(-1)]
+    if not len(points):
+        return {}
+    x, y = (points.min(0) + points.max(0)) / 2
+    r = max(minimum, np.ptp(points, axis=0).max() * padding)
+    return dict(xlim=(x - r, x + r), ylim=(y + r, y - r) if y_down else (y - r, y + r))
 
-    for mode, variants in results.items():
-        fig, axes = plt.subplots(3, 3, figsize=(15, 12), height_ratios=[1, .8, .6], layout='constrained')
-        for (name, color), (overview, zoom, tile) in zip(COLORS.items(), axes.T):
-            result = variants[name]
-            for ax in (overview, zoom):
-                ax.imshow(background, extent=(left, right, bottom, top), origin='upper', alpha=.45)
-                ax.set_autoscale_on(False)
-                ax.plot(*gt.T, '-o', color='black', mec='white', label='GT')
-                ax.plot(*result['track'].T, '-o', color=color, mec='white', ms=5, label=name)
-                ax.set_axis_off()
-            overview.scatter(*result['cloud'].T, c=rgb, s=1.5, linewidths=0)
-            zoom.legend(fontsize=8, loc='upper right')
-            rmse = result['metrics']['camera_xy_rmse_m']
-            mae = result['metrics']['point_pixel_mean_error']
-            camera = f'{rmse:.2f} m' if rmse is not None else 'N/A'
-            point = f'{mae:.1f} px' if mae is not None else 'N/A'
-            overview.set_title(f'{name.title()}\nCamera RMSE {camera}   ·   Point error {point}', color=color)
-            m = result['metrics']
-            if 'refined_first_camera_xy_error_m' in m:
-                zoom.set_title(f"First frame error (m)   ·   Center {m['center_first_camera_xy_error_m']:.1f}"
-                               f"   Prior {m['initial_first_camera_xy_error_m']:.1f}"
-                               f"   Pred {m['refined_first_camera_xy_error_m']:.1f}", fontsize=10)
-            tile.imshow(images[name].movedim(0, -1).clamp(0, 1).cpu().numpy())
-            tile.set_axis_off()
-            tile.set_title('First satellite crop' if mode != 'offline' else 'Satellite input')
-        if len(cameras):
-            plt.setp(axes[1], xlim=(x - r, x + r), ylim=(y - r, y + r))
-        fig.suptitle(f'{mode.title()}   ·   {title}', weight='bold')
-        fig.savefig(out / f'{mode}.png', dpi=160)
+
+def save_figure(fig, path, dpi=160):
+    fig.savefig(path, dpi=dpi)
+    plt.close(fig)
+
+
+def vivid_rgb(colors):
+    """Boost saturation and brightness of RGB values in [0, 1]."""
+    values = np.asarray(colors, dtype=np.float32).clip(0, 1)
+    hsv = rgb_to_hsv(values)
+    hsv[..., 1] = np.clip(hsv[..., 1] * 1.75, 0, 1)
+    hsv[..., 2] = np.clip(hsv[..., 2] * 1.08, 0, 1)
+    return hsv_to_rgb(hsv).clip(0, 1)
+
+
+def animate_tracks(image, tracks, bounds, out, *, gt=None, label='Prediction', titles=None, duration_ms=450):
+    """Save successive XY tracks as a GIF with a fixed map extent."""
+    tracks = [np.asarray(track) for track in tracks]
+    if not tracks:
+        raise ValueError('At least one trajectory is required')
+    if gt is not None:
+        gt = np.asarray(gt)
+    paths = [np.asarray(bounds).reshape(2, 2), *tracks]
+    if gt is not None:
+        paths.append(gt)
+    points = np.concatenate(paths)
+    points = points[np.isfinite(points).all(1)]
+    low, high = points.min(0), points.max(0)
+    margin = .05 * max(high - low)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(8, 7), constrained_layout=True)
+    try:
+        line, gt_line = plot_map(ax, image, tracks[0], bounds=bounds, gt=gt, label=label, alpha=.7)
+        ax.set(xlim=(low[0] - margin, high[0] + margin), ylim=(low[1] - margin, high[1] + margin),
+               xlabel='Easting (m)', ylabel='Northing (m)')
+        ax.legend(loc='upper right')
+        writer = PillowWriter(fps=1000 / duration_ms)
+        with writer.saving(fig, out, dpi=110):
+            for i, track in enumerate(tracks):
+                line.set_data(*track.T)
+                if gt is not None:
+                    gt_line.set_data(*gt[:len(track)].T)
+                ax.set_title(titles[i] if titles is not None else f'{label} · {len(track)} frames')
+                writer.grab_frame()
+    finally:
         plt.close(fig)

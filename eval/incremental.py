@@ -4,11 +4,11 @@ if __name__ == '__main__':
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from eval.streaming import TerraStreamingAlignment
+from eval.streaming import Terra3rStreaming
 import torch
 
 
-class TerraIncrementalAlignment(TerraStreamingAlignment):
+class Terra3rIncremental(Terra3rStreaming):
     """Bootstrap with eight views, then append six and re-solve the last two."""
 
     def __init__(self, model, manager, prior, *, bootstrap_calls=16, incremental_calls=8, **kwargs):
@@ -28,54 +28,29 @@ class TerraIncrementalAlignment(TerraStreamingAlignment):
 
 
 def animate_history(history, satellite, bounds, out, ground_truth=None, label='Incremental', stride=1, start=0):
-    """Render stage-by-stage global trajectories and optional GT errors to GIF."""
-    import io
+    """Convert saved camera histories into tracks and per-stage error summaries."""
     import json
     from pathlib import Path
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
     import numpy as np
-    from PIL import Image
+    from eval.plot_utils import animate_tracks
 
-    background = np.asarray(satellite)
     tracks = [np.asarray(row['cameras'], dtype=float) for row in history]
-    points = [track[np.isfinite(track).all(axis=1)] for track in tracks]
-    if ground_truth is not None:
-        points.append(np.asarray(ground_truth)[np.isfinite(ground_truth).all(axis=1)])
-    points = np.concatenate([np.asarray(bounds[:2])[None], np.asarray(bounds[2:])[None], *points])
-    low, high = points.min(0), points.max(0)
-    margin = .05 * max(high - low)
-    frames, metrics = [], []
-    for row, pred in zip(history, tracks):
+    titles, metrics = [], []
+    for pred in tracks:
         n = len(pred)
-        fig, ax = plt.subplots(figsize=(8, 7), constrained_layout=True)
-        ax.imshow(background, extent=(bounds[0], bounds[2], bounds[1], bounds[3]), origin='upper', alpha=.7)
         title = f'{label}: {n} frames'
         metric = {'frames': n, 'source_frame': start + (n - 1) * stride}
         if ground_truth is not None:
             gt = np.asarray(ground_truth)[:n]
             valid = np.isfinite(pred).all(axis=1) & np.isfinite(gt).all(axis=1)
-            ax.plot(gt[:, 0], gt[:, 1], '-o', color='black', lw=2, ms=3, label='GT')
             if valid.any():
                 error = np.linalg.norm(pred[valid] - gt[valid], axis=1)
                 metric.update(xy_mean_m=float(error.mean()), xy_rmse_m=float(np.sqrt(np.mean(error ** 2))))
                 title += f" | XY mean {metric['xy_mean_m']:.1f} m"
         metrics.append(metric)
-        ax.plot(pred[:, 0], pred[:, 1], '-o', color='#ed1677', lw=2, ms=3, label=label)
-        ax.set(xlim=(low[0] - margin, high[0] + margin), ylim=(low[1] - margin, high[1] + margin),
-               aspect='equal', xlabel='Easting (m)', ylabel='Northing (m)', title=title)
-        ax.legend(loc='best')
-        buffer = io.BytesIO()
-        fig.savefig(buffer, format='png', dpi=110)
-        plt.close(fig)
-        buffer.seek(0)
-        with Image.open(buffer) as image:
-            frames.append(image.convert('RGB'))
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=450, loop=0, optimize=True)
-    out.with_suffix('.json').write_text(json.dumps(metrics, indent=2) + '\n')
+        titles.append(title)
+    animate_tracks(satellite, tracks, bounds, out, gt=ground_truth, label=label, titles=titles)
+    Path(out).with_suffix('.json').write_text(json.dumps(metrics, indent=2) + '\n')
 
 
 def animation_cli(label):

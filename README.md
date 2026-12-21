@@ -46,10 +46,10 @@ weights does not require the original Solv3R Python implementation.
 The default run uses 80,000 optimizer steps. Each sample contains one
 eight-frame UAV window and one satellite mosaic. Every call sees all views
 and active tiles. Only the final state is decoded and supervised using UAV
-geometry, camera and point XY, relative satellite height, and cross-view patch matching.
+geometry, camera XY, point XYZ, relative satellite height, and cross-view patch matching.
 
 The default tile run writes to `experiments/terra3r_tiles_matching`. The matching
-head adds a learned residual of norm at most 0.5 to each normalized frozen DINO
+head adds a linear residual to each normalized frozen DINO
 descriptor, then normalizes the result. Both branches start with zero residuals.
 The GT projection at the exact UAV patch centre selects one satellite cell.
 At least half the pixels must be valid, all four centre pixels must be valid,
@@ -83,7 +83,7 @@ This selects 16–40 prefix calls, 8 differentiable calls and a 15% perturbation
 probability. Both schedules retain Terra3R's eight-frame inputs, frozen
 UAV solver, trainable geometry heads and satellite supervision. The log
 records the sampled call counts and perturbation for each logged window.
-The non-tiled finetune configuration still supports RDD.
+Satellite inputs always use tiles. The default tile size is 252 pixels.
 
 For multi-GPU tile training, each rank groups four prefetched batches and
 sorts them by total active tile count. All ranks apply the same random
@@ -107,11 +107,12 @@ full calls in `cached_calls`, and all other calls in `checkpointed_calls`.
 `depth_cached` reports depth activation retention. `gpu_peak_gib_by_rank`
 reports the interval peak for each GPU.
 
-DINO encodes each active tile independently in batches of up to 16. A single
+DINO encodes each active tile with its eight neighbours in one 3×3 positional grid.
+Only the centre features enter the cache and solver. A single
 shared view token and 324 spatial tokens per tile participate in bidirectional
 cross attention and satellite global attention. The height decoder attends
-jointly to valid patches, upsamples overlapping tile batches using mosaic UV
-coordinates and blends the heights along tile boundaries.
+jointly to valid patches, upsamples overlapping tile batches without crop-relative UV
+channels and blends the heights along tile boundaries.
 
 Training and validation share one satellite crop per UAV window. Each
 window independently samples an XY offset uniformly over a disk centred on
@@ -133,12 +134,15 @@ up vector, which its predicted camera-to-world rotation maps into the common
 reconstruction frame before averaging and normalization. GSD converts pixels
 to metres outside the decoder.
 
-The final SAH attention reads the same view
-twice with shared QKV projections. XY RoPE and relative values use mosaic-axis
-offsets from prior XY. The predicted XY residual is added directly in those
-axes in units of 256 pixels. Yaw RoPE rotates patch offsets around the full
-mosaic centre into the prior heading frame. The yaw readout uses unmodified
-values and predicts an angular residual in radians. Both start at zero. Without a
+In tile mode DINO uses a single 2D sinusoidal encoding of fixed-grid pixel
+coordinates averaged per patch, replacing its local spatial position table.
+Satellite global attention, height decoding and SAH use no further PE.
+SAH and height decoding share a skip connection from the original DINO centre
+patches to the final solver patches. Matching uses the same DINO anchors separately.
+SAH conditions its shared view on the same fixed-grid PE at prior XY plus
+a centred difference one patch either side along prior yaw. This changes
+the query only, leaving satellite patches and memory untouched. It predicts XY (256-pixel units) and yaw (radians)
+residuals applied to the prior. Both start at zero. Without a
 prior, the reference is the mosaic centre with yaw zero. The height decoder
 keeps its mosaic coordinates. Start from the Solv3R base weights when
 switching from an older head with a different feature width.

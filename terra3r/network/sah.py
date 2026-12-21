@@ -24,26 +24,13 @@ def rotate_xy(xy, yaw, inverse=False):
     return torch.stack((c * x - s * y, s * x + c * y), -1)
 
 
-def prior_coordinates(pos, prior, patch_size, mosaic_hw):
-    """XY uses the location prior. Yaw rotates around the full mosaic's pixel centre."""
-    xy = (pos[:, 1:].flip(-1).float() - .5) * patch_size - .5
-    raster = F.pad(xy - prior[:, None, 6:8], (0, 0, 1, 0))
-    h, w = mosaic_hw
-    centre = xy.new_tensor(((w - 1) / 2, (h - 1) / 2))
-    heading = rotate_xy(xy - centre, prior[:, None, 3:5], inverse=True)
-    return raster, F.pad(heading, (0, 0, 1, 0))
-
-
 class SatelliteAlignmentHead(nn.Module):
     """Read map-axis translation and rotation residuals from the shared satellite view."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
+    def __init__(self, embed_dim, satellite_frame, satellite_gates):
         super().__init__()
-        self.patch_size = patch_size
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
-        self.final_frame.attn.rope.sparse = True
+        self.final_frame.attn.rope = None
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
-        self.relative_xy_proj = nn.Linear(2, embed_dim, bias=False)
-        nn.init.zeros_(self.relative_xy_proj.weight)
         self.xy_head = alignment_mlp(embed_dim, 2)
         self.yaw_head = alignment_mlp(embed_dim, 1)
 
@@ -52,18 +39,14 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, tokens, pos, mask, prior, mosaic_hw):
+    def forward(self, tokens, mask, prior, prior_pe):
         prior = prior.reshape(-1, 8).float()
-        raster, heading = prior_coordinates(pos, prior, self.patch_size, mosaic_hw)
-        readouts = ((raster.flip(-1) / self.patch_size, self.relative_xy_proj(raster / 256.)),
-                    (heading.flip(-1) / self.patch_size, None))
         mask = mask[:, None, None, :] if mask is not None else None
-        views = self.final_frame(tokens[:, :1], self.final_gates, mask=mask, context=tokens,
-                                 view_readouts=readouts)
-        xy_view, yaw_view = views.unbind(1)
+        view = tokens[:, :1] + prior_pe.to(tokens)
+        view = self.final_frame(view, self.final_gates, mask=mask, context=tokens)[:, 0]
         direction = prior[:, 3:5]
-        xy = prior[:, 6:8] + self.xy_head(xy_view).float() * 256.
-        angle = self.yaw_head(yaw_view).float().squeeze(-1)
+        xy = prior[:, 6:8] + self.xy_head(view).float() * 256.
+        angle = self.yaw_head(view).float().squeeze(-1)
         yaw = rotate_xy(torch.stack((angle.cos(), angle.sin()), -1), direction)
         return xy, yaw
 

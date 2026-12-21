@@ -28,10 +28,6 @@
     "alignment_lr": 0.0001,
     "height_lr": 0.0001,
     "geometry_head_lr": 3e-06,
-    "satellite_resize_range": [
-      0.5,
-      1.0
-    ],
     "min_frames": 2
   },
   "validation": {
@@ -52,9 +48,8 @@
     "lambda_alignment": 1.0,
     "lambda_height": 1.0,
     "alignment_weights": {
-      "camera_xy": 1.0,
-      "point_xy": 1.0,
-      "point_3d": 0.2
+      "point_3d": 1.0,
+      "camera_xy": 1.0
     },
     "geometry_weights": {
       "point_weight": 10.0,

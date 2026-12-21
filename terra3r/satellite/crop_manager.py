@@ -37,8 +37,11 @@ class SatelliteCrop:
     pixel_to_global: torch.Tensor
     global_to_pixel: torch.Tensor
     crop_id: int
-    tile_ids: tuple = ()  # (row, column) in this DOP's fixed grid, in mosaic order
-    tile_slots: tuple = ()  # linear indices of active tiles in the local rectangle
+    tile_ids: tuple  # (row, column) in this DOP's fixed grid, in mosaic order
+    tile_slots: tuple  # linear indices of active tiles in the local rectangle
+
+    context: torch.Tensor  # One extra tile around the mosaic for DINO.
+    context_valid: torch.Tensor
 
     def pixels_to_global(self, pixels): return _transform(pixels, self.pixel_to_global)
     def global_to_pixels(self, xy): return _transform(xy, self.global_to_pixel)
@@ -55,33 +58,27 @@ class SatelliteCrop:
 
 
 class SatelliteCropManager:
-    def __init__(self, dop_image, pixel_to_global, *, patch_size=14, output_gsd=None,
+    def __init__(self, dop_image, pixel_to_global, *, patch_size=14,
                  expansion_ratio=1.3, padding_m=10., use_valid_mask=True, max_side=None,
-                 tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_min_coverage=0.):
+                 tile_size=252, tile_gsd=.2, tile_angle_deg=0., tile_min_coverage=0.):
         self.image = torch.as_tensor(dop_image).float()
         self.patch_size = int(patch_size)
         self.pixel_to_global = torch.as_tensor(pixel_to_global, device=self.image.device, dtype=torch.float64)
         self.global_to_pixel = torch.linalg.inv(self.pixel_to_global)
         self.expansion_ratio, self.padding_m = float(expansion_ratio), float(padding_m)
-        native = torch.linalg.det(self.pixel_to_global[:2, :2]).abs().sqrt().item()
-        if not math.isfinite(native) or native <= 0:
-            raise ValueError('pixel_to_global must have a finite non-zero metric scale')
-        self.output_gsd = float(native if output_gsd is None else output_gsd)
         self.use_valid_mask = bool(use_valid_mask)
         self.max_side = None if max_side is None else int(max_side) // self.patch_size * self.patch_size
         self._next_crop_id = 0
         self.tile_size = tile_size
         self.tile_min_coverage = tile_min_coverage
         self.tile_extension = (0, 0)
-        if tile_size:
-            if tile_size < 0 or tile_size % patch_size or not math.isfinite(tile_gsd) or tile_gsd <= 0:
-                raise ValueError('Tile size must be a positive patch multiple and GSD must be positive')
-            self.output_gsd = tile_gsd
-            self.tile_angle = math.radians(tile_angle_deg)
-            self.tile_origin = _transform(self.image.new_tensor([-.5, -.5]), self.pixel_to_global)
-            self.tile_axes = self._rotation(self.tile_angle, device=self.image.device, dtype=torch.float64)
-            self.tile_axes[:, 1] *= -1
-
+        if tile_size <= 0 or tile_size % patch_size or not math.isfinite(tile_gsd) or tile_gsd <= 0:
+            raise ValueError('Tile size must be a positive patch multiple and GSD must be positive')
+        self.output_gsd = tile_gsd
+        self.tile_angle = math.radians(tile_angle_deg)
+        self.tile_origin = _transform(self.image.new_tensor([-.5, -.5]), self.pixel_to_global)
+        self.tile_axes = self._rotation(self.tile_angle, device=self.image.device, dtype=torch.float64)
+        self.tile_axes[:, 1] *= -1
     @staticmethod
     def _rotation(heading, *, device, dtype):
         heading = torch.as_tensor(heading, device=device, dtype=dtype)
@@ -97,23 +94,6 @@ class SatelliteCropManager:
     def _source(self, center, heading, size, gsd):
         return self.image, None, self.global_to_pixel
 
-    def crop(self, center_xy, heading_rad, size_m, *, gsd=None, crop_id=None):
-        if self.tile_size:
-            return self._tile_crop(center_xy, heading_rad, size_m, crop_id)
-        size_x, size_y = map(float, size_m)
-        size = size_x, size_y
-        gsd = self.output_gsd if gsd is None else float(gsd)
-        def dimensions(gsd):
-            return tuple(max(self.patch_size, math.ceil(x / gsd / self.patch_size) * self.patch_size) for x in size)
-        w, h = dimensions(gsd)
-        source = self._source(center_xy, heading_rad, size_m, gsd)
-        if self.max_side is not None and max(w, h) > self.max_side:
-            gsd *= max(w, h) / self.max_side
-            w, h = dimensions(gsd)
-        p2g = self._pixel_to_global(center_xy, heading_rad, gsd, h, w)
-        rgb, valid = self._sample_rect(source, p2g, h, w)
-        return self._make_crop(rgb, valid, center_xy, heading_rad, gsd, p2g, crop_id)
-
     def _sample_rect(self, source, p2g, h, w):
         image, support, g2p = source
         pixels = _transform(_transform(_pixels((h, w), self.image.device), p2g), g2p)
@@ -123,15 +103,15 @@ class SatelliteCropManager:
         if support is not None: valid &= _sample(support[None], pixels)[0] >= 1 - 1e-6
         return _sample(image, pixels), valid
 
-    def _make_crop(self, rgb, valid, center_xy, heading_rad, gsd, p2g, crop_id, ids=(), slots=()):
+    def _make_crop(self, rgb, valid, center_xy, heading_rad, gsd, p2g, crop_id, ids, slots, context, context_valid):
         h, w = valid.shape
         identifier = self._next_crop_id if crop_id is None else int(crop_id)
         self._next_crop_id = max(self._next_crop_id, identifier + 1)
         center = torch.as_tensor(center_xy, device=self.image.device, dtype=torch.float64).clone()
         return SatelliteCrop(rgb, valid, center, float(heading_rad), (w * gsd, h * gsd), gsd,
-                             p2g, torch.linalg.inv(p2g), identifier, ids, slots)
+                             p2g, torch.linalg.inv(p2g), identifier, ids, slots, context, context_valid)
 
-    def _tile_crop(self, center_xy, heading_rad, size_m, crop_id):
+    def crop(self, center_xy, heading_rad, size_m, *, crop_id=None):
         """Select fixed-grid tiles by the fraction covered by the rotated crop."""
         origin, axes = self.tile_origin, self.tile_axes
         n, gsd, angle = self.tile_size, self.output_gsd, self.tile_angle
@@ -157,14 +137,17 @@ class SatelliteCropManager:
                     coverage[r, c] = area
 
         # For a small footprint with no qualifying tile, keep the best valid one.
+        def read_tile(r, c):
+            tile_center = origin + (origin.new_tensor([c + .5, r + .5]) * side) @ axes.T
+            p2g = self._pixel_to_global(tile_center, angle, gsd, n, n)
+            source = self._source(tile_center, angle, (side, side), gsd)
+            return self._sample_rect(source, p2g, n, n)
+
         tiles = {}
         for r, c in sorted(coverage, key=coverage.get, reverse=True):
             if tiles and coverage[r, c] + 1e-6 < self.tile_min_coverage:
                 break
-            tile_center = origin + (origin.new_tensor([c + .5, r + .5]) * side) @ axes.T
-            p2g = self._pixel_to_global(tile_center, angle, gsd, n, n)
-            source = self._source(tile_center, angle, (side, side), gsd)
-            image, mask = self._sample_rect(source, p2g, n, n)
+            image, mask = read_tile(r, c)
             if mask.any():
                 tiles[r, c] = image, mask
         if not tiles:
@@ -181,10 +164,20 @@ class SatelliteCropManager:
             i, j = (r - y0) * n, (c - x0) * n
             rgb[:, i:i+n, j:j+n] = image
             valid[i:i+n, j:j+n] = mask
+        # Sample each neighbour once, including holes and tiles outside the selected crop.
+        context = rgb.new_zeros(3, (rows + 2) * n, (cols + 2) * n)
+        context_valid = valid.new_zeros(context.shape[-2:])
+        neighbours = {(r + dy, c + dx) for r, c in ids
+                      for dy in (-1, 0, 1) for dx in (-1, 0, 1)}
+        for r, c in neighbours:
+            image, mask = tiles[r, c] if (r, c) in tiles else read_tile(r, c)
+            i, j = (r - y0 + 1) * n, (c - x0 + 1) * n
+            context[:, i:i+n, j:j+n] = image * mask
+            context_valid[i:i+n, j:j+n] = mask
         slots = tuple((r - y0) * cols + c - x0 for r, c in ids)
         center = origin + (origin.new_tensor([x0 + cols / 2, y0 + rows / 2]) * side) @ axes.T
         p2g = self._pixel_to_global(center, angle, gsd, rows * n, cols * n)
-        return self._make_crop(rgb, valid, center, angle, gsd, p2g, crop_id, ids, slots)
+        return self._make_crop(rgb, valid, center, angle, gsd, p2g, crop_id, ids, slots, context, context_valid)
 
     def _points(self, points, message):
         points = torch.as_tensor(points, device=self.image.device, dtype=torch.float64).reshape(-1, 2)
@@ -193,13 +186,13 @@ class SatelliteCropManager:
             raise ValueError(message)
         return points
 
-    def crop_from_footprint(self, footprint_xy, heading_rad, *, gsd=None, extra_padding_m=0.):
+    def crop_from_footprint(self, footprint_xy, heading_rad, *, extra_padding_m=0.):
         points = self._points(footprint_xy, 'footprint must contain finite XY points')
         rotation = self._rotation(heading_rad, device=points.device, dtype=points.dtype)
         local = points @ rotation
         low, high = local.amin(0), local.amax(0)
         extent = (high - low) * self.expansion_ratio + 2 * (self.padding_m + extra_padding_m)
-        return self.crop(((low + high) * .5) @ rotation.T, heading_rad, extent.tolist(), gsd=gsd)
+        return self.crop(((low + high) * .5) @ rotation.T, heading_rad, extent.tolist())
 
     @staticmethod
     def ground_corners(pose, intrinsics, image_hw, ground_z):
@@ -212,31 +205,17 @@ class SatelliteCropManager:
         valid = torch.isfinite(distance) & (distance > 0) & torch.isfinite(rays).all(-1)
         return camera[..., :2] + distance[..., None] * rays[..., :2], valid
 
-    def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, gsd=None, extra_padding_m=0.):
+    def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, extra_padding_m=0.):
         pose, intrinsics = (torch.as_tensor(x, device=self.image.device, dtype=torch.float64) for x in (c2w, intrinsics))
         corners, valid = self.ground_corners(pose, intrinsics, image_hw, ground_z)
-        if valid.sum() < (4 if self.tile_size else 3):
-            if self.tile_size:
-                return None
-            raise ValueError('Invalid ground footprint')
+        if valid.sum() < 4:
+            return None
         heading = float(torch.atan2(pose[1, 0], pose[0, 0])) if heading_rad is None else heading_rad
-        return self.crop_from_footprint(corners[valid], heading,
-                                        gsd=gsd, extra_padding_m=extra_padding_m)
+        return self.crop_from_footprint(corners[valid], heading, extra_padding_m=extra_padding_m)
 
-    def crop_from_points(self, points_xy, heading_rad, *, center_xy=None, gsd=None, quantile=.02):
-        """Size the crop from robust point bounds, optionally centered on the overlap camera."""
+    def crop_from_points(self, points_xy, heading_rad, *, center_xy=None):
+        """Include the overlap camera in the predicted footprint."""
         points = self._points(points_xy, 'no finite global point predictions available for crop update')
-        if self.tile_size:
-            if center_xy is not None:
-                points = torch.cat((points, torch.as_tensor(center_xy).to(points).reshape(1, 2)))
-            return self.crop_from_footprint(points, heading_rad, gsd=gsd)
-        rotation = self._rotation(heading_rad, device=points.device, dtype=points.dtype)
         if center_xy is not None:
-            center_xy = torch.as_tensor(center_xy, device=points.device, dtype=points.dtype)
-            points = points - center_xy
-        bounds = torch.quantile(points @ rotation, points.new_tensor([quantile, 1 - quantile]), dim=0)
-        if center_xy is None:
-            return self.crop_from_footprint(bounds @ rotation.T, heading_rad, gsd=gsd)
-        # Cover both sides even when the ground footprint is off the camera axis.
-        extent = 2 * (bounds.abs().amax(0) * self.expansion_ratio + self.padding_m)
-        return self.crop(center_xy, heading_rad, extent.tolist(), gsd=gsd)
+            points = torch.cat((points, torch.as_tensor(center_xy).to(points).reshape(1, 2)))
+        return self.crop_from_footprint(points, heading_rad)

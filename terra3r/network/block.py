@@ -23,16 +23,10 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates=None, pos=None, mask=None, context=None, query=None, value_bias=None,
-                view_readouts=None):
+    def forward(self, x, gates=None, pos=None, mask=None, context=None):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         norm = self.norm1(x)
-        if context is None:
-            attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias)
-        else:
-            query = norm if query is None else self.norm1(query)
-            attention = self.attn(query, context=self.norm1(context), mask=mask, value_bias=value_bias,
-                                  view_readouts=view_readouts)
+        attention = self.attn(norm, pos=pos, mask=mask, context=self.norm1(context) if context is not None else None)
         h = self.ls1(attention)
         if gates is None:
             # Cross-View Splatter uses ordinary residual updates, moderated by
@@ -71,17 +65,11 @@ class SolverBlock(nn.Module):
 
 class SatelliteCrossBlock(nn.Module):
     """Update satellite from UAV features, then write satellite context to UAV."""
-    def __init__(self, block, tile_side=0):
+    def __init__(self, block):
         super().__init__()
-        self.tiled = bool(tile_side)
-        if tile_side:
-            self.satellite_global = deepcopy(block.global_attn).requires_grad_(True)
-            self.satellite_global.attn.rope = deepcopy(block.frame_attn.attn.rope)
-            self.satellite_global.attn.rope.sparse = True
-            self.global_gates = nn.Parameter(block.g_global.detach().clone())
-        else:
-            self.satellite_gates = nn.Parameter(block.g_frame.detach().clone())
-            self.satellite_frame = deepcopy(block.frame_attn).requires_grad_(True)
+        self.satellite_global = deepcopy(block.global_attn).requires_grad_(True)
+        self.satellite_global.attn.rope = None
+        self.global_gates = nn.Parameter(block.g_global.detach().clone())
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_cross = deepcopy(block.global_attn).requires_grad_(True)
         self.uav_cross = deepcopy(block.global_attn).requires_grad_(True)
@@ -94,12 +82,8 @@ class SatelliteCrossBlock(nn.Module):
         self.satellite_inj.load_state_dict(block.inj.state_dict())
         self.satellite_cross.load_state_dict(block.global_attn.state_dict())
         self.uav_cross.load_state_dict(block.global_attn.state_dict())
-        if self.tiled:
-            self.satellite_global.load_state_dict(block.global_attn.state_dict())
-            self.global_gates.copy_(block.g_global)
-        else:
-            self.satellite_frame.load_state_dict(block.frame_attn.state_dict())
-            self.satellite_gates.copy_(block.g_frame)
+        self.satellite_global.load_state_dict(block.global_attn.state_dict())
+        self.global_gates.copy_(block.g_global)
 
     def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None):
         """Update the recurrent satellite state after frame attention."""
@@ -108,8 +92,6 @@ class SatelliteCrossBlock(nn.Module):
         uav = uav_frame.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
         sat = sat_input
-        if not self.tiled:
-            sat = self.satellite_frame(sat_input, self.satellite_gates, satellite_pos, attention_mask)
         # As in Cross-View Splatter, the complete current satellite state is
         # the cross-attention query; there is no fixed/dynamic hybrid query.
         crossed = self.satellite_cross(sat, context=uav)
@@ -126,8 +108,7 @@ class SatelliteCrossBlock(nn.Module):
         if metrics is not None:
             metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
         uav = uav + uav_update
-        if self.tiled:
-            sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask)
+        sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask)
         if satellite_mask is None:
             sat = block._rescale(sat)
         else:

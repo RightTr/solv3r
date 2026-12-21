@@ -16,9 +16,10 @@ from .terra3r_utils import decode_supervised, move, satellite_inputs, uav_inputs
 
 def satellite_ablation_inputs(dataset, sample, patch_size, seed):
     """Replace only DOP RGB, retaining the original crop geometry and validity."""
-    image = sample['satellite']
+    crop = sample['satellite_crop']
+    image = sample['satellite_context']
     height, width = image.shape[-2:]
-    valid = sample['satellite_crop'].valid_mask.to(image.device)
+    valid = crop.context_valid.to(image.device)
     donors = [path for path in dataset.dataset.paths if path.parent.name != sample['scene']]
     donor = donors[seed % len(donors)]
     info = dataset.dataset.load_dop(donor)
@@ -40,7 +41,12 @@ def satellite_ablation_inputs(dataset, sample, patch_size, seed):
     shuffled = patches.flatten(1).clone()
     shuffled[:, ids] = shuffled[:, ids[torch.randperm(ids.numel(), device=image.device, generator=rng)]]
     shuffle = F.pixel_shuffle(shuffled.reshape_as(patches), patch_size)
-    return {'wrong': wrong, 'shuffle': shuffle}
+    def variant(rgb):
+        border = (height - crop.hw[0]) // 2
+        centre = rgb[:, border:-border, border:-border]
+        return {'satellite_context': rgb, 'satellite': centre * crop.valid_mask.to(rgb.device)}
+
+    return {'wrong': variant(wrong), 'shuffle': variant(shuffle)}
 
 
 def geometry_metrics(pred, sample):
@@ -334,14 +340,14 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
         dataset = dataset.dataset
     for index, sample in enumerate(tqdm(loader, desc='Validation', unit='window', leave=False)):
         sample = move(sample, device)
-        images = {'correct': sample['satellite']}
+        images = {'correct': {}}
         if getattr(args, 'satellite_ablation', False):
             images.update(satellite_ablation_inputs(dataset, sample, model.patch_size, args.seed + index))
             sample.pop('satellite_features', None)
         with torch.autocast('cuda', dtype=torch.bfloat16):
             uav = uav_inputs(model, sample)
-            for name, image in images.items():
-                sample['satellite'] = image
+            for name, variant in images.items():
+                sample.update(variant)
                 calls = records if name == 'correct' else (baseline,)
                 for call, metrics in _evaluate_window(model, criterion, sample, uav, calls, args.canonical_options):
                     rows = records[call] if name == 'correct' else variants.setdefault(name, [])

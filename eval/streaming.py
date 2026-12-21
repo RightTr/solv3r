@@ -8,7 +8,6 @@ from dataclasses import replace
 import json
 from functools import partial
 from itertools import islice
-import math
 from pathlib import Path
 import sys
 import warnings
@@ -30,7 +29,8 @@ from train.terra3r_utils import predict
 def load_inference_model(weights, config):
     model = Terra3RNetwork(**config)
     state = dict(weights)
-    if model.refiner.tiled and 'refiner.satellite_gates' in state:
+    state.pop('alignment_head.relative_xy_proj.weight', None)
+    if 'refiner.satellite_gates' in state:
         warnings.warn('Skipping removed Tile Local Attention weights. Predictions may differ from the old model.')
         state = {k: v for k, v in state.items() if not k.startswith(('refiner.satellite_frame.', 'refiner.satellite_gates'))}
     # Earlier checkpoints passed the satellite residual directly to the UAV solver.
@@ -57,13 +57,13 @@ def chunk_indices(count):
 
 def tile_cache_directory(root, manager, dop, checkpoint):
     """Namespace frozen features by DOP, encoder checkpoint and sampling grid."""
-    if root is None or not manager.tile_size:
+    if root is None:
         return None
     def identity(path):
         path = Path(path).resolve()
         stat = path.stat()
         return str(path), stat.st_size, stat.st_mtime_ns
-    key = ('tiles-v1', identity(dop), identity(checkpoint), manager.tile_size, manager.patch_size,
+    key = ('tiles-3x3-absolute-v2', identity(dop), identity(checkpoint), manager.tile_size, manager.patch_size,
            manager.output_gsd, manager.tile_angle)
     return Path(root) / hashlib.sha256(repr(key).encode()).hexdigest()
 
@@ -89,7 +89,7 @@ def predicted_prior(output, crop, index, previous, canonical_options=None):
     return replace(previous, xy=xy[index].clone(), heading=heading, roll=roll, pitch=pitch, agl=agl), xy, canonical
 
 
-class TerraStreamingAlignment:
+class Terra3rStreaming:
     """Carry overlapping UAV states and fixed-grid satellite states across windows."""
 
     def __init__(self, model, manager, prior, *, calls=16,
@@ -99,9 +99,7 @@ class TerraStreamingAlignment:
         self.calls = calls
         self.bootstrap_calls = bootstrap_calls or calls
         self.initial_crop = initial_crop
-        self.tile_memory = None
-        if getattr(manager, 'tile_size', 0):
-            self.tile_memory = TileMemory(directory=tile_cache, history=tile_history)
+        self.tile_memory = TileMemory(directory=tile_cache, history=tile_history)
         self.overlap_offset = None
         self.options = canonical_options or {}
         self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
@@ -121,14 +119,10 @@ class TerraStreamingAlignment:
             raise ValueError('chunk crop is entirely outside the DOP')
         sample = crop_sample(images, candidate, prior, self.model.patch_size)
         sample.update(overlap_offset=self.overlap_offset, uav_features=features)
-        if self.tile_memory is not None:
-            sample['tile_memory'] = self.tile_memory
-            reused = [key for key in candidate.tile_ids if key in self.tile_memory.hidden]
+        sample['tile_memory'] = self.tile_memory
+        reused = [key for key in candidate.tile_ids if key in self.tile_memory.hidden]
         calls = self.calls if self.windows else self.bootstrap_calls
         output = self.infer(self.model, sample, calls)
-        if self.windows and self.tile_memory is None:
-            # Keep the first overlapping camera fixed in the new crop.
-            output['geo_state']['phi'][6:8] = sample['alignment_init'][6:8]
         next_prior, xy, canonical = predicted_prior(output, candidate, 6, prior, self.options)
         pixels = project_to_satellite(canonical['points'][-2:], output['geo_state']['phi'])
         self.footprint = candidate.pixels_to_global(pixels)
@@ -153,10 +147,9 @@ class TerraStreamingAlignment:
                   'next_prior': {'frame_id': self.next_frame, 'xy': next_prior.xy.tolist(),
                                  'heading_rad': next_prior.heading, 'agl_m': next_prior.agl,
                                  'roll_rad': next_prior.roll, 'pitch_rad': next_prior.pitch}}
-        if self.tile_memory is not None:
-            record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
-                          encoded_tiles=self.tile_memory.encoded_last,
-                          cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
+        record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
+                      encoded_tiles=self.tile_memory.encoded_last,
+                      cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
         return {'record': record, 'output': output, 'canonical': canonical, 'crop': candidate}
 
     def sequence(self, images):
@@ -170,6 +163,30 @@ class TerraStreamingAlignment:
             start += 6
 
 
+def window_tracks(records):
+    """Reconstruct each trajectory as it appeared after updating the overlap."""
+    positions = {}
+    for record in records:
+        positions.update(zip(record['frame_ids'], record['camera_xy_m'], strict=True))
+        yield np.asarray(list(positions.values()))
+
+
+def animate_stream(source, out):
+    from rasterio.enums import Resampling
+    from rasterio.vrt import WarpedVRT
+    from eval.plot_utils import animate_tracks
+
+    # Render a north-up preview without loading the full-resolution GeoTIFF.
+    with WarpedVRT(source) as raster:
+        scale = min(1., 1600 / max(raster.height, raster.width))
+        shape = (3, max(1, round(raster.height * scale)), max(1, round(raster.width * scale)))
+        image = raster.read((1, 2, 3), out_shape=shape, resampling=Resampling.bilinear)
+        bounds = raster.bounds
+    with (out / 'windows.jsonl').open() as log:
+        animate_tracks(image.transpose(1, 2, 0), window_tracks(map(json.loads, log)), bounds,
+                       out / 'trajectory.gif', label='Streaming')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--images', required=True)
@@ -177,6 +194,7 @@ def main():
     parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, optional roll_rad/pitch_rad, agl, K, image_hw')
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--out', required=True)
+    parser.add_argument('--animate', action='store_true', help='Save a trajectory GIF with one frame per window')
     parser.add_argument('--calls', type=int, default=16)
     parser.add_argument('--image-size', type=int, nargs=2, default=(252, 448))
     parser.add_argument('--stride', type=int, default=1)
@@ -187,13 +205,9 @@ def main():
     parser.add_argument('--no-tile-history', action='store_true', help='Reuse DINO only, without recurrent tile states')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
-    if args.stride < 1 or any(n < 14 or n % 14 for n in args.image_size):
-        parser.error('stride must be positive; image dimensions must be multiples of 14')
     paths = list_images(args.images, stride=args.stride)
     indices = list(chunk_indices(len(paths)))
-    if not indices:
-        parser.error('streaming requires at least 8 frames')
-    unused = len(paths) - indices[-1][-1] - 1
+    unused = (len(paths) - 8) % 6
     if unused:
         print(f'Skipping {unused} trailing frames: each chunk requires 8 frames with overlap 2')
     data = json.loads(Path(args.prior).read_text())
@@ -203,8 +217,6 @@ def main():
     K[0, 2] += (sx - 1) * .5; K[1, 2] += (sy - 1) * .5
     prior = InitialPosePrior(torch.tensor(data['xy'], dtype=torch.float64), float(data['heading_rad']),
                              float(data.get('roll_rad', 0.)), float(data.get('pitch_rad', 0.)), float(data['agl']), K)
-    if not torch.isfinite(prior.xy).all() or not math.isfinite(prior.heading) or not math.isfinite(prior.agl) or prior.agl <= 0:
-        parser.error('prior must contain finite XY, heading and positive AGL')
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     config = checkpoint.get('args', {})
     model = load_inference_model(checkpoint['model'], config.get('model', {}))
@@ -217,12 +229,12 @@ def main():
     (out / 'geometry').mkdir()
     grid = config.get('satellite_crop', {})
     angle = grid.get('tile_angle_deg', 0.) if args.tile_angle_deg is None else args.tile_angle_deg
-    with GeoTIFFCropManager(args.dop, max_side=args.crop_max_side, output_gsd=args.gsd,
+    with GeoTIFFCropManager(args.dop, max_side=args.crop_max_side,
                             expansion_ratio=grid.get('crop_expansion_ratio', 1.3), padding_m=grid.get('crop_padding_m', 10.),
                             patch_size=model.patch_size, tile_size=model.satellite_encoder.tile_size,
                             tile_gsd=grid.get('tile_gsd', .2) if args.gsd is None else args.gsd,
                             tile_angle_deg=angle, tile_min_coverage=grid.get('tile_min_coverage', 0.)) as manager:
-        runner = TerraStreamingAlignment(model, manager, prior,
+        runner = Terra3rStreaming(model, manager, prior,
                     initial_padding_m=grid.get('initial_padding_m'),
                     tile_history=not args.no_tile_history,
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
@@ -247,6 +259,8 @@ def main():
             writer = csv.writer(handle); writer.writerow(['frame_id', 'image', 'x_m', 'y_m'])
             for frame, xy in sorted(runner.trajectory.items()):
                 writer.writerow([frame, Path(paths[frame]).name, *xy.tolist()])
+        if args.animate and runner.windows:
+            animate_stream(manager.source, out)
 
 
 if __name__ == '__main__':

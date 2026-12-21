@@ -103,7 +103,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_bias=None, view_readouts=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None) -> Tensor:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -119,19 +119,11 @@ class Attention(nn.Module):
         def heads(t):
             return t.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-        def values(bias):
-            return heads(v if bias is None else v + bias.to(v.dtype))
-
         q, k = heads(q), heads(k)
         q, k = self.q_norm(q), self.k_norm(k)
-        if view_readouts is not None:
-            # The view query stays at (0, 0). Reuse QKV and rotate keys per readout.
-            out = torch.cat([F.scaled_dot_product_attention(q, self.rope(k, coords), values(bias), attn_mask=mask)
-                             for coords, bias in view_readouts], dim=2)
-        else:
-            if self.rope is not None and pos is not None:
-                q, k = self.rope(q, pos, k)
-            out = F.scaled_dot_product_attention(q, k, values(value_bias), attn_mask=mask, dropout_p=0.0)
+        if self.rope is not None and pos is not None:
+            q, k = self.rope(q, pos, k)
+        out = F.scaled_dot_product_attention(q, k, heads(v), attn_mask=mask)
         return self.proj(out.transpose(1, 2).reshape(B, -1, C))
 
 

@@ -24,11 +24,7 @@
     "output": "experiments/terra3r_satellite_qkv_alignment",
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
-    "alignment_lr": 0.0001,
-    "satellite_resize_range": [
-      0.5,
-      1.0
-    ]
+    "alignment_lr": 0.0001
   },
   "validation": {
     "validate_every": 1000,
@@ -40,7 +36,8 @@
     "lambda_alignment": 1.0,
     "lambda_height": 1.0,
     "alignment_weights": {
-      "point_xy": 1.0
+      "point_3d": 1.0,
+      "camera_xy": 1.0
     },
     "geometry_weights": {
       "point_weight": 10.0,

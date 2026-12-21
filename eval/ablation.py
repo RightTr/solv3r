@@ -1,6 +1,5 @@
 """Compare correct, wrong and shuffled satellite inputs across Terra3R inference modes."""
 import argparse
-import inspect
 import json
 import sys
 from pathlib import Path
@@ -10,9 +9,9 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dataloader import TerraDataset
-from eval.incremental import TerraIncrementalAlignment
-from eval.plot_utils import plot_ablation
-from eval.streaming import TerraStreamingAlignment, chunk_indices, load_inference_model
+from eval.incremental import Terra3rIncremental
+from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
+from eval.streaming import Terra3rStreaming, chunk_indices, load_inference_model, window_tracks
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.sah import project_to_satellite
 from train.terra3r_utils import move, predict
@@ -30,20 +29,20 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
             # Substitutions are generated per window, so their source pixels can change.
             window['tile_memory'].features.clear()
         if window['satellite_crop'] is first:
-            window['satellite'] = sample['satellite']
+            window.update(satellite=sample['satellite'], satellite_context=sample.get('satellite_context'))
         elif name != 'correct':
             window['scene'] = sample['scene']
-            window['satellite'] = satellite_ablation_inputs(dataset, window, model.patch_size, index)[name]
+            window.update(satellite_ablation_inputs(dataset, window, model.patch_size, index)[name])
         return predict(model, window, steps, overlap=2)
 
     kwargs = dict(initial_crop=first, canonical_options=options, infer=infer, bootstrap_calls=calls,
                   tile_history=tile_history)
     if mode == 'incremental':
-        runner = TerraIncrementalAlignment(model, manager, prior, incremental_calls=updates, **kwargs)
+        runner = Terra3rIncremental(model, manager, prior, incremental_calls=updates, **kwargs)
     else:
-        runner = TerraStreamingAlignment(model, manager, prior, calls=calls, **kwargs)
-    cameras = torch.empty_like(sample['satellite_camera_pixels'], dtype=torch.float64)
-    points = torch.empty_like(sample['satellite_point_pixels'])
+        runner = Terra3rStreaming(model, manager, prior, calls=calls, **kwargs)
+    cameras = torch.full_like(sample['satellite_camera_pixels'], float('nan'), dtype=torch.float64)
+    points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
     for ids in chunk_indices(len(cameras)):
         frames = slice(ids[0], ids[-1] + 1)
@@ -73,21 +72,50 @@ def evaluate(sample, cameras, points, ids, records):
                 cloud=to_map(points.reshape(-1, 2)[ids]).numpy(), chunks=records)
 
 
+def plot_ablation(dop, bounds, title, gt, rgb, images, results, out, animate=False):
+    colors = {'correct': '#db1676', 'wrong': '#087ac1', 'shuffle': '#ee7800'}
+    scale = min(1., 2000 / max(dop.shape[-2:]))
+    background = torch.nn.functional.interpolate(dop[None], scale_factor=scale, mode='area')[0]
+    background = background.movedim(0, -1).cpu().numpy()
+    limits = track_limits(gt, *(v['track'] for group in results.values() for v in group.values()))
+    rgb = vivid_rgb(rgb.float().cpu().numpy())
+    for mode, variants in results.items():
+        fig, axes = plt.subplots(3, len(variants), figsize=(15, 12), squeeze=False,
+                                 height_ratios=[1, .8, .6], layout='constrained')
+        for (name, result), (overview, zoom, tile) in zip(variants.items(), axes.T):
+            if animate and result['chunks']:
+                animate_tracks(background, window_tracks(result['chunks']), bounds,
+                               out / f'{mode}_{name}.gif', gt=gt, label=f'{mode} / {name}')
+            for ax, size in ((overview, 2), (zoom, 5)):
+                plot_map(ax, background, result['track'], bounds=bounds, gt=gt, cloud=result['cloud'],
+                         colors=rgb, color=colors[name], label=name, size=size)
+                ax.set_axis_off()
+            zoom.set(**limits)
+            zoom.legend(fontsize=8, loc='upper right')
+            error = result['metrics']['camera_xy_rmse_m']
+            overview.set_title(name.title() + (f' · {error:.2f} m' if error is not None else ''), color=colors[name])
+            tile.imshow(images[name].movedim(0, -1).clamp(0, 1).cpu().numpy())
+            tile.set_axis_off()
+        fig.suptitle(f'{mode.title()}   ·   {title}', weight='bold')
+        save_figure(fig, out / f'{mode}.png')
+
+
 @torch.inference_mode()
 def render(model, dataset, index, config, args, out):
     sample, manager, prior = dataset.window_with_prior(index, full_map=args.frames > 8)
     sample = move(sample, args.device)
-    images = {'correct': sample['satellite'], **satellite_ablation_inputs(dataset, sample, model.patch_size, index)}
+    variants = {'correct': {}, **satellite_ablation_inputs(dataset, sample, model.patch_size, index)}
+    images = {name: data.get('satellite', sample['satellite']) for name, data in variants.items()}
     sample['uav_features'] = model.encode_images(sample['rgb'])
     calls, options = config.get('solver_calls', 16), config.get('canonical_options', {})
     ids = sample['satellite_point_mask'].flatten().nonzero().flatten()
     ids = ids[torch.randperm(len(ids), generator=torch.Generator().manual_seed(index))[:args.max_points]]
-    rgb = sample['rgb'].movedim(1, -1).reshape(-1, 3)[ids].cpu().numpy()
+    rgb = sample['rgb'].movedim(1, -1).reshape(-1, 3)[ids]
     results = {}
     for mode in args.mode:
         results[mode] = {}
-        for name, image in images.items():
-            variant = {**sample, 'satellite': image}
+        for name, data in variants.items():
+            variant = {**sample, **data}
             if mode == 'offline':
                 pred = predict(model, variant, steps=calls)
                 geo = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **options)
@@ -101,10 +129,11 @@ def render(model, dataset, index, config, args, out):
 
     frames = sample['frame_ids'].tolist()
     title = f"{sample['scene']}/{Path(sample['sequence']).name}   ·   Frames {frames[0]}–{frames[-1]}"
-    gt = sample['satellite_crop'].pixels_to_global(sample['satellite_camera_pixels'][sample['camera_mask']])
+    gt_pixels = sample['satellite_camera_pixels'].masked_fill(~sample['camera_mask'][:, None], torch.nan)
+    gt = sample['satellite_crop'].pixels_to_global(gt_pixels)
     directory = out / f'window_{index:05d}'
     directory.mkdir(parents=True, exist_ok=True)
-    plot_ablation(manager.image, sample['satellite_dop_bounds'].tolist(), title, gt.numpy(), rgb, images, results, directory)
+    plot_ablation(manager.image, sample['satellite_dop_bounds'].tolist(), title, gt.numpy(), rgb, images, results, directory, args.animate)
     print(directory, flush=True)
     return dict(dataset_index=index, sequence=sample['sequence'], frame_ids=frames,
                 modes={mode: dict(figure=f'{directory.name}/{mode}.png',
@@ -123,29 +152,15 @@ def main():
     parser.add_argument('--max-points', type=int, default=30000)
     parser.add_argument('--mode', nargs='+', choices=MODES, default=MODES)
     parser.add_argument('--frames', type=int, help='Frames per sample. Use 14 or 20 to run two or three chunks')
+    parser.add_argument('--animate', action='store_true', help='Save per-window GIFs for streaming and incremental')
     parser.add_argument('--incremental-calls', type=int, default=8)
     parser.add_argument('--no-tile-history', action='store_true')
     args = parser.parse_args()
     resolved = json.loads((args.experiment / 'resolved_config.json').read_text())
     config = resolved['args']
     paths = json.loads((ROOT / config['split']).read_text())['val']
-    if len({Path(p).parent.name for p in paths}) < 2:
-        parser.error('Wrong satellite requires at least two validation scenes')
-    if args.frames is None:
-        args.frames = config['frames']
-    if args.frames < 1 or args.max_points < 1 or args.incremental_calls < 1:
-        parser.error('frames, max-points and incremental-calls must be positive')
-    if set(args.mode) - {'offline'}:
-        if args.frames < 8:
-            parser.error('sliding modes require at least 8 frames')
-        extra = (args.frames - 8) % 6
-        if extra:
-            args.frames -= extra
-            print(f'Using {args.frames} frames in all modes to keep complete 8-frame chunks')
-    # Historical experiments may contain retired crop settings.
-    saved_crop = config.get('satellite_crop', resolved.get('satellite_crop', {}))
-    supported = inspect.signature(TerraDataset).parameters
-    crop = {key: value for key, value in saved_crop.items() if key in supported}
+    args.frames = args.frames or config['frames']
+    crop = config.get('satellite_crop', resolved.get('satellite_crop', {}))
     dataset = TerraDataset(paths, frames=args.frames, stride=config['val_stride'], image_size=config['image_size'],
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
                            **crop)
@@ -157,7 +172,7 @@ def main():
     out = args.out or args.experiment / f'satellite_ablation_step{step}'
     out.mkdir(parents=True, exist_ok=True)
     rows = [render(model, dataset, i, config, args, out) for i in args.indices]
-    summary = dict(checkpoint_step=step, tile_history=bool(model.satellite_encoder.side and not args.no_tile_history),
+    summary = dict(checkpoint_step=step, tile_history=not args.no_tile_history,
                    windows=rows)
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 

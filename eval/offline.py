@@ -13,7 +13,7 @@ from eval.alignment import global_alignment
 
 
 @dataclass
-class TerraOfflineState:
+class Terra3rOfflineState:
     canonical_origin: torch.Tensor
     canonical_scale: torch.Tensor
     global_phi: torch.Tensor
@@ -22,7 +22,7 @@ class TerraOfflineState:
     satellite_hw: tuple
 
 
-class TerraOfflineAlignment:
+class Terra3rOffline:
     """Solve all frames together using one fixed satellite crop and alignment."""
 
     def __init__(self, model, satellite_image, satellite_gsd, satellite_origin_xy=(0., 0.), calls=16, canonical_options=None):
@@ -46,6 +46,6 @@ class TerraOfflineAlignment:
         _, output = model.solve(x0, pos, satellite, (height, width), calls=self.calls)
         geo = output['geo_state']
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.canonical_options)
-        self.state = TerraOfflineState(canonical['origin'], canonical['scale'], geo['phi'], self.satellite_gsd,
+        self.state = Terra3rOfflineState(canonical['origin'], canonical['scale'], geo['phi'], self.satellite_gsd,
                                        self.satellite_origin_xy, tuple(self.satellite_image.shape[-2:]))
         return global_alignment(output, canonical['origin'], canonical['scale'], geo['phi'], self.satellite_gsd, self.satellite_origin_xy)

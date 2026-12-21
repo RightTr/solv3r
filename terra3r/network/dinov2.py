@@ -48,11 +48,27 @@ class DinoV2Encoder(nn.Module):
         patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
         return torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1).to(previous_dtype)
 
-    def forward(self, x):
+    def absolute_pe(self, origins, size):
+        """Average separable pixel PE over each patch, without building a dense H×W×C tensor."""
+        p, dim = self.patch_size, self.pos_embed.size(-1)
+        freq = 10000. ** (-torch.arange(dim // 4, device=origins.device).float() / (dim // 4))
+        pixels = origins[..., None] + torch.arange(size, device=origins.device)
+        phase = pixels.float()[..., None] * (freq / p)
+        axes = torch.cat((phase.sin(), phase.cos()), -1).unflatten(2, (-1, p)).mean(3)
+        y, x = axes.unbind(1)
+        grid = torch.cat(torch.broadcast_tensors(y[:, :, None], x[:, None, :]), -1)
+        # Match the frozen backbone's pretrained spatial PE magnitude.
+        return grid.flatten(1, 2) * (2 * self.pos_embed[:, 1:].float().square().mean()).sqrt().clamp_min(1e-3)
+
+    def forward(self, x, origins=None):
         _, _, h, w = x.shape
         x = self.patch_embed(x)
         x = torch.cat((self.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
-        x = x + self.interpolate_pos_encoding(x, h, w)
+        if origins is None:
+            x = x + self.interpolate_pos_encoding(x, h, w)
+        else:
+            x = torch.cat((x[:, :1] + self.pos_embed[:, :1],
+                           x[:, 1:] + self.absolute_pe(origins, h).to(x)), 1)
         x = torch.cat((x[:, :1], self.register_tokens.expand(x.shape[0], -1, -1), x[:, 1:]), dim=1)
         for blk in self.blocks:
             x = blk(x)

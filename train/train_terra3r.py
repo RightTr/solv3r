@@ -48,7 +48,7 @@ def training_batches(loader, sampler, start, seed, window):
         epoch += 1
 
 
-def make_loaders(args, start, rank, world_size, point_3d):
+def make_loaders(args, start, rank, world_size):
     split = json.loads(Path(args.split).read_text())
     data = dict(frames=args.frames, image_size=args.image_size, crop_max_side=args.crop_max_side,
                 crop_seed=args.seed, **args.satellite_crop)
@@ -56,14 +56,13 @@ def make_loaders(args, start, rank, world_size, point_3d):
     if args.num_workers:
         options.update(prefetch_factor=1, multiprocessing_context='spawn')
     train = TerraDataset(split['train'], stride=args.stride,
-                         tile_expand_prob=getattr(args, 'tile_expand_prob', 0.),
-                         satellite_resize_range=args.satellite_resize_range, **data)
+                         tile_expand_prob=getattr(args, 'tile_expand_prob', 0.), **data)
     sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
     batches = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
                                       args.frames, args.seed + rank)
-    loader = DataLoader(train, batch_sampler=batches, collate_fn=partial(window_batch, point_3d=point_3d),
+    loader = DataLoader(train, batch_sampler=batches, collate_fn=window_batch,
                         persistent_workers=args.num_workers > 0, **options)
-    window = args.tile_balance_window if world_size > 1 and args.model.get('tile_size') else 1
+    window = args.tile_balance_window if world_size > 1 else 1
     val_loader = None
     if getattr(args, 'satellite_ablation', False) and len({Path(p).parent.name for p in split['val']}) < 2:
         raise ValueError('Wrong-satellite validation requires at least two validation scenes')
@@ -151,8 +150,7 @@ def main(default_config=None):
     if world_size > 1:
         train = DistributedDataParallel(module, device_ids=[device.index], broadcast_buffers=False,
                                         gradient_as_bucket_view=True, find_unused_parameters=True)
-    point_3d = (criterion.alignment_weights or {}).get('point_3d', 0.)
-    windows, val_loader = make_loaders(args, start, rank, world_size, point_3d)
+    windows, val_loader = make_loaders(args, start, rank, world_size)
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps, desc='Terra3R', disable=rank != 0)
     last_time, last_step = time.monotonic(), start
     for step in progress:

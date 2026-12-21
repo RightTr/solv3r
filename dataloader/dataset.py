@@ -47,16 +47,14 @@ def _height_raster(crop, pixels, heights, valid):
 class TerraDataset(Dataset):
     def __init__(self, paths, frames=8, stride=8, frame_step=1,
                  image_size=(252, 448), crop_max_side=1036,
-                 satellite_resize_range=(1., 1.),
                  full_dop_cache_size=2, xy_noise_max_m=20., heading_noise_max_deg=20.,
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
-                 tile_size=0, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
+                 tile_size=252, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
                  initial_padding_m=None, tile_min_coverage=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size)
-        self.satellite_resize_range = satellite_resize_range
         self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
                                  tile_min_coverage=tile_min_coverage)
         self.tile_expand_prob = tile_expand_prob
@@ -113,14 +111,11 @@ class TerraDataset(Dataset):
         h, w = sample['satellite_dop_size_hw'].tolist()
         # DOP bounds describe pixel edges; integer coordinates are centres.
         dx, dy = (xmax - xmin) / w, (ymax - ymin) / h
-        low, high = self.satellite_resize_range
-        factor = low + (high - low) * torch.rand(()).item() if low != high else low
-        gsd = ((dx + dy) / 2) / factor
         source = self._full_dop(sample['satellite_dop_path'])
         pixel_to_global = torch.tensor(((dx, 0., xmin + .5 * dx),
                                         (0., -dy, ymax - .5 * dy),
                                         (0., 0., 1.)), dtype=torch.float64)
-        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, output_gsd=gsd,
+        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14,
                                        expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
                                        max_side=self.crop_max_side, **self.tile_options)
         pose = sample['absolute_poses'][0]
@@ -143,14 +138,13 @@ class TerraDataset(Dataset):
             initial_padding_m=self.initial_padding_m)
         crop, noisy_prior = initializer.initialize(prior, self.dataset.image_size)
         if crop is None:
-            if training and manager.tile_size:
+            if training:
                 return None
             raise RuntimeError('Noisy-prior crop initialization failed')
         sample.update(crop_sample(sample['rgb'], crop, noisy_prior, manager.patch_size))
-        if crop.tile_ids:
-            # Empty slots contain no valid patches. Check the active tiles in the CPU worker.
-            count = len(crop.tile_ids) * (manager.tile_size // manager.patch_size) ** 2
-            sample['all_tiles_valid'] = int(sample['satellite_patch_mask'].sum()) == count
+        # Empty slots contain no valid patches. Check the active tiles in the CPU worker.
+        count = len(crop.tile_ids) * (manager.tile_size // manager.patch_size) ** 2
+        sample['all_tiles_valid'] = int(sample['satellite_patch_mask'].sum()) == count
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
 
