@@ -35,7 +35,7 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False):
+                 head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False, sah_key_rope=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -65,7 +65,7 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
-                                                     self.block.g_frame)
+                                                     self.block.g_frame, patch_size=patch_size, key_rope=sah_key_rope)
         geometry_dim = 4 * head_dim + 2  # camera and spatial means at two layers, fx/W and fy/H
         self.scale_head = alignment_mlp(geometry_dim, 1, bias=[math.log(256.)])
         self.gravity_head = alignment_mlp(geometry_dim, 3, bias=[0., 0., -1.])
@@ -128,25 +128,22 @@ class Terra3RNetwork(nn.Module):
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, cache_depth=False):
         """Decode one solved window. Only the final satellite readout sees the prior."""
         h, w = (n * self.patch_size for n in encoded['grid_size'])
-        # Reuse DINO's position-aware centre patches at the solver's feature scale.
-        anchor = encoded['anchor_features'].to(sat)
-        patches = sat[:, 1:] + anchor * self.block.target_rms[3].to(sat)
-        sat = torch.cat((sat[:, :1], patches), dim=1)
         if prior is None:
             prior = [0., 0., -1., 1., 0., math.log(256.), (w - 1) / 2, (h - 1) / 2]
         prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
         output = self.decode(z, *image_hw, pos, cache_depth=cache_depth)
-        prior_pe = self.satellite_encoder.prior_pe(encoded, prior)
-        xy, yaw = self.alignment_head(sat, mask, prior, prior_pe)
+        xy, yaw = self.alignment_head(sat, coords, mask, prior)
         phi = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
-        height = self.decode_satellite_height(sat, coords, h, w, mask)
+        height = self.decode_satellite_height(sat, coords, encoded, mask)
         output['geo_state'] = dict(phi=phi, alignment_init=prior, satellite_height=height[0])
         return output
 
-    def decode_satellite_height(self, satellite, satellite_pos, height, width, mask=None):
+    def decode_satellite_height(self, satellite, satellite_pos, encoded, mask=None):
         """Tile batches share a single global height transformer and map coordinate frame."""
         patches, pos = satellite[:, 1:], satellite_pos[:, 1:]
-        grid_hw = height // self.patch_size, width // self.patch_size
+        # Keep the DINO skip local to the height decoder.
+        patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
+        grid_hw = encoded['grid_size']
         valid = mask[0, 1:] if mask is not None else None
         return self.satellite_height_head.tiled_height(
             patches, pos, valid, grid_hw, self.satellite_encoder.side, self.decode_chunk_size)

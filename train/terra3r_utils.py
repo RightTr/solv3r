@@ -287,7 +287,6 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
         raise ValueError('Resume requires the same RDD settings')
-    state['model'].pop('alignment_head.relative_xy_proj.weight', None)
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
     optimizer.load_state_dict(state['optimizer'])

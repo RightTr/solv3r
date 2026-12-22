@@ -29,7 +29,6 @@ from train.terra3r_utils import predict
 def load_inference_model(weights, config):
     model = Terra3RNetwork(**config)
     state = dict(weights)
-    state.pop('alignment_head.relative_xy_proj.weight', None)
     if 'refiner.satellite_gates' in state:
         warnings.warn('Skipping removed Tile Local Attention weights. Predictions may differ from the old model.')
         state = {k: v for k, v in state.items() if not k.startswith(('refiner.satellite_frame.', 'refiner.satellite_gates'))}
@@ -63,7 +62,7 @@ def tile_cache_directory(root, manager, dop, checkpoint):
         path = Path(path).resolve()
         stat = path.stat()
         return str(path), stat.st_size, stat.st_mtime_ns
-    key = ('tiles-3x3-absolute-v2', identity(dop), identity(checkpoint), manager.tile_size, manager.patch_size,
+    key = ('tiles-3x3-native-v3', identity(dop), identity(checkpoint), manager.tile_size, manager.patch_size,
            manager.output_gsd, manager.tile_angle)
     return Path(root) / hashlib.sha256(repr(key).encode()).hexdigest()
 

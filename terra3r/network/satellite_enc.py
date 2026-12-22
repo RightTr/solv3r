@@ -63,8 +63,8 @@ class SatelliteEnc(nn.Module):
 
     @torch.no_grad()
     def features(self, images, ids, slots, memory, context=None):
-        def encode(rgb, origins=None):
-            return self.backbone((rgb - self._mean) / self._std, origins=origins)
+        def encode(rgb):
+            return self.backbone((rgb - self._mean) / self._std)
 
         n = self.tile_size
         h, w = images.shape[-2:]
@@ -77,12 +77,10 @@ class SatelliteEnc(nn.Module):
         cols = windows.size(1)
         indices = torch.as_tensor(slots, device=context.device)
         rc = torch.stack((indices // cols, indices % cols), -1)
-        tile_rc = torch.as_tensor(ids, device=context.device) if len(ids) else rc
-        origins = (tile_rc - 1) * n  # Top-left pixel of each 3×3 window in the fixed grid.
 
         def centres(i):
             r, c = rc[i].unbind(-1)
-            grid = encode(windows[r, c], origins[i]).unflatten(1, (3*side, 3*side))
+            grid = encode(windows[r, c]).unflatten(1, (3*side, 3*side))
             return grid[:, side:2*side, side:2*side].flatten(1, 2).contiguous()
 
         if memory is not None:
@@ -109,20 +107,6 @@ class SatelliteEnc(nn.Module):
         local = position_getter(1, side, side, features.device) + 1
         patches = (origins + local).flatten(0, 1)[None]
         return tokens, torch.cat((patches.new_zeros(1, 1, 2), patches), 1)
-
-    def prior_pe(self, encoded, prior):
-        """Encode position and the directed local axis in the same grid as DINO."""
-        p, n = self.patch_size, self.tile_size
-        centre = prior[6:8].flip(0)
-        if len(encoded['ids']):
-            cols = ceil(encoded['grid_size'][1] / self.side)
-            offset = centre.new_tensor(encoded['ids'][0]) - centre.new_tensor(divmod(encoded['slots'][0], cols))
-            centre = centre + offset * n
-        # A centred difference samples the PE along the prior yaw in image axes.
-        step = prior[3:5].flip(0) * p
-        points = torch.stack((centre, centre + step, centre - step))
-        location, plus, minus = self.backbone.absolute_pe(points - (p - 1) / 2, p).unbind(0)
-        return (location + (plus - minus) / 2)[None]
 
     def tile_mask(self, encoded, mask):
         h, w = encoded['grid_size']

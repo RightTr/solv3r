@@ -103,7 +103,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_bias=None) -> Tensor:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -121,9 +121,22 @@ class Attention(nn.Module):
 
         q, k = heads(q), heads(k)
         q, k = self.q_norm(q), self.k_norm(k)
-        if self.rope is not None and pos is not None:
-            q, k = self.rope(q, pos, k)
-        out = F.scaled_dot_product_attention(q, k, heads(v), attn_mask=mask)
+        v = heads(v if value_bias is None else v + value_bias.to(v))
+        if context is None and self.rope is not None and self.rope.sparse and pos is not None:
+            # The satellite view pools content without a mosaic coordinate.
+            view = F.scaled_dot_product_attention(q[:, :, :1], k, v, attn_mask=mask)
+            q, k = self.rope(q[:, :, 1:], pos[:, 1:], k[:, :, 1:])
+            valid = mask[..., 1:] if mask is not None else None
+            patches = F.scaled_dot_product_attention(q, k, v[:, :, 1:], attn_mask=valid)
+            out = torch.cat((view, patches), dim=2)
+        else:
+            if self.rope is not None and pos is not None:
+                if context is None:
+                    q, k = self.rope(q, pos, k)
+                else:
+                    # SAH's single query stays at the prior origin.
+                    k = self.rope(k, pos)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.proj(out.transpose(1, 2).reshape(B, -1, C))
 
 

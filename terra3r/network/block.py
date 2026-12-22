@@ -23,10 +23,11 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates=None, pos=None, mask=None, context=None):
+    def forward(self, x, gates=None, pos=None, mask=None, context=None, value_bias=None):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         norm = self.norm1(x)
-        attention = self.attn(norm, pos=pos, mask=mask, context=self.norm1(context) if context is not None else None)
+        attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias,
+                              context=self.norm1(context) if context is not None else None)
         h = self.ls1(attention)
         if gates is None:
             # Cross-View Splatter uses ordinary residual updates, moderated by
@@ -68,7 +69,8 @@ class SatelliteCrossBlock(nn.Module):
     def __init__(self, block):
         super().__init__()
         self.satellite_global = deepcopy(block.global_attn).requires_grad_(True)
-        self.satellite_global.attn.rope = None
+        self.satellite_global.attn.rope = deepcopy(block.frame_attn.attn.rope)
+        self.satellite_global.attn.rope.sparse = True
         self.global_gates = nn.Parameter(block.g_global.detach().clone())
         self.satellite_inj = deepcopy(block.inj).requires_grad_(True)
         self.satellite_cross = deepcopy(block.global_attn).requires_grad_(True)

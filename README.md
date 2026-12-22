@@ -47,10 +47,11 @@ The default run uses 80,000 optimizer steps. Each sample contains one
 eight-frame UAV window and one satellite mosaic. Every call sees all views
 and active tiles. Only the final state is decoded and supervised using UAV
 geometry, camera XY, point XYZ, relative satellite height, and cross-view patch matching.
+The tile alignment weights are 1.0 for camera XY and 1.0 for point XYZ.
 
 The default tile run writes to `experiments/terra3r_tiles_matching`. The matching
-head adds a linear residual to each normalized frozen DINO
-descriptor, then normalizes the result. Both branches start with zero residuals.
+head adds a learned residual with L2 norm bounded by 0.5 to each normalized
+frozen DINO descriptor, then normalizes the result. Both branches start with zero residuals.
 The GT projection at the exact UAV patch centre selects one satellite cell.
 At least half the pixels must be valid, all four centre pixels must be valid,
 and the depth standard deviation must be at most 25% of the mean.
@@ -134,18 +135,25 @@ up vector, which its predicted camera-to-world rotation maps into the common
 reconstruction frame before averaging and normalization. GSD converts pixels
 to metres outside the decoder.
 
-In tile mode DINO uses a single 2D sinusoidal encoding of fixed-grid pixel
-coordinates averaged per patch, replacing its local spatial position table.
-Satellite global attention, height decoding and SAH use no further PE.
-SAH and height decoding share a skip connection from the original DINO centre
-patches to the final solver patches. Matching uses the same DINO anchors separately.
-SAH conditions its shared view on the same fixed-grid PE at prior XY plus
-a centred difference one patch either side along prior yaw. This changes
-the query only, leaving satellite patches and memory untouched. It predicts XY (256-pixel units) and yaw (radians)
-residuals applied to the prior. Both start at zero. Without a
-prior, the reference is the mosaic centre with yaw zero. The height decoder
-keeps its mosaic coordinates. Start from the Solv3R base weights when
-switching from an older head with a different feature width.
+The frozen DINO encoder interpolates its pretrained position table over
+each 3×3 neighbourhood. Each tile always uses the centre of that grid.
+Satellite global attention uses sparse 2D RoPE between patches only.
+The shared view pools all valid tokens without position rotation.
+The height decoder adds the frozen DINO centre features to the solver patches
+and uses no additional RoPE.
+
+SAH projects patch offsets in the prior heading frame into attention values.
+With `model.sah_key_rope` enabled, it also rotates normalized keys using
+the same offsets in continuous patch units. The shared view key has zero
+phase. Omitting this setting preserves the value-only baseline.
+One unrotated view query and one MLP predict local XY (256-pixel units)
+and yaw (radians). The decoder rotates the translation back to map axes
+before adding it to the prior. All three residuals start at zero. Without a
+prior, the reference is the mosaic centre with yaw zero. The single output
+head requires fresh training or weights from this architecture.
+
+The absolute-position model from commit `9e03c3c` uses different matching
+and alignment heads. Use that revision to evaluate its checkpoints.
 
 ## Satellite ablation
 
