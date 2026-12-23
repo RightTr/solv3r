@@ -10,9 +10,10 @@ from ..network.cameras import canonicalize_geometry
 class Terra3RLoss(nn.Module):
     def __init__(self, lambda_alignment=1., lambda_height=1., lambda_geometry=1., alignment_weights=None,
                  canonical_options=None, geometry_weights=None, lambda_matching=0.,
-                 matching_queries=128, patch_size=14):
+                 matching_queries=128, patch_size=14, sah_loss_gamma=None):
         super().__init__()
         self.lambda_alignment = lambda_alignment
+        self.sah_loss_gamma = sah_loss_gamma
         self.lambda_geometry = lambda_geometry
         self.lambda_height = lambda_height
         self.lambda_matching = lambda_matching
@@ -24,7 +25,8 @@ class Terra3RLoss(nn.Module):
 
     def forward(self, outputs, targets):
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **self.canonical_options)
-        alignment = satellite_loss(outputs, targets, self.alignment_weights, canonical=canonical)
+        alignment = satellite_loss(outputs, targets, self.alignment_weights, canonical=canonical,
+                                   gamma=self.sah_loss_gamma if self.training else None)
         height = satellite_height_loss(outputs['geo_state']['satellite_height'], targets)
         geometry = relative_geometry_loss(outputs, targets, canonical=canonical,
                                           canonical_options=self.canonical_options, **self.geometry_weights)

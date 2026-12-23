@@ -86,7 +86,7 @@ def _canonical_loss(outputs, gt_points, gt_pose, pred_pose, depth, valid, canoni
         zero = outputs['world_points'].new_zeros(())
         return {**dict.fromkeys(('geo_canonical', 'geo_canonical_point', 'geo_canonical_camera',
                                 'geo_canonical_origin', 'geo_canonical_depth', 'geo_canonical_valid'), zero),
-                'geo_depth_scale_ratio': zero + 1}
+                'geo_depth_scale_ratio': zero + 1, 'geo_gt_scale_m': zero}
     gt_world = torch.einsum('nij,nhwj->nhwi', gt_pose[:, :3, :3], gt_points) + gt_pose[:, None, None, :3, 3]
     gt = canonicalize_geometry(gt_world.masked_fill(~valid[..., None], torch.nan), gt_pose[:, :3, 3], **options)
     pred_rotation, gt_rotation = pred_pose[0, :3, :3], gt_pose[0, :3, :3]
@@ -106,14 +106,31 @@ def _canonical_loss(outputs, gt_points, gt_pose, pred_pose, depth, valid, canoni
     return {'geo_canonical': total, 'geo_canonical_point': point, 'geo_canonical_camera': camera,
             'geo_canonical_origin': origin, 'geo_canonical_depth': depth_loss,
             'geo_depth_scale_ratio': _mean(log_ratio, valid).detach().exp(),
-            'geo_canonical_valid': total.new_tensor(1.)}
+            'geo_canonical_valid': total.new_tensor(1.), 'geo_gt_scale_m': gt['scale']}
+
+
+def _gravity_scale_loss(outputs, targets, first_rotation, gt_scale_m):
+    """Supervise the shared geometry heads once per window, independently of XY and yaw."""
+    # Express map +Z in camera 0, then rotate into the predicted reconstruction frame.
+    up_camera = targets['absolute_poses'][0, 2, :3].float()
+    up_target = first_rotation.detach() @ up_camera
+    chord = (outputs['gravity'].float() - up_target).norm()
+    gravity = F.smooth_l1_loss(chord, chord.new_zeros(()), beta=.02)
+    # The decoder predicts pixels per canonical unit. The canonical GT radius is in metres.
+    log_scale = outputs['log_scale'].float().reshape(())
+    log_target = (gt_scale_m.clamp_min(1e-8) / targets['satellite_gsd']).log()
+    scale = F.smooth_l1_loss(log_scale, log_target, beta=.05) * (gt_scale_m > 0)
+    return {'geo_gravity': gravity, 'geo_scale': scale,
+            'gravity_error_deg': torch.rad2deg(2 * (chord.detach() * .5).clamp_max(1).asin()),
+            'scale_rel_error': (log_scale.detach() - log_target).expm1().abs() * (gt_scale_m > 0)}
 
 
 @torch.autocast(device_type='cuda', enabled=False)
 @torch.autocast(device_type='cpu', enabled=False)
 def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=10., ray_weight=1.,
                            translation_weight=1., rotation_weight=1., normal_weight=.1,
-                           normal_depth_threshold=.05, canonical_weight=1., canonical=None, canonical_options=None):
+                           normal_depth_threshold=.05, canonical_weight=1., canonical=None, canonical_options=None,
+                           gravity_weight=0., scale_weight=0.):
     """Six relative terms plus direct supervision in the shared canonical UAV gauge.
 
     World pointmaps are transformed by each predicted C2W pose before local
@@ -182,6 +199,10 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     total = (point_weight * point + relative_weight * relative + ray_weight * ray +
              translation_weight * translation + rotation_weight * (rotation + quaternion) + normal_weight * normal +
              canonical_weight * canonical_metrics['geo_canonical'])
+    if gravity_weight or scale_weight:
+        direct = _gravity_scale_loss(outputs, targets, pose[0, :3, :3], canonical_metrics['geo_gt_scale_m'])
+        total = total + gravity_weight * direct['geo_gravity'] + scale_weight * direct['geo_scale']
+        canonical_metrics.update(direct)
     return {'geo_total': total, 'geo_point': point, 'geo_relative': relative, 'geo_ray': ray,
             'geo_translation': translation, 'geo_rotation': rotation, 'geo_normal': normal,
             'geo_quaternion': quaternion, 'geo_alignment_scale': scale, **canonical_metrics}

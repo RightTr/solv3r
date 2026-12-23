@@ -130,6 +130,11 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
               'refined_camera_xy_error_m': refined_error_m,
               'camera_trajectory_satellite_xy_rmse_m': float(
                   pixel_delta.square().sum(-1).mean().sqrt() * sample['satellite_gsd'])}
+    if 'sah_history' in pred['geo_state']:
+        projections = torch.stack([project_to_satellite(canonical['cameras'], state)
+                                   for state in pred['geo_state']['sah_history']])
+        errors = (projections[:, mask] - truth[mask]).norm(dim=-1).mean(-1)
+        result['sah_camera_xy_error_m_by_iteration'] = (errors * sample['satellite_gsd']).tolist()
     if 'initial_camera_xy_error_m' in initial_metrics:
         improvement = initial_metrics['initial_camera_xy_error_m'] - refined_error_m
         result.update(alignment_improvement_m=improvement,

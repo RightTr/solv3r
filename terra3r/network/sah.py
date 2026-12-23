@@ -26,14 +26,11 @@ def rotate_xy(xy, yaw, inverse=False):
 
 class SatelliteAlignmentHead(nn.Module):
     """Read translation and rotation residuals in the prior heading frame."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size, key_rope=False):
+    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
         super().__init__()
         self.patch_size = patch_size
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
-        if key_rope:
-            self.final_frame.attn.rope.sparse = True
-        else:
-            self.final_frame.attn.rope = None
+        self.final_frame.attn.rope.sparse = True
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.relative_xy_proj = nn.Linear(2, embed_dim, bias=False)
         nn.init.zeros_(self.relative_xy_proj.weight)
@@ -44,7 +41,7 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, tokens, pos, mask, prior):
+    def forward(self, tokens, pos, mask, prior, *, return_view=False):
         prior = prior.reshape(-1, 8).float()
         origin, direction = prior[:, 6:8], prior[:, 3:5]
         # One-based (row, column) indices to zero-based pixel centres.
@@ -53,7 +50,7 @@ class SatelliteAlignmentHead(nn.Module):
         local = F.pad(local, (0, 0, 1, 0))  # Zero phase and value bias for the shared view.
         value_bias = self.relative_xy_proj(local / 256.)
         # RoPE expects (row, column) in continuous patch units.
-        key_pos = local.flip(-1) / self.patch_size if self.final_frame.attn.rope is not None else None
+        key_pos = local.flip(-1) / self.patch_size
         mask = mask[:, None, None, :] if mask is not None else None
         view = self.final_frame(tokens[:, :1], self.final_gates, mask=mask, context=tokens,
                                 pos=key_pos, value_bias=value_bias)
@@ -61,7 +58,7 @@ class SatelliteAlignmentHead(nn.Module):
         xy = origin + rotate_xy(delta[:, :2] * 256., direction)
         angle = delta[:, 2]
         yaw = rotate_xy(torch.stack((angle.cos(), angle.sin()), -1), direction)
-        return xy, yaw
+        return (xy, yaw, view[:, 0]) if return_view else (xy, yaw)
 
 
 def satellite_axes(phi):

@@ -55,6 +55,11 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
             pixels = project_to_satellite(result['canonical'][key], result['output']['geo_state']['phi'])
             affine = transform[:2].to(target)
             target[frames] = pixels.to(target) @ affine[:, :2].T + affine[:, 2]
+    if runner.graph and records:
+        corrected = first.global_to_pixels(torch.stack(list(runner.trajectory.values()))).to(cameras)
+        n = len(corrected)
+        points[:n] += (corrected - cameras[:n]).to(points)[:, None, None, :]
+        cameras[:n] = corrected
     return cameras, points, records
 
 

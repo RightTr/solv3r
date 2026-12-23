@@ -18,6 +18,7 @@ from .matching import SatelliteMatchingHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
+from ..pose_graph import PoseConfidence
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
@@ -35,7 +36,8 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False, sah_key_rope=False):
+                 head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False, sah_iterations=1,
+                 pose_graph=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -64,8 +66,9 @@ class Terra3RNetwork(nn.Module):
         self.camera_head.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
+        self.sah_iterations = sah_iterations
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
-                                                     self.block.g_frame, patch_size=patch_size, key_rope=sah_key_rope)
+                                                     self.block.g_frame, patch_size=patch_size)
         geometry_dim = 4 * head_dim + 2  # camera and spatial means at two layers, fx/W and fy/H
         self.scale_head = alignment_mlp(geometry_dim, 1, bias=[math.log(256.)])
         self.gravity_head = alignment_mlp(geometry_dim, 3, bias=[0., 0., -1.])
@@ -73,6 +76,7 @@ class Terra3RNetwork(nn.Module):
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
         self.matching_head = SatelliteMatchingHead(embed_dim) if matching_head else None
+        self.confidence = PoseConfidence(head_dim, embed_dim) if pose_graph else None
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -126,16 +130,26 @@ class Terra3RNetwork(nn.Module):
         return z, output
 
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, cache_depth=False):
-        """Decode one solved window. Only the final satellite readout sees the prior."""
+        """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
         h, w = (n * self.patch_size for n in encoded['grid_size'])
         if prior is None:
             prior = [0., 0., -1., 1., 0., math.log(256.), (w - 1) / 2, (h - 1) / 2]
         prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
         output = self.decode(z, *image_hw, pos, cache_depth=cache_depth)
-        xy, yaw = self.alignment_head(sat, coords, mask, prior)
-        phi = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
+        phi = prior
+        history = []
+        for step in range(self.sah_iterations):
+            # Recompute earlier readouts on backward to bound activation memory.
+            xy, yaw, view = recompute(self.training and step + 1 < self.sah_iterations,
+                                      self.alignment_head, sat, coords, mask, phi, return_view=True)
+            phi = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
+            history.append(phi)
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         output['geo_state'] = dict(phi=phi, alignment_init=prior, satellite_height=height[0])
+        if self.confidence is not None:
+            output['geo_state'].update(self.confidence(output.pop('camera_tokens'), view))
+        if len(history) > 1:
+            output['geo_state']['sah_history'] = torch.stack(history)
         return output
 
     def decode_satellite_height(self, satellite, satellite_pos, encoded, mask=None):
@@ -235,9 +249,11 @@ class Terra3RNetwork(nn.Module):
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
-        pose_enc = self.camera_head(cat(cam_tokens))
+        camera_tokens = cat(cam_tokens)
+        pose_enc = self.camera_head(camera_tokens)
         gravity, log_scale = self.decode_geometry(cat(geometry), pose_enc)
         return {
+            **({'camera_tokens': camera_tokens} if self.confidence is not None else {}),
             "gravity": gravity, "log_scale": log_scale,
             "world_points": world_points,
             "world_points_conf": conf,

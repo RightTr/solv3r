@@ -107,6 +107,18 @@ class TerraDataset(Dataset):
         if training:
             index, epoch = index[:2], index[2]
         sample = self.dataset[index]
+        sample_index = index[0] if isinstance(index, tuple) else index
+        sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
+                       else self.crop_seed + epoch * len(self) + int(sample_index))
+        manager, crop, noisy_prior = self.initial_crop(sample, sample_seed)
+        if crop is None:
+            if training:
+                return None
+            raise RuntimeError('Noisy-prior crop initialization failed')
+        self.supervise_crop(sample, manager, crop, noisy_prior, full_map=full_map)
+        return sample, manager, noisy_prior
+
+    def initial_crop(self, sample, sample_seed):
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
         h, w = sample['satellite_dop_size_hw'].tolist()
         # DOP bounds describe pixel edges; integer coordinates are centres.
@@ -123,9 +135,6 @@ class TerraDataset(Dataset):
         roll, pitch = roll_pitch_from_up(pose[2, :3])
         prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
                                  max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
-        sample_index = index[0] if isinstance(index, tuple) else index
-        sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
-                       else self.crop_seed + epoch * len(self) + int(sample_index))
         # Sample independently of pose noise, reproducibly per window.
         if self.tile_expand_prob:
             rng = Random(sample_seed)
@@ -137,10 +146,11 @@ class TerraDataset(Dataset):
             agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
             initial_padding_m=self.initial_padding_m)
         crop, noisy_prior = initializer.initialize(prior, self.dataset.image_size)
-        if crop is None:
-            if training:
-                return None
-            raise RuntimeError('Noisy-prior crop initialization failed')
+        return manager, crop, noisy_prior
+
+    @staticmethod
+    def supervise_crop(sample, manager, crop, noisy_prior, *, full_map=False):
+        pose = sample['absolute_poses'][0]
         sample.update(crop_sample(sample['rgb'], crop, noisy_prior, manager.patch_size))
         # Empty slots contain no valid patches. Check the active tiles in the CPU worker.
         count = len(crop.tile_ids) * (manager.tile_size // manager.patch_size) ** 2
@@ -160,6 +170,7 @@ class TerraDataset(Dataset):
         sample.update(satellite_height_gt=height.float(), satellite_height_mask=mask)
         if full_map:
             # Shared evaluation support for trajectories that leave the first crop.
+            xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
             def inside(xy):
                 x, y = xy.unbind(-1)
                 return (x >= xmin) & (x < xmax) & (y > ymin) & (y <= ymax)
@@ -168,4 +179,3 @@ class TerraDataset(Dataset):
         else:
             sample['camera_mask'] = crop.valid_pixels(camera_pixels)
             sample['satellite_point_mask'] = point_mask
-        return sample, manager, noisy_prior

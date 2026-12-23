@@ -86,6 +86,57 @@ UAV solver, trainable geometry heads and satellite supervision. The log
 records the sampled call counts and perturbation for each logged window.
 Satellite inputs always use tiles. The default tile size is 252 pixels.
 
+### Streaming fine-tuning
+
+Set `train.stream_windows` to 5, use `--backprop-mode full`, and keep batch
+size 1 and 8 views per window. Each 32-frame clip starts with one noisy
+prior. Four updates inherit the predicted pose, footprint, two UAV residuals
+and satellite memory. Each window takes one optimizer step. State is detached
+between steps, and the history projection receives gradients on reuse.
+The regular geometry, matching, height and alignment losses still apply.
+
+Set `validation.stream_val_windows` to a mapping such as
+`{"default": 10, "industrial9": 50}`. Each scene uses the first validation
+sequence and a fixed initial prior. The files in `stream_val/` record global
+XY without post-alignment, overlap revisions and displacement RMSE at window
+boundaries. The best streaming checkpoint minimizes the mean of per-scene
+XY errors across complete runs. `train.lr_factor` scales the cosine schedule.
+For a timed single-GPU run, `train.stop_at` accepts an ISO 8601 timestamp
+with a UTC offset. Remove the deadline before resuming on a later day.
+
+### Confidence-weighted XY pose graph
+
+Run the single-SAH graph experiment from a trained streaming checkpoint with
+
+```bash
+GPUS=1 TERRA_CONFIG=train/config/pose_graph.json bash train/run.sh --checkpoint /path/to/streaming.pt
+```
+
+The config points to the local 36k checkpoint by default. Use `--resume`
+for a saved graph run with the same optimizer groups. One graph step uses
+five overlapping windows (32 frames). With `train.confidence_only` enabled,
+only the two precision heads train. Set it to false for a new joint run
+initialized with `--checkpoint` to include the regular window losses and
+backpropagate the graph loss into geometry and alignment. Recurrent features
+and crop selection remain detached in both modes.
+
+Camera token pairs predict seven displacement precisions per window.
+The final SAH view predicts the precision of the first camera's map XY.
+Both heads use inverse variance per axis in 1/m², initially corresponding
+to standard deviations of 0.1 m and 0.8 m. Each new window finalizes the
+previous six cameras. The shared edge comes from the newer window.
+The final eight positions are available at the end of the sequence.
+The training objective combines position and displacement Smooth L1 errors
+with Gaussian negative log likelihoods for the raw observations. GT is
+used to construct training targets and evaluate trajectories only.
+
+Streaming validation logs raw and optimized XY and seam errors together.
+For graph checkpoints, `windows.jsonl` stores raw `camera_xy_m`, the two
+precisions and revised `graph_xy_m` indexed by `graph_frame_ids`. The CSV
+and each point cloud include the final per-frame XY correction. The original
+network prediction still selects the next crop. Rotation and height are
+unchanged by the graph.
+
 For multi-GPU tile training, each rank groups four prefetched batches and
 sorts them by total active tile count. All ranks apply the same random
 permutation so small windows tend to run together, as do large ones. This
@@ -135,6 +186,17 @@ up vector, which its predicted camera-to-world rotation maps into the common
 reconstruction frame before averaging and normalization. GSD converts pixels
 to metres outside the decoder.
 
+Direct supervision for the two shared heads uses `gravity_weight` and
+`scale_weight` in `loss.geometry_weights`. The four-pass tile config and
+the streaming fine-tune use 0.5 for each. Omitted weights default to zero.
+All four SAH passes share a single gravity and scale estimate. The gravity target
+is map +Z expressed in camera 0 and rotated into the reconstruction frame
+with the detached predicted camera rotation. The scale target is the log
+of the GT canonical first-camera radius in metres divided by map GSD.
+Smooth L1 penalizes the unit-vector distance and log-scale residual once
+per window, with beta 0.02 and 0.05 respectively. Logs report
+`gravity_error_deg` and `scale_rel_error` (a fraction).
+
 The frozen DINO encoder interpolates its pretrained position table over
 each 3×3 neighbourhood. Each tile always uses the centre of that grid.
 Satellite global attention uses sparse 2D RoPE between patches only.
@@ -142,15 +204,25 @@ The shared view pools all valid tokens without position rotation.
 The height decoder adds the frozen DINO centre features to the solver patches
 and uses no additional RoPE.
 
-SAH projects patch offsets in the prior heading frame into attention values.
-With `model.sah_key_rope` enabled, it also rotates normalized keys using
-the same offsets in continuous patch units. The shared view key has zero
-phase. Omitting this setting preserves the value-only baseline.
+SAH uses continuous patch offsets in the prior heading frame. It rotates
+normalized keys with RoPE in patch units and adds a linear projection of
+the offsets divided by 256 pixels to the values. The shared view key has
+zero phase.
 One unrotated view query and one MLP predict local XY (256-pixel units)
 and yaw (radians). The decoder rotates the translation back to map axes
 before adding it to the prior. All three residuals start at zero. Without a
 prior, the reference is the mosaic centre with yaw zero. The single output
 head requires fresh training or weights from this architecture.
+
+The tile experiment sets `model.sah_iterations` to 4.
+Each pass uses the same head and solved tokens, recomputing both position
+encodings from the updated XY and yaw. Training averages camera XY and point
+XYZ losses across all four passes with normalized weights proportional to
+`[gamma³, gamma², gamma, 1]`, where `loss.sah_loss_gamma` is 0.8. Omitting
+the setting keeps final-pass supervision. Geometry, height and matching are
+computed once. Validation scores the final estimate and logs mean camera XY
+error after each pass in `sah_camera_xy_error_m_by_iteration`. Checkpoints
+without an iteration count retain one pass.
 
 The absolute-position model from commit `9e03c3c` uses different matching
 and alignment heads. Use that revision to evaluate its checkpoints.

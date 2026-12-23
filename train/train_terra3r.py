@@ -4,6 +4,7 @@ import math
 import os
 import random
 import time
+from datetime import datetime
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -55,24 +56,29 @@ def make_loaders(args, start, rank, world_size):
     options = dict(num_workers=args.num_workers, pin_memory=True)
     if args.num_workers:
         options.update(prefetch_factor=1, multiprocessing_context='spawn')
-    train = TerraDataset(split['train'], stride=args.stride,
-                         tile_expand_prob=getattr(args, 'tile_expand_prob', 0.), **data)
-    sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
-    batches = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
-                                      args.frames, args.seed + rank)
-    loader = DataLoader(train, batch_sampler=batches, collate_fn=window_batch,
-                        persistent_workers=args.num_workers > 0, **options)
-    window = args.tile_balance_window if world_size > 1 else 1
+    if getattr(args, 'stream_windows', 0):
+        from .streaming import stream_batches
+        windows = stream_batches(args, split['train'], start, options)
+    else:
+        train = TerraDataset(split['train'], stride=args.stride,
+                             tile_expand_prob=getattr(args, 'tile_expand_prob', 0.), **data)
+        sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
+        batches = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
+                                          args.frames, args.seed + rank)
+        loader = DataLoader(train, batch_sampler=batches, collate_fn=window_batch,
+                            persistent_workers=args.num_workers > 0, **options)
+        window = args.tile_balance_window if world_size > 1 else 1
+        windows = training_batches(loader, sampler, start, args.seed, max(1, window))
     val_loader = None
     if getattr(args, 'satellite_ablation', False) and len({Path(p).parent.name for p in split['val']}) < 2:
         raise ValueError('Wrong-satellite validation requires at least two validation scenes')
-    if rank == 0:
+    if rank == 0 and not args.confidence_only:
         val = TerraDataset(split['val'], stride=args.val_stride, **data)
         if args.val_max_windows is not None:
             count = min(len(val), args.val_max_windows)
             val = Subset(val, torch.linspace(0, len(val) - 1, steps=count).round().long().tolist())
         val_loader = DataLoader(val, batch_size=None, **options)
-    return training_batches(loader, sampler, start, args.seed, max(1, window)), val_loader
+    return windows, val_loader
 
 
 def module_grad_norm(*modules):
@@ -96,10 +102,15 @@ def training_metrics(pred, losses, samples, args, optimizer, events):
     sample = samples[-1]
     times = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
     rates = {group['name']: group['lr'] for group in optimizer.param_groups}
-    return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
-            **alignment_metrics(pred, sample, args.canonical_options), **se3_xy_trajectory_error(pred, sample),
+    if 'clip' in sample:
+        metrics = dict(frames=6 * sample['stream'].index + 2)
+    else:
+        metrics = dict(frames=len(sample['frame_ids']), **geometry_metrics(pred, sample),
+                       **alignment_metrics(pred, sample, args.canonical_options),
+                       **se3_xy_trajectory_error(pred, sample))
+    return {**{k: float(v) for k, v in losses.items()}, **metrics,
             'forward_time_ms': times[0], 'backward_time_ms': times[1], 'optimizer_time_ms': times[2],
-            'frames': len(sample['frame_ids']), 'batch_size_per_gpu': len(samples),
+            'batch_size_per_gpu': len(samples),
             'learning_rates': rates, 'lr': optimizer.param_groups[0]['lr']}
 
 
@@ -112,12 +123,16 @@ def main(default_config=None):
     torch.cuda.set_device(device)
     dist.init_process_group(backend='nccl')
     rank, world_size = dist.get_rank(), dist.get_world_size()
+    streaming = bool(getattr(args, 'stream_windows', 0))
+    deadline = datetime.fromisoformat(args.stop_at).timestamp() if getattr(args, 'stop_at', None) else None
+    if deadline and world_size != 1:
+        raise ValueError('Wall-clock stop requires single-GPU training')
     random.seed(args.seed + rank)
     torch.manual_seed(args.seed + rank)
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
-                        trainable='frozen_solver_trainable_satellite_and_geometry_heads')
+                        trainable='confidence_only' if args.confidence_only else 'frozen_solver_trainable_satellite_and_geometry_heads')
         (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
 
     def write_log(record):
@@ -125,8 +140,9 @@ def main(default_config=None):
             handle.write(json.dumps(record) + '\n')
 
     model = Terra3RNetwork(**args.model)
-    load_base(model, args.checkpoint)
-    configure_trainable(model)
+    if not args.resume:
+        load_base(model, args.checkpoint)
+    configure_trainable(model, args.confidence_only)
     model.to(device).train()
     keep_frozen_eval(model)
     criterion = Terra3RLoss(**config['loss'], canonical_options=args.canonical_options,
@@ -135,12 +151,15 @@ def main(default_config=None):
 
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
-        return warmup * .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
+        return getattr(args, 'lr_factor', 1.) * warmup * .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     start, best_score = 0, float('inf')
     if args.resume:
         start, best_score = load_training_state(args.resume, model, criterion, optimizer, scheduler, args, rank)
+        if streaming:
+            for group, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
+                group['lr'] = base_lr * schedule(start)
         # A new output directory tracks its own best score when the objective changes.
         if Path(args.resume).resolve().parent != output.resolve():
             best_score = float('inf')
@@ -151,11 +170,21 @@ def main(default_config=None):
         train = DistributedDataParallel(module, device_ids=[device.index], broadcast_buffers=False,
                                         gradient_as_bucket_view=True, find_unused_parameters=True)
     windows, val_loader = make_loaders(args, start, rank, world_size)
+    if streaming:
+        from .streaming import validate_stream
+        if rank == 0 and not (output / 'stream_val' / f'step_{start:06d}.json').exists():
+            model.eval()
+            validate_stream(model, args, start, output, write_log)
+            model.train()
+            keep_frozen_eval(model)
+        dist.barrier()
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps, desc='Terra3R', disable=rank != 0)
-    last_time, last_step = time.monotonic(), start
+    last_time = time.monotonic()
+    processed = 0
     for step in progress:
         number = step + 1
-        validate = number % args.validate_every == 0 or number == args.steps
+        stopping = deadline is not None and time.time() >= deadline
+        validate = number % args.validate_every == 0 or number == args.steps or stopping
         log_step = number % args.log_every == 0 or validate
         measure = rank == 0 and log_step
         if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
@@ -170,11 +199,19 @@ def main(default_config=None):
             events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
             pred, losses = train(samples, step)
+        processed += module.rollout_info.get('clip_windows', len(samples))
         if measure:
             events[1].record()
         losses['total'].backward()
         if measure:
             events[2].record()
+            module.rollout_info.update(gravity_grad_norm=float(module_grad_norm(model.gravity_head)),
+                                       scale_grad_norm=float(module_grad_norm(model.scale_head)))
+            if streaming:
+                module.rollout_info['history_grad_norm'] = float(module_grad_norm(model.satellite_encoder.history_proj))
+            if model.confidence is not None:
+                module.rollout_info.update(uav_conf_grad_norm=float(module_grad_norm(model.confidence.uav)),
+                                           sat_conf_grad_norm=float(module_grad_norm(model.confidence.satellite)))
             cross_norm = module_grad_norm(model.refiner.uav_cross, model.refiner.satellite_cross)
             height_norm = module_grad_norm(model.satellite_height_head)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
@@ -188,8 +225,8 @@ def main(default_config=None):
         if measure:
             events[3].synchronize()
             now = time.monotonic()
-            speed = (number - last_step) * world_size * len(samples) / (now - last_time)
-            last_time, last_step = now, number
+            speed = processed * world_size / (now - last_time)
+            last_time, processed = now, 0
             metrics = training_metrics(pred, losses, samples, args, optimizer, events)
             write_log(dict(split='train', step=number, windows_per_second=speed, data_time_ms=data_ms,
                            solver_calls=module.rollout_info['train_solver_calls'], grad_norm=float(grad_norm),
@@ -208,13 +245,20 @@ def main(default_config=None):
             save = partial(save_state, output, model, criterion, optimizer, scheduler, number, args, rank_rng)
             save(best_score=best_score)
             model.eval()
-            score = run_validation(model, criterion, val_loader, args, number, output, write_log)
+            criterion.eval()
+            if val_loader is not None:
+                score = run_validation(model, criterion, val_loader, args, number, output, write_log)
+            if streaming:
+                score = validate_stream(model, args, number, output, write_log)
+            criterion.train()
             model.train()
             keep_frozen_eval(model)
             if score is not None and math.isfinite(score) and score < best_score:
                 best_score = score
                 save(best_score=score, best=True)
         dist.barrier()
+        if stopping or (deadline is not None and time.time() >= deadline):
+            break
         last_time = time.monotonic()
     dist.destroy_process_group()
 

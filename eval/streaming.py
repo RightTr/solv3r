@@ -18,6 +18,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
+from terra3r.pose_graph import XYGraph
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.sah import project_to_satellite, satellite_axes
@@ -27,6 +28,8 @@ from train.terra3r_utils import predict
 
 
 def load_inference_model(weights, config):
+    config = dict(config)
+    config.pop('sah_key_rope', None)  # Retired flag in saved checkpoint metadata.
     model = Terra3RNetwork(**config)
     state = dict(weights)
     if 'refiner.satellite_gates' in state:
@@ -88,6 +91,13 @@ def predicted_prior(output, crop, index, previous, canonical_options=None):
     return replace(previous, xy=xy[index].clone(), heading=heading, roll=roll, pitch=pitch, agl=agl), xy, canonical
 
 
+def next_window_state(output, crop, prior, options):
+    """Propagate the two overlap frames in world coordinates."""
+    next_prior, xy, canonical = predicted_prior(output, crop, 6, prior, options)
+    pixels = project_to_satellite(canonical['points'][-2:], output['geo_state']['phi'])
+    return next_prior, crop.pixels_to_global(pixels), xy, canonical
+
+
 class Terra3rStreaming:
     """Carry overlapping UAV states and fixed-grid satellite states across windows."""
 
@@ -103,7 +113,10 @@ class Terra3rStreaming:
         self.options = canonical_options or {}
         self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
         self.infer = infer or partial(predict, overlap=2)
-        self.trajectory = {}
+        self.graph = XYGraph() if getattr(model, 'confidence', None) is not None else None
+        self.pending_ids = []
+        self.raw_trajectory = {}
+        self.trajectory = {} if self.graph else self.raw_trajectory
         self.windows = 0
 
     @torch.inference_mode()
@@ -122,13 +135,11 @@ class Terra3rStreaming:
         reused = [key for key in candidate.tile_ids if key in self.tile_memory.hidden]
         calls = self.calls if self.windows else self.bootstrap_calls
         output = self.infer(self.model, sample, calls)
-        next_prior, xy, canonical = predicted_prior(output, candidate, 6, prior, self.options)
-        pixels = project_to_satellite(canonical['points'][-2:], output['geo_state']['phi'])
-        self.footprint = candidate.pixels_to_global(pixels)
+        next_prior, self.footprint, xy, canonical = next_window_state(output, candidate, prior, self.options)
         self.overlap_offset = output.get('overlap_offset')
-        errors = [(xy[i] - self.trajectory[frame]).norm().item()
-                  for i, frame in enumerate(frame_ids) if frame in self.trajectory]
-        self.trajectory.update((frame, position.clone()) for frame, position in zip(frame_ids, xy))
+        errors = [(xy[i] - self.raw_trajectory[frame]).norm().item()
+                  for i, frame in enumerate(frame_ids) if frame in self.raw_trajectory]
+        self.raw_trajectory.update(zip(frame_ids, xy, strict=True))
         self.prior = next_prior
         self.overlap_ids = frame_ids[-2:]
         self.next_frame = frame_ids[6]
@@ -146,6 +157,17 @@ class Terra3rStreaming:
                   'next_prior': {'frame_id': self.next_frame, 'xy': next_prior.xy.tolist(),
                                  'heading_rad': next_prior.heading, 'agl_m': next_prior.agl,
                                  'roll_rad': next_prior.roll, 'pitch_rad': next_prior.pitch}}
+        if self.graph:
+            state = output['geo_state']
+            motion = state['uav_precision'].to(xy)
+            anchor = state['satellite_precision'].to(xy)
+            prefix, tail = self.graph.push(xy, motion, anchor)
+            ids = self.pending_ids + frame_ids
+            updated = torch.cat((prefix, tail))
+            self.trajectory.update(zip(ids, updated, strict=True))
+            self.pending_ids = frame_ids[:-2]
+            record.update(graph_frame_ids=ids, graph_xy_m=updated.tolist(),
+                          uav_precision=motion.tolist(), satellite_precision=anchor.item())
         record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                       encoded_tiles=self.tile_memory.encoded_last,
                       cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
@@ -166,7 +188,8 @@ def window_tracks(records):
     """Reconstruct each trajectory as it appeared after updating the overlap."""
     positions = {}
     for record in records:
-        positions.update(zip(record['frame_ids'], record['camera_xy_m'], strict=True))
+        positions.update(zip(record.get('graph_frame_ids', record['frame_ids']),
+                             record.get('graph_xy_m', record['camera_xy_m']), strict=True))
         yield np.asarray(list(positions.values()))
 
 
@@ -238,6 +261,7 @@ def main():
                     tile_history=not args.no_tile_history,
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
                     calls=args.calls, canonical_options=config.get('canonical_options', {}))
+        pending = {}
         with (out / 'windows.jsonl').open('w') as log:
             for ids in indices:
                 images = load_images([paths[i] for i in ids], tuple(args.image_size)).to(args.device)
@@ -250,9 +274,17 @@ def main():
                 z = (canonical['points'] * gravity).sum(-1).cpu().double() * float(phi[5].exp()) * crop.gsd
                 # Z is relative to this window's first predicted camera, not absolute altitude.
                 for i, frame in enumerate(ids):
+                    pending[frame] = (xy[i], z[i], images[i].permute(1, 2, 0).cpu(), runner.windows - 1)
+                # Write each cloud once its camera is final, including the last eight at EOF.
+                cutoff = ids[0] if runner.graph else ids[6]
+                for frame in list(pending):
+                    if frame >= cutoff and ids != indices[-1]:
+                        continue
+                    cloud, height, rgb, window = pending.pop(frame)
+                    shift = runner.trajectory[frame] - runner.raw_trajectory[frame]
                     np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
-                        xy_m=xy[i].numpy(), z_relative_m=z[i].numpy(),
-                        rgb=images[i].permute(1, 2, 0).cpu().numpy(), window=result['record']['window'])
+                        xy_m=(cloud + shift).numpy(), z_relative_m=height.numpy(),
+                        rgb=rgb.numpy(), window=window)
                 print(f"chunk {runner.windows}: frames {ids[0]}–{ids[-1]}, crop={crop.crop_id}")
         with (out / 'trajectory.csv').open('w', newline='') as handle:
             writer = csv.writer(handle); writer.writerow(['frame_id', 'image', 'x_m', 'y_m'])

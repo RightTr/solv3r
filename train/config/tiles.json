@@ -1,6 +1,7 @@
 {
   "model": {
     "matching_head": true,
+    "sah_iterations": 4,
     "tile_size": 252,
     "decode_chunk_size": 4
   },
@@ -73,6 +74,7 @@
     "matching_queries": 128,
     "lambda_geometry": 1.0,
     "lambda_alignment": 1.0,
+    "sah_loss_gamma": 0.8,
     "lambda_height": 1.0,
     "alignment_weights": {
       "point_3d": 1.0,
@@ -86,6 +88,8 @@
       "rotation_weight": 1.0,
       "normal_weight": 0.1,
       "canonical_weight": 1.0,
+      "gravity_weight": 0.5,
+      "scale_weight": 0.5,
       "normal_depth_threshold": 0.05
     }
   },

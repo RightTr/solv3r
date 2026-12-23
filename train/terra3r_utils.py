@@ -11,7 +11,12 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
+from torch.utils.checkpoint import checkpoint
+
+from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
+from terra3r.network.sah import project_to_satellite
+from terra3r.pose_graph import graph_loss
 
 # Main-stage rollout from Solv3R, Appendix A. The tile curriculum warms up the new heads first.
 SOLV3R_STAGE = dict(start=0, pre_calls=[16, 40], grad_calls=8, perturb_prob=.15)
@@ -54,6 +59,15 @@ def keep_frozen_eval(model):
 
 
 def load_base(model, path):
+    if Path(path).suffix == '.pt':
+        saved = torch.load(path, map_location='cpu', weights_only=False)
+        if saved.get('sah_parameterization') != 'pixel_v1':
+            raise ValueError('Expected a Terra3R pixel_v1 checkpoint')
+        state = saved['model']
+        if model.confidence is not None and not any(k.startswith('confidence.') for k in state):
+            state.update(model.confidence.state_dict(prefix='confidence.'))
+        model.load_state_dict(state, strict=True)
+        return
     state = {key.removeprefix('net.'): value
              for key, value in remap_checkpoint(load_file(str(path))).items()}
     expected = {key for key in model.state_dict() if key.startswith(
@@ -183,11 +197,19 @@ class TrainingStep(torch.nn.Module):
         uav = uav_inputs(model, sample)
         x0, pos, h, w = uav
         encoded, mask = satellite_inputs(model, sample)
-        if sample.get('all_tiles_valid'):
+        stream = sample.get('stream')
+        if stream is None and sample.get('all_tiles_valid'):
             mask = None
         base, coords = model.satellite_tokens(encoded)
 
         z, sat = x0, base
+        if stream is not None:
+            sat = model.satellite_encoder.restore(encoded, base)
+            if stream.offset is not None:
+                z = x0.clone()
+                z[:2] += stream.offset
+            self.rollout_info.update(stream_window=stream.index,
+                                     inherited_tiles=sum(k in stream.memory.hidden for k in encoded['ids']))
         if pre:
             with torch.no_grad():
                 z, sat = model.solve_iterations(x0, pos, base, coords, mask, calls=pre)
@@ -198,15 +220,30 @@ class TrainingStep(torch.nn.Module):
         if prob and random.random() < prob:
             z, sat = self._perturb(z, x0, sat, base, mask, pre)
 
-        side = model.satellite_encoder.side
+        joint = model.confidence is not None and not self.args.confidence_only
         cache = None
-        if model.training and torch.is_grad_enabled():
+        if model.training and torch.is_grad_enabled() and not self.args.confidence_only:
             state_bytes = (x0.numel() + base.numel()) * 4
             target = self.target_gib - self.margin_gib if self.target_gib else None
-            cache = ActivationCache(x0.device, state_bytes, grad, self.cache_gib, target)
-        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=grad,
-                                        initial_z=z, satellite0=base, cache=cache)
-        keep_depth = cache is not None and cache.keep_depth(len(z) * h * w)
+            cache = ActivationCache(x0.device, state_bytes, grad, 0 if joint else self.cache_gib, target)
+
+        def solve(initial, satellite):
+            # Recompute only tensor operations. Advance history and crops once, outside checkpoint.
+            latent, tiles = model.solve_iterations(x0, pos, satellite, coords, mask, calls=grad,
+                                                   initial_z=initial, satellite0=base, cache=cache)
+            if self.args.confidence_only:
+                pred = model.decode_aligned(latent, pos, tiles, coords, encoded, mask,
+                                            sample['alignment_init'], (h, w))
+                return latent, tiles, pred, {}, False
+            keep = cache is not None and cache.keep_depth(len(latent) * h * w)
+            pred = decode_supervised(model, sample, uav, encoded, mask, coords, latent, tiles, cache_depth=keep)
+            return latent, tiles, pred, self.criterion(pred, sample), keep
+
+        if joint:
+            z, sat, pred, losses, keep_depth = checkpoint(solve, z, sat, use_reentrant=False)
+        else:
+            z, sat, pred, losses, keep_depth = solve(z, sat)
+        side = model.satellite_encoder.side
         if cache is not None:
             rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
             self.rollout_info.update(solver_cache_gib=round(cache.budget / 2**30, 3), cached_calls=cache.cached,
@@ -214,11 +251,43 @@ class TrainingStep(torch.nn.Module):
                                      checkpointed_calls=grad - cache.cached,
                                      depth_cached=keep_depth, active_tiles=len(encoded['slots']),
                                      mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
-        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, cache_depth=keep_depth)
-        return pred, self.criterion(pred, sample)
+        if stream is not None:
+            model.satellite_encoder.remember(encoded, sat, mask)
+            stream.advance(pred, z, x0, self.rollout_info)
+        return pred, losses
+
+    def _graph_clip(self, batch, schedule):
+        args, stream = self.args, batch['stream']
+        device = next(self.model.parameters()).device
+        origin = stream.crop.pixel_to_global[:2, 2].to(device)
+        observations, rows = [], []
+        for (sample,) in stream.windows(batch['clip'], args.confidence_only):
+            sample = move(sample, device)
+            pred, row = self._window(sample, *schedule)
+            rows.append(row)
+            state = pred['geo_state']
+            with torch.autocast(device_type=device.type, enabled=False):
+                canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **args.canonical_options)
+                pixels = project_to_satellite(canonical['cameras'], state['phi'])
+                # Subtract the common map origin before rounding large eastings to float32.
+                affine = sample['satellite_crop'].pixel_to_global[:2].to(device)
+                xy = pixels @ affine[:, :2].float().T + (affine[:, 2] - origin).float()
+                gt = (sample['absolute_poses'][:, :2, 3].double() - origin).float()
+                observations.append((xy, gt, state['uav_precision'], state['satellite_precision']))
+            del canonical, pred, sample
+        self.rollout_info['clip_windows'] = len(rows)
+        losses = {k: torch.stack([r[k] for r in rows]).mean() for k in rows[0]}
+        with torch.autocast(device_type=device.type, enabled=False):
+            losses.update(graph_loss(*(torch.stack(column) for column in zip(*observations))))
+            losses['total'] = (losses.get('total', 0.) + args.graph_xy_weight * losses['graph_xy']
+                               + args.graph_step_weight * losses['graph_step']
+                               + args.confidence_weight * (losses['uav_nll'] + losses['satellite_nll']))
+        return {}, losses
 
     def forward(self, samples, step):
         schedule = self._schedule(step)
+        if self.model.confidence is not None:
+            return self._graph_clip(samples[0], schedule)
         if len(samples) == 1:
             return self._window(samples[0], *schedule)
         # Keep windows independent so smaller maps never pay for padding to the largest one.
@@ -298,9 +367,13 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
     return int(state['step']), state.get('best_score', float('inf'))
 
 
-def configure_trainable(model):
+def configure_trainable(model, confidence_only=False):
     """Freeze the encoder/solver; train satellite modules and geometry heads."""
     model.requires_grad_(False)
+    if model.confidence is not None:
+        model.confidence.requires_grad_(True)
+        if confidence_only:
+            return
     for module in (model.satellite_encoder.output_projection, model.satellite_encoder.view_token,
                    model.refiner, model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
                    model.ray_head, model.depth_head, model.camera_head):
@@ -335,6 +408,7 @@ def make_args(default_config=None):
     parser.add_argument('--backprop-mode', choices=('full', 'rdd', 'curriculum', 'solv3r'), default=default_mode,
                         help='Tiled training uses the configured curriculum or the Solv3R main-stage rollout.')
     parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25)
+    parser.set_defaults(confidence_only=False, graph_xy_weight=.1, graph_step_weight=1., confidence_weight=.01)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
@@ -350,6 +424,11 @@ def make_args(default_config=None):
             parser.error('The curriculum requires train.rollout_stages')
     else:
         args.rollout_stages = None
+    if args.model.get('pose_graph'):
+        if getattr(args, 'stream_windows', 0) < 2:
+            parser.error('Pose graph training requires at least two streaming windows')
+    elif args.confidence_only:
+        parser.error('confidence_only requires model.pose_graph')
     args.rdd = config.get('rdd')
     if args.backprop_mode == 'rdd' and args.rdd is None:
         parser.error('--backprop-mode rdd requires an rdd configuration')
@@ -375,6 +454,8 @@ def build_optimizer(model, criterion, args):
     groups.append(group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates))
     if model.matching_head is not None:
         groups.append(group('matching_head', args.qkv_lr, model.matching_head))
+    if model.confidence is not None:
+        groups.append(group('confidence', args.alignment_lr, model.confidence))
     optimizer = torch.optim.AdamW([g for g in groups if g['params']], weight_decay=args.weight_decay,
                                   fused=params[0].is_cuda)
     return optimizer, params
