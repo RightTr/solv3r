@@ -130,7 +130,7 @@ class Terra3RNetwork(nn.Module):
         return z, output
 
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, cache_depth=False,
-                       predict_confidence=True):
+                       detach_confidence_inputs=False):
         """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
         h, w = (n * self.patch_size for n in encoded['grid_size'])
         if prior is None:
@@ -153,8 +153,9 @@ class Terra3RNetwork(nn.Module):
         output['geo_state'] = dict(phi=phi, alignment_init=prior, satellite_height=height[0])
         if self.confidence is not None:
             camera_tokens = output.pop('camera_tokens')
-            if predict_confidence:
-                output['geo_state'].update(self.confidence(camera_tokens, view[:, 0]))
+            if detach_confidence_inputs:
+                camera_tokens, view = camera_tokens.detach(), view.detach()
+            output['geo_state'].update(self.confidence(camera_tokens, view[:, 0]))
         if len(history) > 1:
             output['geo_state']['sah_history'] = torch.stack(history)
         return output

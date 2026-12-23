@@ -15,7 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
-from terra3r.pose_graph import graph_loss, observe
+from terra3r.pose_graph import confidence_nll, graph_loss, observe
 
 # Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
 _CHECKPOINT_KEYS = [
@@ -121,7 +121,7 @@ def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, *, cach
     x0, pos, h, w = uav
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample.get('alignment_init'), (h, w), cache_depth=cache_depth,
-                                predict_confidence='stream' in sample)
+                                detach_confidence_inputs='stream' not in sample)
     if model.matching_head is not None:
         pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
     return pred
@@ -204,6 +204,15 @@ class TrainingStep(torch.nn.Module):
                 previous, current = stream.graph.push(raw)
             stream.advance(current, canonical, z, x0, self.rollout_info)
             return (raw, previous, current), losses
+        if model.confidence is not None:
+            # The first canonical camera is at the origin. Its map position is SAH's final XY.
+            state = pred['geo_state']
+            phi, gsd = state['phi'].float(), sample['satellite_gsd'].float()
+            delta = (phi[6:8] - sample['satellite_camera_pixels'][0]) * gsd
+            precision = torch.stack((state['xy_precision'], state['scale_precision']))
+            nll = confidence_nll(precision, delta, phi[5] + gsd.log(), losses['geo_gt_scale_m'])
+            losses['confidence_nll'] = nll
+            losses['total'] = losses['total'] + self.args.confidence_weight * nll
         return pred, losses
 
     def _graph_clip(self, batch, schedule):

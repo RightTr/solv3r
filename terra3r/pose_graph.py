@@ -162,6 +162,17 @@ class Sim3Graph:
         return a, b
 
 
+def confidence_nll(precision, delta_xy_m, log_scale, gt_scale_m):
+    """Gaussian calibration for two horizontal axes and one log-scale residual."""
+    xy, scale = precision.unbind()
+    xy_loss = .5 * xy * delta_xy_m.detach().square().sum() - xy.log()
+    valid = torch.isfinite(gt_scale_m) & (gt_scale_m > 0)
+    target = torch.where(valid, gt_scale_m, torch.ones_like(gt_scale_m)).log()
+    residual = (log_scale - target).detach()
+    scale_loss = .5 * (scale * residual.square() - scale.log())
+    return xy_loss + torch.where(valid, scale_loss, 0.)
+
+
 def graph_loss(observations):
     """Score finalized frames once, calibrating raw predictions against detached errors."""
     positions, targets, rotations, scales, nll = [], [], [], [], []
@@ -174,10 +185,7 @@ def graph_loss(observations):
         target = gt_scale.clamp_min(1e-6).log()
         scales.append((solved.log_scale - target) * valid)
         delta = raw.translation[:2] - gt[0, :2, 3]
-        errors = torch.stack((delta.square().sum(), (raw.log_scale - target).square()))
-        dims = errors.new_tensor([2., 1.])
-        terms = .5 * (raw.precision * errors.detach() - dims * raw.precision.log())
-        nll.append(terms[0] + valid * terms[1])
+        nll.append(confidence_nll(raw.precision, delta, raw.log_scale, gt_scale))
     xyz, gt = torch.cat(positions), torch.cat(targets)
     xy = xyz[:, :2] - gt[:, :2]
     step = xyz.diff(dim=0) - gt.diff(dim=0)

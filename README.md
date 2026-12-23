@@ -39,6 +39,15 @@ torchrun --standalone --nproc_per_node=1 -m train.train_terra3r \
   --config train/config/tiles.json
 ```
 
+To compare a single SAH pass with four shared-weight passes, run each
+experiment separately. Both use the two-stage schedule below and write to
+separate directories under `experiments/terra3r_sim3_sah_*`.
+
+```bash
+TERRA_CONFIG=train/config/sah_single.json bash train/run.sh
+TERRA_CONFIG=train/config/sah_refine4.json bash train/run.sh
+```
+
 Set the data split and released base checkpoint paths in the configuration.
 Base-weight name remapping lives in `train/terra3r_utils.py`; loading those
 weights does not require the original Solv3R Python implementation.
@@ -48,8 +57,13 @@ schedule. `train/config/pose_graph.json` points to the same two-stage config.
 
 | Optimizer steps | Training input per GPU | Updates |
 | --- | --- | --- |
-| 1–20,000 | One 8-frame window with a noisy pose prior | Geometry, alignment, height and matching |
+| 1–20,000 | One 8-frame window with a noisy pose prior | Geometry, alignment, height, matching and confidence |
 | 20,001–80,000 | Five overlapping windows from 32 frames | Joint streaming and Sim(3) graph losses |
+
+Stage one calibrates XY and log-scale precision from the final SAH estimate
+using Gaussian NLL with `train.confidence_weight` (default 0.01). Detached
+features and residuals isolate this loss to the confidence head. Stage two
+uses the same calibration once per window with joint feature gradients.
 
 Both stages backpropagate through all 16 solver calls per window. The
 transition preserves model weights, optimizer moments and scheduler state.
