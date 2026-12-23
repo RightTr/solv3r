@@ -37,7 +37,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False, sah_iterations=1,
-                 pose_graph=False):
+                 pose_graph=False, sah_key_rope=True):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -68,7 +68,8 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.sah_iterations = sah_iterations
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
-                                                     self.block.g_frame, patch_size=patch_size)
+                                                     self.block.g_frame, patch_size=patch_size,
+                                                     key_rope=sah_key_rope)
         geometry_dim = 4 * head_dim + 2  # camera and spatial means at two layers, fx/W and fy/H
         self.scale_head = alignment_mlp(geometry_dim, 1, bias=[math.log(256.)])
         self.gravity_head = alignment_mlp(geometry_dim, 3, bias=[0., 0., -1.])

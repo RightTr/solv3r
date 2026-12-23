@@ -73,7 +73,8 @@ def stream_batches(args, paths, start, options):
     indices = []
     loader = DataLoader(dataset.dataset, sampler=indices, batch_size=None,
                         persistent_workers=args.num_workers > 0, **options)
-    epoch, skip = divmod(start, len(sampler))
+    online = getattr(args, 'stream_step_per_window', False)
+    epoch, skip = divmod(start // args.stream_windows if online else start, len(sampler))
     while True:
         sampler.set_epoch(epoch)
         # Skip already consumed clips before decoding the video.
@@ -83,7 +84,21 @@ def stream_batches(args, paths, start, options):
             manager, crop, prior = dataset.initial_crop(clip, seed)
             if crop is not None:
                 stream = StreamClip(manager, crop, prior)
-                yield [dict(stream=stream, clip=clip)]
+                if online:
+                    for sample in stream.windows(clip):
+                        yield [dict(stream=stream, clip=clip, window=sample)]
+                        # Keep the overlap and graph boundary as observations for the next update.
+                        stream.offset = stream.offset.detach()
+                        stream.memory.hidden = {k: v.detach() for k, v in stream.memory.hidden.items()}
+                        if stream.memory.view is not None:
+                            stream.memory.view = stream.memory.view.detach()
+                        for node in (stream.current, stream.graph.pending):
+                            for key, value in vars(node).items():
+                                setattr(node, key, value.detach())
+                        if stream.graph.boundary is not None:
+                            stream.graph.boundary = stream.graph.boundary.detach()
+                else:
+                    yield [dict(stream=stream, clip=clip)]
         epoch += 1
         skip = 0
 

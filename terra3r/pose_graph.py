@@ -7,21 +7,33 @@ from torch import nn
 from torch.nn import functional as F
 
 
+PRECISIONS = ('xy_precision', 'scale_precision', 'yaw_precision', 'gravity_precision')
+
+
 class PoseConfidence(nn.Module):
-    """Per-axis XY and log-scale precisions. Rotation uses a fixed weight."""
+    """XY, log-scale, heading and tilt precisions."""
     def __init__(self, camera_dim, view_dim):
         super().__init__()
         self.head = nn.Sequential(nn.LayerNorm(camera_dim + view_dim), nn.Linear(camera_dim + view_dim, 128),
-                                  nn.GELU(), nn.Linear(128, 2))
+                                  nn.GELU(), nn.Linear(128, 4))
         nn.init.zeros_(self.head[-1].weight)
         with torch.no_grad():
-            self.head[-1].bias.copy_(torch.tensor([2 * math.log(s) for s in (.8, .05)]))
+            self.head[-1].bias.copy_(torch.tensor([2 * math.log(s) for s in (.8, .05, .05, .05)]))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # Preserve learned XY / scale rows in old checkpoints.
+        for name, param in self.head[-1].named_parameters():
+            key = prefix + 'head.3.' + name
+            if key in state_dict and state_dict[key].shape[0] == 2:
+                old = state_dict[key]
+                state_dict[key] = torch.cat((old, param.detach()[2:].to(old)))
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def forward(self, camera, view):
         with torch.autocast(device_type=camera.device.type, enabled=False):
             x = torch.cat((camera.float().mean(0), view.float().flatten()))
             precision = (-self.head(x).clamp(-14, 12)).exp()
-        return dict(zip(('xy_precision', 'scale_precision'), precision.unbind()))
+        return dict(zip(PRECISIONS, precision.unbind()))
 
 
 @dataclass
@@ -68,8 +80,8 @@ def observe(output, crop, canonical):
     ranges = distances.masked_fill(~finite, torch.nan).flatten(1).nanmedian(1).values
     log_ranges = ranges.nan_to_num().clamp_min(1e-6).log().masked_fill(~(ranges > 0), torch.nan)
     orientations = pose_enc_to_extri_intri(output['pose_enc'].float())[0][:, :3, :3]
-    precision = (torch.stack([state[k] for k in ('xy_precision', 'scale_precision')])
-                 if 'xy_precision' in state else phi.new_ones(2))
+    precision = (torch.stack([state[k] for k in PRECISIONS])
+                 if 'xy_precision' in state else phi.new_tensor([1., 1., 400., 400.]))
     return Window(F.pad(xy, (0, 1)), rotation, phi[5].double() + math.log(crop.gsd),
                   cameras.double(), orientations.double(), log_ranges.double(), precision.double())
 
@@ -78,6 +90,20 @@ def _skew(v):
     x, y, z = v.unbind(-1)
     zero = torch.zeros_like(x)
     return torch.stack((zero, -z, y, z, zero, -x, -y, x, zero), -1).reshape(*v.shape[:-1], 3, 3)
+
+
+def _rotation_error(r):
+    """World-Z twist and up-vector residual for R_pred @ R_target.T."""
+    y, x = r[1, 0] - r[0, 1], r[0, 0] + r[1, 1]
+    # Twist is undefined at upside-down tilt.
+    x = torch.where(x.square() + y.square() < 1e-16, x + 1e-8, x)
+    yaw = torch.atan2(y, x)
+    tilt = r[2] - r.new_tensor([0., 0., 1.])
+    dx = torch.stack((-r[2, 1], r[2, 0], -y))
+    dy = torch.stack((-r[2, 0], -r[2, 1], x))
+    dyaw = (x * dy - y * dx) / (x.square() + y.square()).clamp_min(1e-16)
+    jac = torch.cat((dyaw[None], torch.stack((r[1], -r[0], torch.zeros_like(r[0])), 1)))
+    return torch.cat((yaw[None], tilt)), jac
 
 
 def _features(node, frames=None):
@@ -123,19 +149,21 @@ class Sim3Graph:
         raw = (self.pending, node)
         anchors = []
         for window in raw:
-            xy, scale = window.precision.sqrt().unbind()
-            # Squared chordal distance is approximately twice squared angle.
-            weights = torch.cat((xy.expand(2), xy.new_full((9,), 1 / (math.sqrt(2) * .05)), scale[None]))
-            anchors.append((_features(window)[0], weights))
+            xy, scale, yaw, gravity = window.precision.sqrt().unbind()
+            anchors.append(torch.cat((xy.expand(2), yaw[None], gravity.expand(3), scale[None])))
         # Shared camera positions, orientations and log scene ranges (two frames).
         overlap = node.translation.new_tensor([10.] * 6 + [1 / (math.sqrt(2) * .01)] * 18 + [50.] * 2)
         a, b = raw
         for _ in range(4):
             residuals, jacobians = [], []
             for i, window in enumerate((a, b)):
-                value, jac = _features(window)
-                target, weight = anchors[i]
-                residuals.append((value - target) * weight)
+                target, weight = raw[i], anchors[i]
+                rot, jr = _rotation_error(window.rotation @ target.rotation.T)
+                error = torch.cat((window.translation[:2] - target.translation[:2], rot,
+                                   (window.log_scale - target.log_scale)[None]))
+                eye = torch.eye(7, device=jr.device, dtype=jr.dtype)
+                jac = torch.cat((eye[:2], F.pad(jr, (3, 1)), eye[6:]))
+                residuals.append(error * weight)
                 jacobians.append(F.pad(jac * weight[:, None], (7 * i, 7 * (1 - i))))
             left, jl = _features(a, slice(-2, None))
             right, jr = _features(b, slice(2))
@@ -162,15 +190,18 @@ class Sim3Graph:
         return a, b
 
 
-def confidence_nll(precision, delta_xy_m, log_scale, gt_scale_m):
-    """Gaussian calibration for two horizontal axes and one log-scale residual."""
-    xy, scale = precision.unbind()
+def confidence_nll(precision, delta_xy_m, log_scale, gt_scale_m, rotation_error):
+    """XY and tilt each have two degrees of freedom, yaw and scale one."""
+    xy, scale, yaw, gravity = precision.unbind()
+    rot, _ = _rotation_error(rotation_error.detach())
+    yaw_loss = .5 * (yaw * rot[0].square() - yaw.log())
+    gravity_loss = .5 * gravity * rot[1:].square().sum() - gravity.log()
     xy_loss = .5 * xy * delta_xy_m.detach().square().sum() - xy.log()
     valid = torch.isfinite(gt_scale_m) & (gt_scale_m > 0)
     target = torch.where(valid, gt_scale_m, torch.ones_like(gt_scale_m)).log()
     residual = (log_scale - target).detach()
     scale_loss = .5 * (scale * residual.square() - scale.log())
-    return xy_loss + torch.where(valid, scale_loss, 0.)
+    return xy_loss + yaw_loss + gravity_loss + torch.where(valid, scale_loss, 0.)
 
 
 def graph_loss(observations):
@@ -185,7 +216,8 @@ def graph_loss(observations):
         target = gt_scale.clamp_min(1e-6).log()
         scales.append((solved.log_scale - target) * valid)
         delta = raw.translation[:2] - gt[0, :2, 3]
-        nll.append(confidence_nll(raw.precision, delta, raw.log_scale, gt_scale))
+        nll.append(confidence_nll(raw.precision, delta, raw.log_scale, gt_scale,
+                                  raw.rotations[0] @ gt[0, :3, :3].T))
     xyz, gt = torch.cat(positions), torch.cat(targets)
     xy = xyz[:, :2] - gt[:, :2]
     step = xyz.diff(dim=0) - gt.diff(dim=0)

@@ -36,6 +36,7 @@
     "alignment_lr": 0.0001,
     "noise_steps": 20000,
     "stream_windows": 5,
+    "stream_step_per_window": true,
     "graph_xy_weight": 0.1,
     "graph_step_weight": 1.0,
     "graph_rotation_weight": 1.0,

@@ -19,7 +19,8 @@ from dataloader import TerraDataset
 from terra3r.loss import Terra3RLoss
 from terra3r.network import Terra3RNetwork
 from .terra3r_utils import (RandomFrameBatchSampler, TrainingStep, build_optimizer, configure_trainable,
-                            keep_frozen_eval, load_base, load_training_state, make_args, move, save_state, window_batch)
+                            initialize_model_weights, keep_frozen_eval, load_base, load_training_state, make_args,
+                            move, save_state, window_batch)
 from .validation import alignment_metrics, geometry_metrics, run_validation, se3_xy_trajectory_error
 
 
@@ -106,7 +107,7 @@ def training_metrics(pred, losses, samples, args, optimizer, events):
     times = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
     rates = {group['name']: group['lr'] for group in optimizer.param_groups}
     if 'clip' in sample:
-        metrics = dict(frames=6 * sample['stream'].index + 2)
+        metrics = dict(frames=8 if 'window' in sample else 6 * sample['stream'].index + 2)
     else:
         metrics = dict(frames=len(sample['frame_ids']), **geometry_metrics(pred, sample),
                        **alignment_metrics(pred, sample, args.canonical_options),
@@ -144,6 +145,11 @@ def main(default_config=None):
     model = Terra3RNetwork(**args.model)
     if not args.resume:
         load_base(model, args.checkpoint)
+    if args.init_training_checkpoint:
+        loaded = initialize_model_weights(args.init_training_checkpoint, model)
+        if rank == 0:
+            print(f"Initialized from {args.init_training_checkpoint}: {loaded['loaded']} tensors, "
+                  f"{len(loaded['skipped'])} skipped")
     configure_trainable(model)
     model.to(device).train()
     keep_frozen_eval(model)

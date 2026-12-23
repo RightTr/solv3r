@@ -15,7 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
-from terra3r.pose_graph import confidence_nll, graph_loss, observe
+from terra3r.pose_graph import PRECISIONS, confidence_nll, graph_loss, observe
 
 # Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
 _CHECKPOINT_KEYS = [
@@ -174,17 +174,21 @@ class TrainingStep(torch.nn.Module):
         if model.training and torch.is_grad_enabled():
             state_bytes = (x0.numel() + base.numel()) * 4
             target = self.target_gib - self.margin_gib if self.target_gib else None
-            cache = ActivationCache(x0.device, state_bytes, grad, 0 if stream is not None else self.cache_gib, target)
+            budget = self.cache_gib
+            if stream is not None and not getattr(self.args, 'stream_step_per_window', False) and budget:
+                # Cap retained activations across the entire clip, including earlier windows.
+                budget = max(0., self.clip_limit - torch.cuda.memory_allocated(x0.device) / 2**30)
+            cache = ActivationCache(x0.device, state_bytes, grad, budget, target)
 
         def solve(initial, satellite):
             # Recompute only tensor operations. Advance history and crops once, outside checkpoint.
             latent, tiles = model.solve_iterations(x0, pos, satellite, coords, mask, calls=grad,
                                                    initial_z=initial, satellite0=base, cache=cache)
-            keep = cache is not None and cache.keep_depth(len(latent) * h * w)
+            keep = stream is None and cache is not None and cache.keep_depth(len(latent) * h * w)
             pred = decode_supervised(model, sample, uav, encoded, mask, coords, latent, tiles, cache_depth=keep)
             return latent, tiles, pred, self.criterion(pred, sample), keep
 
-        if stream is not None:
+        if stream is not None and not getattr(self.args, 'stream_step_per_window', False) and not (cache and cache.budget):
             z, sat, pred, losses, keep_depth = checkpoint(solve, z, sat, use_reentrant=False)
         else:
             z, sat, pred, losses, keep_depth = solve(z, sat)
@@ -209,8 +213,17 @@ class TrainingStep(torch.nn.Module):
             state = pred['geo_state']
             phi, gsd = state['phi'].float(), sample['satellite_gsd'].float()
             delta = (phi[6:8] - sample['satellite_camera_pixels'][0]) * gsd
-            precision = torch.stack((state['xy_precision'], state['scale_precision']))
-            nll = confidence_nll(precision, delta, phi[5] + gsd.log(), losses['geo_gt_scale_m'])
+            from terra3r.network.sah import satellite_axes
+            from terra3r.network.cameras import pose_enc_to_extri_intri
+            precision = torch.stack([state[k] for k in PRECISIONS])
+            with torch.autocast(device_type=phi.device.type, enabled=False):
+                _, up, x, y = satellite_axes(phi)
+                horizontal = sample['satellite_axes_xy'].float().T @ torch.stack((x, y))
+                pose = pose_enc_to_extri_intri(pred['pose_enc'][:1].float())[0]
+                rotation = torch.cat((horizontal, up[None])) @ pose[0, :3, :3]
+                error = rotation @ sample['absolute_poses'][0, :3, :3].float().T
+                nll = confidence_nll(precision, delta, phi[5] + gsd.log(), losses['geo_gt_scale_m'], error)
+            losses.update({k: state[k].detach() for k in PRECISIONS})
             losses['confidence_nll'] = nll
             losses['total'] = losses['total'] + self.args.confidence_weight * nll
         return pred, losses
@@ -219,18 +232,24 @@ class TrainingStep(torch.nn.Module):
         args, stream = self.args, batch['stream']
         device = next(self.model.parameters()).device
         observations, rows = [], []
-        for sample in stream.windows(batch['clip']):
+        self.clip_limit = torch.cuda.memory_allocated(device) / 2**30 + (self.cache_gib or 0.)
+        retained = 0
+        windows = [batch['window']] if 'window' in batch else stream.windows(batch['clip'])
+        for sample in windows:
             sample = move(sample, device)
             (raw, previous, current), row = self._window(sample, *schedule)
+            retained += self.rollout_info.get('cached_calls', 0)
             rows.append(row)
-            if previous is not None:
+            if previous is not None and observations:
                 observations[-1][1] = previous
             scale = row['geo_gt_scale_m']
             observations.append([raw, current, sample['absolute_poses'].double(), scale.double()])
         self.rollout_info['clip_windows'] = len(rows)
+        self.rollout_info['clip_cached_calls'] = retained
         losses = _mean_losses(rows)
         with torch.autocast(device_type=device.type, enabled=False):
             losses.update(graph_loss(observations))
+            losses.update(dict(zip(PRECISIONS, raw.precision.detach().unbind())))
             losses['total'] = (losses['total'] + args.graph_xy_weight * losses['graph_xy']
                                + args.graph_step_weight * losses['graph_step']
                                + args.graph_rotation_weight * losses['graph_rotation']
@@ -317,8 +336,31 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         raise ValueError('Resume requires the same canonical scale settings')
     if old_args.get('rdd') != args.rdd:
         raise ValueError('Resume requires the same RDD settings')
+    if model.confidence is not None and not any(k.startswith('confidence.') for k in state['model']):
+        groups = state['optimizer']['param_groups']
+        current = optimizer.state_dict()['param_groups']
+        signature = lambda gs: [(g['name'], len(g['params'])) for g in gs]
+        if current[-1]['name'] != 'confidence' or signature(groups) != signature(current[:-1]):
+            raise ValueError('Expected only the new Pose Graph confidence parameter group')
+        state['model'].update(model.confidence.state_dict(prefix='confidence.'))
+        groups.append(current[-1])
+        schedule = state['scheduler']
+        schedule['base_lrs'].append(current[-1]['initial_lr'])
+        schedule['_last_lr'].append(current[-1]['lr'])
+        schedule['lr_lambdas'].append(None)
+        print('Restoring Stream5 with a newly initialized Pose Graph confidence head', flush=True)
     model.load_state_dict(state['model'], strict=True)
     criterion.load_state_dict(state['criterion'], strict=True)
+    # Expand Adam moments for the two new output rows, leaving step counters intact.
+    if model.confidence is not None:
+        for saved, live in zip(state['optimizer']['param_groups'], optimizer.param_groups):
+            for key, param in zip(saved['params'], live['params']):
+                if not any(param is p for p in model.confidence.head[-1].parameters()):
+                    continue
+                moments = state['optimizer']['state'].get(key, {})
+                for name, value in moments.items():
+                    if torch.is_tensor(value) and value.shape == param[:2].shape:
+                        moments[name] = torch.cat((value, torch.zeros_like(value)))
     optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
     rng = state['rank_rng'][rank]
@@ -326,6 +368,22 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
     random.setstate(rng['python'])
     torch.cuda.set_rng_state(rng['cuda'])
     return int(state['step']), state.get('best_score', float('inf'))
+
+
+def initialize_model_weights(path, model):
+    """Load model weights from a training checkpoint without restoring optimizer state."""
+    state = torch.load(path, map_location='cpu', weights_only=False)
+    weights = state.get('model', state) if isinstance(state, dict) else state
+    if not isinstance(weights, dict):
+        raise ValueError(f'No model state found in initialization checkpoint: {path}')
+    current = model.state_dict()
+    compatible = {name: value for name, value in weights.items()
+                  if name in current and torch.is_tensor(value) and current[name].shape == value.shape}
+    if not compatible:
+        raise ValueError(f'No compatible model weights found in initialization checkpoint: {path}')
+    result = model.load_state_dict(compatible, strict=False)
+    return dict(loaded=len(compatible), missing=result.missing_keys, unexpected=result.unexpected_keys,
+                skipped=[name for name in weights if name not in compatible])
 
 
 def configure_trainable(model):
@@ -349,7 +407,7 @@ def make_args(default_config=None):
     config = json.loads(Path(seed.config).read_text())
     defaults = {**config['paths'], **config['train'], **config['validation']}
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
-    for name in ('split', 'checkpoint', 'output', 'resume'):
+    for name in ('split', 'checkpoint', 'output', 'resume', 'init_training_checkpoint'):
         parser.add_argument('--' + name)
     for name in ('steps', 'batch-size', 'solver-calls', 'frames', 'min-frames', 'stride', 'warmup',
                  'validate-every', 'seed', 'crop-max-side', 'val-stride', 'val-max-windows',
