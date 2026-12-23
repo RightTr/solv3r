@@ -1,7 +1,6 @@
 """Terra3R validation metrics and satellite ablations."""
 import json
 import math
-from pathlib import Path
 from itertools import zip_longest
 
 import torch

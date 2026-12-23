@@ -129,25 +129,32 @@ class Terra3RNetwork(nn.Module):
             output['geo_state']['matches'] = self.matching_head.matches(descriptors, grid, valid, self.patch_size)
         return z, output
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, cache_depth=False):
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, cache_depth=False,
+                       predict_confidence=True):
         """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
         h, w = (n * self.patch_size for n in encoded['grid_size'])
         if prior is None:
             prior = [0., 0., -1., 1., 0., math.log(256.), (w - 1) / 2, (h - 1) / 2]
         prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
         output = self.decode(z, *image_hw, pos, cache_depth=cache_depth)
+        # Only the query recurs. Spatial keys/values come from the same solver state.
+        view, spatial = sat[:, :1], sat[:, 1:]
+        positions = coords[:, 1:]
+        valid = mask[:, 1:] if mask is not None else None
         phi = prior
         history = []
         for step in range(self.sah_iterations):
             # Recompute earlier readouts on backward to bound activation memory.
             xy, yaw, view = recompute(self.training and step + 1 < self.sah_iterations,
-                                      self.alignment_head, sat, coords, mask, phi, return_view=True)
+                                      self.alignment_head, view, spatial, positions, valid, phi)
             phi = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
             history.append(phi)
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         output['geo_state'] = dict(phi=phi, alignment_init=prior, satellite_height=height[0])
         if self.confidence is not None:
-            output['geo_state'].update(self.confidence(output.pop('camera_tokens'), view))
+            camera_tokens = output.pop('camera_tokens')
+            if predict_confidence:
+                output['geo_state'].update(self.confidence(camera_tokens, view[:, 0]))
         if len(history) > 1:
             output['geo_state']['sah_history'] = torch.stack(history)
         return output

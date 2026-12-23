@@ -41,24 +41,23 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, tokens, pos, mask, prior, *, return_view=False):
+    def forward(self, view, spatial, pos, mask, prior):
         prior = prior.reshape(-1, 8).float()
         origin, direction = prior[:, 6:8], prior[:, 3:5]
         # One-based (row, column) indices to zero-based pixel centres.
-        xy = (pos[:, 1:].flip(-1).float() - .5) * self.patch_size - .5
+        xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
         local = rotate_xy(xy - origin[:, None], direction[:, None], inverse=True)
-        local = F.pad(local, (0, 0, 1, 0))  # Zero phase and value bias for the shared view.
         value_bias = self.relative_xy_proj(local / 256.)
         # RoPE expects (row, column) in continuous patch units.
         key_pos = local.flip(-1) / self.patch_size
         mask = mask[:, None, None, :] if mask is not None else None
-        view = self.final_frame(tokens[:, :1], self.final_gates, mask=mask, context=tokens,
+        view = self.final_frame(view, self.final_gates, mask=mask, context=spatial,
                                 pos=key_pos, value_bias=value_bias)
         delta = self.delta_head(view[:, 0]).float()
         xy = origin + rotate_xy(delta[:, :2] * 256., direction)
         angle = delta[:, 2]
         yaw = rotate_xy(torch.stack((angle.cos(), angle.sin()), -1), direction)
-        return (xy, yaw, view[:, 0]) if return_view else (xy, yaw)
+        return xy, yaw, view
 
 
 def satellite_axes(phi):

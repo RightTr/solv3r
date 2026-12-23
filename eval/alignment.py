@@ -1,7 +1,7 @@
 """Project decoded UAV geometry into satellite pixels and metric coordinates."""
 import torch
 from terra3r.network.cameras import pose_enc_to_extri_intri
-from terra3r.network.sah import project_to_satellite, pixels_to_world_xy, satellite_axes
+from terra3r.network.sah import project_to_satellite, pixels_to_world_xy
 
 
 def global_alignment(output, origin, scale, phi, gsd=None, satellite_origin=None, crop=None):

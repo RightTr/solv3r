@@ -145,7 +145,7 @@ class SatelliteEnc(nn.Module):
         if memory is None or not memory.history:
             return
         valid = mask[0, 1:].view(-1, self.tile_length).any(1).tolist()
-        state = state[0].detach().to(memory.device)
+        state = state[0].to(memory.device)
         memory.view = state[:1].clone()
         tiles = state[1:].unflatten(0, (-1, self.tile_length))
         memory.hidden.update({key: tile.clone() for key, tile, keep in zip(encoded['ids'], tiles, valid) if keep})

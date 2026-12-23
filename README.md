@@ -43,13 +43,22 @@ Set the data split and released base checkpoint paths in the configuration.
 Base-weight name remapping lives in `train/terra3r_utils.py`; loading those
 weights does not require the original Solv3R Python implementation.
 
-The default run uses 80,000 optimizer steps. Each sample contains one
-eight-frame UAV window and one satellite mosaic. Every call sees all views
-and active tiles. Only the final state is decoded and supervised using UAV
-geometry, camera XY, point XYZ, relative satellite height, and cross-view patch matching.
-The tile alignment weights are 1.0 for camera XY and 1.0 for point XYZ.
+The default run uses 80,000 optimizer steps with one cosine learning rate
+schedule. `train/config/pose_graph.json` points to the same two-stage config.
 
-The default tile run writes to `experiments/terra3r_tiles_matching`. The matching
+| Optimizer steps | Training input per GPU | Updates |
+| --- | --- | --- |
+| 1–20,000 | One 8-frame window with a noisy pose prior | Geometry, alignment, height and matching |
+| 20,001–80,000 | Five overlapping windows from 32 frames | Joint streaming and Sim(3) graph losses |
+
+Both stages backpropagate through all 16 solver calls per window. The
+transition preserves model weights, optimizer moments and scheduler state.
+The streaming sampler counts clips from zero after `train.noise_steps`.
+Resume with `--resume experiments/terra3r_sim3/latest.pt`. The completed
+step selects the stage. Validation switches to streaming at the boundary
+and starts a fresh best-score comparison.
+
+The default run writes to `experiments/terra3r_sim3`. The matching
 head adds a learned residual with L2 norm bounded by 0.5 to each normalized
 frozen DINO descriptor, then normalizes the result. Both branches start with zero residuals.
 The GT projection at the exact UAV patch centre selects one satellite cell.
@@ -62,38 +71,15 @@ temperature 0.1 and total matching weight 0.1. Validation reports exact-cell
 `match_recall1`, `match_loss` and `match_queries`. The model checkpoint includes
 the head. Normal streaming inference skips it.
 
-| Completed steps | Calls without gradients | Calls with gradients | Perturbation probability |
-| --- | --- | --- | --- |
-| 0–14,999 | 0 | 16 | 0% |
-| 15,000–39,999 | 0–8 | 8 | 15% |
-| 40,000 onward | 8–24 | 8 | 25% |
+### Streaming training
 
-The prefix length is drawn uniformly for each optimizer step. All ranks use
-the same length. Each sample independently draws a perturbation before the
-differentiable calls. Noise adds Gaussian errors scaled by each branch's
-state RMS and a shared factor drawn uniformly from 0 to 0.5. Partial reset
-returns up to half the views and tiles to their initial encodings. The
-remaining views retain their solved state. The shared satellite view and
-remaining tiles use `S0 + history_proj(H)`, as in streaming. Noise and reset
-are equally likely when a prefix exists. With a zero-length prefix, any
-selected perturbation uses noise. Validation uses 16 clean calls by default.
-
-To use the [Solv3R main-stage call schedule](https://ubc-vision.github.io/solv3r/solv3r.pdf#page=16)
-from the first step, run `bash train/run.sh --backprop-mode solv3r --output experiments/terra3r_tiles_solv3r`.
-This selects 16–40 prefix calls, 8 differentiable calls and a 15% perturbation
-probability. Both schedules retain Terra3R's eight-frame inputs, frozen
-UAV solver, trainable geometry heads and satellite supervision. The log
-records the sampled call counts and perturbation for each logged window.
-Satellite inputs always use tiles. The default tile size is 252 pixels.
-
-### Streaming fine-tuning
-
-Set `train.stream_windows` to 5, use `--backprop-mode full`, and keep batch
-size 1 and 8 views per window. Each 32-frame clip starts with one noisy
-prior. Four updates inherit the predicted pose, footprint, two UAV residuals
-and satellite memory. Each window takes one optimizer step. State is detached
-between steps, and the history projection receives gradients on reuse.
-The regular geometry, matching, height and alignment losses still apply.
+Each clip starts with one noisy prior. Subsequent windows reuse both
+overlapping UAV residuals, satellite memory and the optimized camera pose.
+All five windows share one backward pass and one optimizer step. Activation
+checkpointing recomputes solver states during backward. Gradients cross
+window boundaries through the UAV residuals, satellite features, continuous
+pose prior and graph. Tile selection and crop bounds are discrete.
+Each new clip starts with empty memory.
 
 Set `validation.stream_val_windows` to a mapping such as
 `{"default": 10, "industrial9": 50}`. Each scene uses the first validation
@@ -104,38 +90,43 @@ XY errors across complete runs. `train.lr_factor` scales the cosine schedule.
 For a timed single-GPU run, `train.stop_at` accepts an ISO 8601 timestamp
 with a UTC offset. Remove the deadline before resuming on a later day.
 
-### Confidence-weighted XY pose graph
+### Confidence-weighted Sim(3) pose graph
 
-Run the single-SAH graph experiment from a trained streaming checkpoint with
+The default config trains the graph jointly in stage two. To start directly
+from an existing compatible single-window model, use
 
 ```bash
-GPUS=1 TERRA_CONFIG=train/config/pose_graph.json bash train/run.sh --checkpoint /path/to/streaming.pt
+GPUS=1 bash train/run.sh --noise-steps 0 --checkpoint /path/to/model.pt
 ```
 
-The config points to the local 36k checkpoint by default. Use `--resume`
-for a saved graph run with the same optimizer groups. One graph step uses
-five overlapping windows (32 frames). With `train.confidence_only` enabled,
-only the two precision heads train. Set it to false for a new joint run
-initialized with `--checkpoint` to include the regular window losses and
-backpropagate the graph loss into geometry and alignment. Recurrent features
-and crop selection remain detached in both modes.
+Use `--resume` only with matching model and optimizer groups. Loading an
+old XY graph with `--checkpoint` replaces its confidence heads.
 
-Camera token pairs predict seven displacement precisions per window.
-The final SAH view predicts the precision of the first camera's map XY.
-Both heads use inverse variance per axis in 1/m², initially corresponding
-to standard deviations of 0.1 m and 0.8 m. Each new window finalizes the
-previous six cameras. The shared edge comes from the newer window.
-The final eight positions are available at the end of the sequence.
-The training objective combines position and displacement Smooth L1 errors
-with Gaussian negative log likelihoods for the raw observations. GT is
-used to construct training targets and evaluate trajectories only.
+Each node maps canonical geometry to metric coordinates. SAH predicts XY
+and yaw corrections. Gravity and yaw determine the initial rotation.
+The canonical scale in metres is the predicted pixel scale times GSD.
+Learned inverse variances weight XY (shared per axis) and log scale, with
+initial standard deviations of 0.8 m and 0.05. Rotation uses a fixed
+standard deviation of 0.05 rad.
 
-Streaming validation logs raw and optimized XY and seam errors together.
-For graph checkpoints, `windows.jsonl` stores raw `camera_xy_m`, the two
-precisions and revised `graph_xy_m` indexed by `graph_frame_ids`. The CSV
-and each point cloud include the final per-frame XY correction. The original
-network prediction still selects the next crop. Rotation and height are
-unchanged by the graph.
+The graph fixes the first camera at Z = 0. Each subsequent window starts
+at the preceding window's predicted height for the shared camera. Overlap
+constraints refine relative heights. No absolute elevation enters the graph
+or the alignment head. Vertical drift can accumulate over long sequences.
+
+Four damped Gauss–Newton iterations jointly refine two consecutive nodes.
+Each shared frame constrains camera position, camera orientation and the
+log median distance to the observed surface. This compares physical ranges
+across windows with different canonical scales. The preceding finalized
+overlap anchors the active pair. Each update finalizes six cameras and
+revises the last eight. The revised pose and footprint drive the next crop.
+
+Training supervises optimized XY, relative XYZ displacement, rotation and
+log scale. Gaussian negative log likelihood calibrates XY and scale.
+For graph runs, `windows.jsonl` includes `graph_xyz_m` with Z relative to
+the first camera, `graph_rotations` (camera to world), `graph_frame_ids`,
+window scales in chronological order and both precisions. The CSV and
+point clouds use the same final transforms.
 
 For multi-GPU tile training, each rank groups four prefetched batches and
 sorts them by total active tile count. All ranks apply the same random
@@ -206,18 +197,20 @@ and uses no additional RoPE.
 
 SAH uses continuous patch offsets in the prior heading frame. It rotates
 normalized keys with RoPE in patch units and adds a linear projection of
-the offsets divided by 256 pixels to the values. The shared view key has
-zero phase.
-One unrotated view query and one MLP predict local XY (256-pixel units)
+the offsets divided by 256 pixels to the values. Only spatial patches supply keys and values.
+One unrotated view query feeds an MLP for local XY (256-pixel units)
 and yaw (radians). The decoder rotates the translation back to map axes
 before adding it to the prior. All three residuals start at zero. Without a
-prior, the reference is the mosaic centre with yaw zero. The single output
-head requires fresh training or weights from this architecture.
+prior, the reference is the mosaic centre with yaw zero.
 
 The tile experiment sets `model.sah_iterations` to 4.
-Each pass uses the same head and solved tokens, recomputing both position
-encodings from the updated XY and yaw. Training averages camera XY and point
-XYZ losses across all four passes with normalized weights proportional to
+Each pass feeds the updated view into the shared head against fixed spatial
+tokens. The decoder recomputes both position encodings from the updated XY and yaw.
+The tile config adds direct first-camera XY (Smooth L1 in 512-pixel units)
+and yaw (1 − cos of the angular error) losses with weights 0.5 each.
+Yaw uses the GT map orientation in the detached first-camera reconstruction frame.
+Training averages these and the camera XY and point XYZ projection losses
+across all four passes with normalized weights proportional to
 `[gamma³, gamma², gamma, 1]`, where `loss.sah_loss_gamma` is 0.8. Omitting
 the setting keeps final-pass supervision. Geometry, height and matching are
 computed once. Validation scores the final estimate and logs mean camera XY
@@ -298,7 +291,9 @@ The latest estimates replace earlier results for overlapping frames.
 Streaming and incremental inference add no synthetic prior noise.
 
 Outputs are `trajectory.csv`, `windows.jsonl` and per-frame geometry archives.
-Geometry Z is relative to the window's first camera, not absolute altitude.
+Graph runs store `z_from_start_m` relative to the first camera of the sequence
+in both the CSV and point clouds. Geometry also includes `z_relative_m`
+relative to the first camera of each window.
 A wholly off-map crop stops the run; old crops are not reused. Fixed/adaptive
 crop policies, anchor/memory caches and refresh logic have been removed. Real trained-weight
 localization accuracy has not yet been validated in this workspace.

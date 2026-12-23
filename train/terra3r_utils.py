@@ -15,11 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
-from terra3r.network.sah import project_to_satellite
-from terra3r.pose_graph import graph_loss
-
-# Main-stage rollout from Solv3R, Appendix A. The tile curriculum warms up the new heads first.
-SOLV3R_STAGE = dict(start=0, pre_calls=[16, 40], grad_calls=8, perturb_prob=.15)
+from terra3r.pose_graph import graph_loss, observe
 
 # Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
 _CHECKPOINT_KEYS = [
@@ -64,6 +60,9 @@ def load_base(model, path):
         if saved.get('sah_parameterization') != 'pixel_v1':
             raise ValueError('Expected a Terra3R pixel_v1 checkpoint')
         state = saved['model']
+        # Legacy XY confidence heads predict different quantities. Reuse all other weights.
+        if any(k.startswith(('confidence.uav.', 'confidence.satellite.')) for k in state):
+            state = {k: v for k, v in state.items() if not k.startswith('confidence.')}
         if model.confidence is not None and not any(k.startswith('confidence.') for k in state):
             state.update(model.confidence.state_dict(prefix='confidence.'))
         model.load_state_dict(state, strict=True)
@@ -121,23 +120,15 @@ def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, *, cach
     """Decode the same alignment and optional matching descriptors for both losses and validation."""
     x0, pos, h, w = uav
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
-                                sample.get('alignment_init'), (h, w), cache_depth=cache_depth)
+                                sample.get('alignment_init'), (h, w), cache_depth=cache_depth,
+                                predict_confidence='stream' in sample)
     if model.matching_head is not None:
         pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
     return pred
 
 
-def _noisy_state(state, sigma, mask=None):
-    power = state.detach().float().square()
-    if mask is None:
-        rms = power.mean().sqrt()
-    else:
-        rms = ((power * mask[..., None]).sum() / (mask.sum() * state.size(-1))).sqrt()
-    return state + torch.randn_like(state) * (sigma * rms).to(state.dtype)
-
-
-def _reset_indices(count):
-    return random.sample(range(count), random.randint(1, count // 2)) if count > 1 else []
+def _mean_losses(rows):
+    return {key: torch.stack([row[key] for row in rows]).mean() for key in rows[0]}
 
 
 class TrainingStep(torch.nn.Module):
@@ -155,44 +146,7 @@ class TrainingStep(torch.nn.Module):
             excess = peak_bytes / 2**30 - (self.target_gib - 1)
             self.margin_gib = min(self.target_gib, max(0., self.margin_gib + max(-1., excess)))
 
-    def _schedule(self, step):
-        args = self.args
-        pre, grad, prob = 0, args.solver_calls, 0.
-        self.rollout_info = dict(backprop_mode=args.backprop_mode)
-        if self.model.training and args.rollout_stages:
-            stage = next(s for s in reversed(args.rollout_stages) if step >= s['start'])
-            # Same prefix length across ranks, independent perturbations per window.
-            pre = random.Random(args.seed + step).randint(*stage['pre_calls'])
-            grad, prob = stage['grad_calls'], stage['perturb_prob']
-            self.rollout_info.update(stage_start=stage['start'], perturb_prob=prob)
-        elif self.model.training and args.backprop_mode == 'rdd':
-            grad = args.rdd['grad_calls']
-            pre = random.choice(args.rdd['train_calls']) - grad
-        self.rollout_info.update(train_solver_calls=pre + grad, pre_calls=pre, grad_calls=grad)
-        return pre, grad, prob
-
-    def _perturb(self, z, x0, sat, base, mask, pre_calls):
-        # A reset before any refinement would leave the state unchanged.
-        if not pre_calls or random.random() < .5:
-            sigma = random.uniform(0., .5)
-            self.rollout_info.update(perturbation='noise', noise_sigma=sigma)
-            return _noisy_state(z, sigma), _noisy_state(sat, sigma, mask)
-
-        encoder = self.model.satellite_encoder
-        views = _reset_indices(len(z))
-        count = (base.size(1) - 1) // encoder.tile_length
-        fresh = set(_reset_indices(count))
-        self.rollout_info.update(perturbation='reset', reset_views=len(views), reset_tiles=len(fresh))
-        z = z.clone()
-        z[views] = x0[views].to(z.dtype)
-        # Re-enter the shared view and retained tiles through the same projection as streaming.
-        # The prefix has no graph, but both the projection and static features need gradients.
-        kept = [i for i in range(count) if i not in fresh]
-        idx = encoder.token_indices(kept, base.device)
-        restored = encoder.with_history(base[:, idx], sat[:, idx])
-        return z, base.index_copy(1, idx, restored)
-
-    def _window(self, sample, pre, grad, prob):
+    def _window(self, sample, pre, grad):
         model = self.model
         uav = uav_inputs(model, sample)
         x0, pos, h, w = uav
@@ -216,30 +170,21 @@ class TrainingStep(torch.nn.Module):
             # Parameter casts from no_grad must not leak into the differentiable suffix.
             if torch.is_autocast_enabled():
                 torch.clear_autocast_cache()
-        self.rollout_info['perturbation'] = 'none'
-        if prob and random.random() < prob:
-            z, sat = self._perturb(z, x0, sat, base, mask, pre)
-
-        joint = model.confidence is not None and not self.args.confidence_only
         cache = None
-        if model.training and torch.is_grad_enabled() and not self.args.confidence_only:
+        if model.training and torch.is_grad_enabled():
             state_bytes = (x0.numel() + base.numel()) * 4
             target = self.target_gib - self.margin_gib if self.target_gib else None
-            cache = ActivationCache(x0.device, state_bytes, grad, 0 if joint else self.cache_gib, target)
+            cache = ActivationCache(x0.device, state_bytes, grad, 0 if stream is not None else self.cache_gib, target)
 
         def solve(initial, satellite):
             # Recompute only tensor operations. Advance history and crops once, outside checkpoint.
             latent, tiles = model.solve_iterations(x0, pos, satellite, coords, mask, calls=grad,
                                                    initial_z=initial, satellite0=base, cache=cache)
-            if self.args.confidence_only:
-                pred = model.decode_aligned(latent, pos, tiles, coords, encoded, mask,
-                                            sample['alignment_init'], (h, w))
-                return latent, tiles, pred, {}, False
             keep = cache is not None and cache.keep_depth(len(latent) * h * w)
             pred = decode_supervised(model, sample, uav, encoded, mask, coords, latent, tiles, cache_depth=keep)
             return latent, tiles, pred, self.criterion(pred, sample), keep
 
-        if joint:
+        if stream is not None:
             z, sat, pred, losses, keep_depth = checkpoint(solve, z, sat, use_reentrant=False)
         else:
             z, sat, pred, losses, keep_depth = solve(z, sat)
@@ -253,40 +198,47 @@ class TrainingStep(torch.nn.Module):
                                      mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
         if stream is not None:
             model.satellite_encoder.remember(encoded, sat, mask)
-            stream.advance(pred, z, x0, self.rollout_info)
+            with torch.autocast(device_type=z.device.type, enabled=False):
+                canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
+                raw = observe(pred, sample['satellite_crop'], canonical)
+                previous, current = stream.graph.push(raw)
+            stream.advance(current, canonical, z, x0, self.rollout_info)
+            return (raw, previous, current), losses
         return pred, losses
 
     def _graph_clip(self, batch, schedule):
         args, stream = self.args, batch['stream']
         device = next(self.model.parameters()).device
-        origin = stream.crop.pixel_to_global[:2, 2].to(device)
         observations, rows = [], []
-        for (sample,) in stream.windows(batch['clip'], args.confidence_only):
+        for sample in stream.windows(batch['clip']):
             sample = move(sample, device)
-            pred, row = self._window(sample, *schedule)
+            (raw, previous, current), row = self._window(sample, *schedule)
             rows.append(row)
-            state = pred['geo_state']
-            with torch.autocast(device_type=device.type, enabled=False):
-                canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **args.canonical_options)
-                pixels = project_to_satellite(canonical['cameras'], state['phi'])
-                # Subtract the common map origin before rounding large eastings to float32.
-                affine = sample['satellite_crop'].pixel_to_global[:2].to(device)
-                xy = pixels @ affine[:, :2].float().T + (affine[:, 2] - origin).float()
-                gt = (sample['absolute_poses'][:, :2, 3].double() - origin).float()
-                observations.append((xy, gt, state['uav_precision'], state['satellite_precision']))
-            del canonical, pred, sample
+            if previous is not None:
+                observations[-1][1] = previous
+            scale = row['geo_gt_scale_m']
+            observations.append([raw, current, sample['absolute_poses'].double(), scale.double()])
         self.rollout_info['clip_windows'] = len(rows)
-        losses = {k: torch.stack([r[k] for r in rows]).mean() for k in rows[0]}
+        losses = _mean_losses(rows)
         with torch.autocast(device_type=device.type, enabled=False):
-            losses.update(graph_loss(*(torch.stack(column) for column in zip(*observations))))
-            losses['total'] = (losses.get('total', 0.) + args.graph_xy_weight * losses['graph_xy']
+            losses.update(graph_loss(observations))
+            losses['total'] = (losses['total'] + args.graph_xy_weight * losses['graph_xy']
                                + args.graph_step_weight * losses['graph_step']
-                               + args.confidence_weight * (losses['uav_nll'] + losses['satellite_nll']))
+                               + args.graph_rotation_weight * losses['graph_rotation']
+                               + args.graph_scale_weight * losses['graph_scale']
+                               + args.confidence_weight * losses['confidence_nll'])
         return {}, losses
 
     def forward(self, samples, step):
-        schedule = self._schedule(step)
-        if self.model.confidence is not None:
+        args = self.args
+        pre, grad = 0, args.solver_calls
+        if self.model.training and args.backprop_mode == 'rdd':
+            grad = args.rdd['grad_calls']
+            pre = random.choice(args.rdd['train_calls']) - grad
+        schedule = pre, grad
+        self.rollout_info = dict(backprop_mode=args.backprop_mode, train_solver_calls=pre + grad,
+                                 pre_calls=pre, grad_calls=grad)
+        if 'clip' in samples[0]:
             return self._graph_clip(samples[0], schedule)
         if len(samples) == 1:
             return self._window(samples[0], *schedule)
@@ -297,7 +249,7 @@ class TrainingStep(torch.nn.Module):
             self.rollout_info = schedule_info.copy()
             pred, loss = self._window(sample, *schedule)
             losses.append(loss)
-        return pred, {key: torch.stack([row[key] for row in losses]).mean() for key in losses[0]}
+        return pred, _mean_losses(losses)
 
 
 class RandomFrameBatchSampler(torch.utils.data.BatchSampler):
@@ -367,13 +319,11 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
     return int(state['step']), state.get('best_score', float('inf'))
 
 
-def configure_trainable(model, confidence_only=False):
+def configure_trainable(model):
     """Freeze the encoder/solver; train satellite modules and geometry heads."""
     model.requires_grad_(False)
     if model.confidence is not None:
         model.confidence.requires_grad_(True)
-        if confidence_only:
-            return
     for module in (model.satellite_encoder.output_projection, model.satellite_encoder.view_token,
                    model.refiner, model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
                    model.ray_head, model.depth_head, model.camera_head):
@@ -404,11 +354,11 @@ def make_args(default_config=None):
     parser.add_argument('--solver-cache-gib', type=float,
                         help='Override automatic solver cache sizing. Use 0 for full checkpointing.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
-    default_mode = 'curriculum' if defaults.get('rollout_stages') else 'rdd' if config.get('rdd') else 'full'
-    parser.add_argument('--backprop-mode', choices=('full', 'rdd', 'curriculum', 'solv3r'), default=default_mode,
-                        help='Tiled training uses the configured curriculum or the Solv3R main-stage rollout.')
+    parser.add_argument('--backprop-mode', choices=('full', 'rdd'), default='rdd' if config.get('rdd') else 'full')
+    parser.add_argument('--noise-steps', type=int, default=0)
     parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25)
-    parser.set_defaults(confidence_only=False, graph_xy_weight=.1, graph_step_weight=1., confidence_weight=.01)
+    parser.set_defaults(graph_xy_weight=.1, graph_step_weight=1.,
+                        graph_rotation_weight=1., graph_scale_weight=1., confidence_weight=.01)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.canonical_options = config.get('canonical', {})
@@ -417,18 +367,15 @@ def make_args(default_config=None):
     args.satellite_crop['tile_size'] = args.model.setdefault('tile_size', 252)
     if args.tile_angle_deg is not None:
         args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
-    if args.backprop_mode == 'solv3r':
-        args.rollout_stages = [SOLV3R_STAGE]
-    elif args.backprop_mode == 'curriculum':
-        if not defaults.get('rollout_stages'):
-            parser.error('The curriculum requires train.rollout_stages')
-    else:
-        args.rollout_stages = None
+    if args.noise_steps < 0:
+        parser.error('noise_steps cannot be negative')
     if args.model.get('pose_graph'):
-        if getattr(args, 'stream_windows', 0) < 2:
-            parser.error('Pose graph training requires at least two streaming windows')
-    elif args.confidence_only:
-        parser.error('confidence_only requires model.pose_graph')
+        if getattr(args, 'stream_windows', 0) < 2 or args.frames != 8 or args.batch_size != 1:
+            parser.error('Sim(3) training requires at least two 8-frame windows and batch size one')
+        if args.backprop_mode != 'full':
+            parser.error('Both Sim(3) training stages require full backpropagation')
+    elif args.noise_steps or getattr(args, 'stream_windows', 0):
+        parser.error('Streaming training requires model.pose_graph')
     args.rdd = config.get('rdd')
     if args.backprop_mode == 'rdd' and args.rdd is None:
         parser.error('--backprop-mode rdd requires an rdd configuration')

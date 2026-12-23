@@ -44,22 +44,21 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
     cameras = torch.full_like(sample['satellite_camera_pixels'], float('nan'), dtype=torch.float64)
     points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
+    previous_points = None
     for ids in chunk_indices(len(cameras)):
         frames = slice(ids[0], ids[-1] + 1)
         result = runner.process(sample['rgb'][frames], sample['frame_ids'][frames].tolist(),
                                 features=sample['uav_features'][frames])
         records.append(result['record'])
-        # Compose in float64 before moving to the GPU to avoid losing precision at large eastings.
-        transform = first.global_to_pixel @ result['crop'].pixel_to_global
-        for key, target in (('cameras', cameras), ('points', points)):
-            pixels = project_to_satellite(result['canonical'][key], result['output']['geo_state']['phi'])
-            affine = transform[:2].to(target)
-            target[frames] = pixels.to(target) @ affine[:, :2].T + affine[:, 2]
-    if runner.graph and records:
-        corrected = first.global_to_pixels(torch.stack(list(runner.trajectory.values()))).to(cameras)
-        n = len(corrected)
-        points[:n] += (corrected - cameras[:n]).to(points)[:, None, None, :]
-        cameras[:n] = corrected
+        if result['previous'] is not None:
+            start = ids[0] - 6
+            node = result['previous']
+            cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:-2]).to(cameras)
+            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points)).to(points)
+        node = result['current']
+        cameras[frames] = first.global_to_pixels(node.xyz).to(cameras)
+        points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])).to(points)
+        previous_points = result['canonical']['points'][:-2]
     return cameras, points, records
 
 

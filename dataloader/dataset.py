@@ -157,6 +157,8 @@ class TerraDataset(Dataset):
         sample['all_tiles_valid'] = int(sample['satellite_patch_mask'].sum()) == count
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
+        # Preserve the map orientation after the crop object is dropped by batching.
+        sample['satellite_axes_xy'] = (crop.global_to_pixel[:2, :2] * crop.gsd).float()
 
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])

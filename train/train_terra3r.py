@@ -49,6 +49,10 @@ def training_batches(loader, sampler, start, seed, window):
         epoch += 1
 
 
+def streaming_stage(args, completed):
+    return bool(getattr(args, 'stream_windows', 0)) and completed >= args.noise_steps
+
+
 def make_loaders(args, start, rank, world_size):
     split = json.loads(Path(args.split).read_text())
     data = dict(frames=args.frames, image_size=args.image_size, crop_max_side=args.crop_max_side,
@@ -56,23 +60,22 @@ def make_loaders(args, start, rank, world_size):
     options = dict(num_workers=args.num_workers, pin_memory=True)
     if args.num_workers:
         options.update(prefetch_factor=1, multiprocessing_context='spawn')
-    if getattr(args, 'stream_windows', 0):
+    if streaming_stage(args, start):
         from .streaming import stream_batches
-        windows = stream_batches(args, split['train'], start, options)
-    else:
-        train = TerraDataset(split['train'], stride=args.stride,
-                             tile_expand_prob=getattr(args, 'tile_expand_prob', 0.), **data)
-        sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
-        batches = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
-                                          args.frames, args.seed + rank)
-        loader = DataLoader(train, batch_sampler=batches, collate_fn=window_batch,
-                            persistent_workers=args.num_workers > 0, **options)
-        window = args.tile_balance_window if world_size > 1 else 1
-        windows = training_batches(loader, sampler, start, args.seed, max(1, window))
+        return stream_batches(args, split['train'], start - args.noise_steps, options), None
+    train = TerraDataset(split['train'], stride=args.stride,
+                         tile_expand_prob=getattr(args, 'tile_expand_prob', 0.), **data)
+    sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
+    batches = RandomFrameBatchSampler(sampler, args.batch_size, args.min_frames or args.frames,
+                                      args.frames, args.seed + rank)
+    loader = DataLoader(train, batch_sampler=batches, collate_fn=window_batch,
+                        persistent_workers=args.num_workers > 0, **options)
+    window = args.tile_balance_window if world_size > 1 else 1
+    windows = training_batches(loader, sampler, start, args.seed, max(1, window))
     val_loader = None
     if getattr(args, 'satellite_ablation', False) and len({Path(p).parent.name for p in split['val']}) < 2:
         raise ValueError('Wrong-satellite validation requires at least two validation scenes')
-    if rank == 0 and not args.confidence_only:
+    if rank == 0:
         val = TerraDataset(split['val'], stride=args.val_stride, **data)
         if args.val_max_windows is not None:
             count = min(len(val), args.val_max_windows)
@@ -123,7 +126,6 @@ def main(default_config=None):
     torch.cuda.set_device(device)
     dist.init_process_group(backend='nccl')
     rank, world_size = dist.get_rank(), dist.get_world_size()
-    streaming = bool(getattr(args, 'stream_windows', 0))
     deadline = datetime.fromisoformat(args.stop_at).timestamp() if getattr(args, 'stop_at', None) else None
     if deadline and world_size != 1:
         raise ValueError('Wall-clock stop requires single-GPU training')
@@ -132,7 +134,7 @@ def main(default_config=None):
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
-                        trainable='confidence_only' if args.confidence_only else 'frozen_solver_trainable_satellite_and_geometry_heads')
+                        trainable='frozen_solver_trainable_satellite_and_geometry_heads')
         (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
 
     def write_log(record):
@@ -142,7 +144,7 @@ def main(default_config=None):
     model = Terra3RNetwork(**args.model)
     if not args.resume:
         load_base(model, args.checkpoint)
-    configure_trainable(model, args.confidence_only)
+    configure_trainable(model)
     model.to(device).train()
     keep_frozen_eval(model)
     criterion = Terra3RLoss(**config['loss'], canonical_options=args.canonical_options,
@@ -157,7 +159,7 @@ def main(default_config=None):
     start, best_score = 0, float('inf')
     if args.resume:
         start, best_score = load_training_state(args.resume, model, criterion, optimizer, scheduler, args, rank)
-        if streaming:
+        if streaming_stage(args, start):
             for group, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
                 group['lr'] = base_lr * schedule(start)
         # A new output directory tracks its own best score when the objective changes.
@@ -169,6 +171,7 @@ def main(default_config=None):
     if world_size > 1:
         train = DistributedDataParallel(module, device_ids=[device.index], broadcast_buffers=False,
                                         gradient_as_bucket_view=True, find_unused_parameters=True)
+    streaming = streaming_stage(args, start)
     windows, val_loader = make_loaders(args, start, rank, world_size)
     if streaming:
         from .streaming import validate_stream
@@ -184,7 +187,8 @@ def main(default_config=None):
     for step in progress:
         number = step + 1
         stopping = deadline is not None and time.time() >= deadline
-        validate = number % args.validate_every == 0 or number == args.steps or stopping
+        switching = not streaming and streaming_stage(args, number)
+        validate = switching or number % args.validate_every == 0 or number == args.steps or stopping
         log_step = number % args.log_every == 0 or validate
         measure = rank == 0 and log_step
         if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
@@ -210,8 +214,7 @@ def main(default_config=None):
             if streaming:
                 module.rollout_info['history_grad_norm'] = float(module_grad_norm(model.satellite_encoder.history_proj))
             if model.confidence is not None:
-                module.rollout_info.update(uav_conf_grad_norm=float(module_grad_norm(model.confidence.uav)),
-                                           sat_conf_grad_norm=float(module_grad_norm(model.confidence.satellite)))
+                module.rollout_info['conf_grad_norm'] = float(module_grad_norm(model.confidence))
             cross_norm = module_grad_norm(model.refiner.uav_cross, model.refiner.satellite_cross)
             height_norm = module_grad_norm(model.satellite_height_head)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
@@ -228,7 +231,8 @@ def main(default_config=None):
             speed = processed * world_size / (now - last_time)
             last_time, processed = now, 0
             metrics = training_metrics(pred, losses, samples, args, optimizer, events)
-            write_log(dict(split='train', step=number, windows_per_second=speed, data_time_ms=data_ms,
+            write_log(dict(split='train', step=number, stage='stream_sim3' if streaming else 'noisy_prior',
+                           windows_per_second=speed, data_time_ms=data_ms,
                            solver_calls=module.rollout_info['train_solver_calls'], grad_norm=float(grad_norm),
                            cross_grad_norm=float(cross_norm), sat_height_grad_norm=float(height_norm),
                            **metrics, **module.rollout_info, **peaks))
@@ -237,6 +241,13 @@ def main(default_config=None):
         if not validate:
             continue
 
+        if switching:
+            from .streaming import validate_stream
+            # The completed noise checkpoint starts the stream sampler at clip zero.
+            streaming = True
+            best_score = float('inf')
+            del windows, val_loader
+            windows, val_loader = make_loaders(args, number, rank, world_size)
         optimizer.zero_grad(set_to_none=True)
         rank_rng = [None] * world_size
         dist.all_gather_object(rank_rng, dict(torch=torch.get_rng_state(), python=random.getstate(),
