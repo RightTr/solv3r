@@ -18,7 +18,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
-from terra3r.pose_graph import Sim3Graph, observe
+from terra3r.pose_graph import CONF_KEYS, Sim3Graph, observe
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample, roll_pitch_from_up
@@ -28,7 +28,7 @@ from train.terra3r_utils import predict
 
 def load_inference_model(weights, config):
     config = dict(config)
-    config.pop('sah_key_rope', None)  # Retired flag in saved checkpoint metadata.
+    config.pop('sah_iterations', None)  # Legacy checkpoints now use a single readout.
     model = Terra3RNetwork(**config)
     state = dict(weights)
     if 'refiner.satellite_gates' in state:
@@ -79,7 +79,7 @@ def next_window_state(node, canonical, prior):
     roll, pitch = roll_pitch_from_up(rotation[2])
     right = rotation[:2, 0]
     heading = float(torch.atan2(right[1], right[0])) if right.norm() > 1e-8 else prior.heading
-    points = node.transform(canonical['points'][-2:])
+    points = node.transform(canonical['points'][-2:], slice(-2, None))
     height = node.xyz[6, 2] - points[0, ..., 2]
     valid = torch.isfinite(height) & (height > 1e-3)
     agl = float(height[valid].median()) if valid.any() else prior.agl
@@ -161,10 +161,12 @@ class Terra3rStreaming:
         if self.graph:
             self.pending_ids = frame_ids[:-2]
             rotations = torch.cat((previous.rotations[:-2], current.rotations)) if previous else current.rotations
+            scales = torch.cat((previous.log_scale[:-2], current.log_scale)) if previous else current.log_scale
             record.update(graph_frame_ids=ids, graph_xy_m=updated[:, :2].tolist(), graph_xyz_m=updated.tolist(),
                           graph_z_reference='first_camera', graph_rotations=rotations.tolist(),
-                          graph_scales_m=[float(w.log_scale.exp()) for w in (previous, current) if w],
-                          xy_precision=float(raw.precision[0]), scale_precision=float(raw.precision[1]))
+                          graph_scales_m=scales.exp().tolist(),
+                          frame_gravity_conf=raw.conf[:, 3].tolist(), frame_scale_conf=raw.conf[:, 1].tolist(),
+                          **{k: float(output['geo_state'][k]) for k in CONF_KEYS})
         record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                       encoded_tiles=self.tile_memory.encoded_last,
                       cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
@@ -267,19 +269,19 @@ def main():
                 log.write(json.dumps(result['record'], allow_nan=False) + '\n'); log.flush()
                 crop, canonical = result['crop'], result['canonical']
                 for i, frame in enumerate(ids):
-                    pending[frame] = (canonical['points'][i], images[i].permute(1, 2, 0).cpu(), runner.windows - 1)
+                    pending[frame] = (canonical['points'][i], images[i].permute(1, 2, 0).cpu(), runner.windows - 1, i)
                 # Write each cloud once its camera is final, including the last eight at EOF.
                 cutoff = ids[0] if runner.graph else ids[6]
                 for frame in list(pending):
                     if frame >= cutoff and ids != indices[-1]:
                         continue
-                    cloud, rgb, window = pending.pop(frame)
+                    cloud, rgb, window, index = pending.pop(frame)
                     node = result['current'] if window == runner.windows - 1 else result['previous']
-                    world = node.transform(cloud).cpu()
+                    world = node.transform(cloud, index).cpu()
                     np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
                         xy_m=world[..., :2].numpy(),
                         **({'z_from_start_m': world[..., 2].numpy()} if runner.graph else {}),
-                        z_relative_m=(world[..., 2] - float(node.translation[2])).numpy(),
+                        z_relative_m=(world[..., 2] - float(node.translation[0, 2])).numpy(),
                         rgb=rgb.numpy(), window=window)
                 print(f"chunk {runner.windows}: frames {ids[0]}–{ids[-1]}, crop={crop.crop_id}")
         with (out / 'trajectory.csv').open('w', newline='') as handle:

@@ -106,8 +106,8 @@ def training_metrics(pred, losses, samples, args, optimizer, events):
     sample = samples[-1]
     times = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
     rates = {group['name']: group['lr'] for group in optimizer.param_groups}
-    if 'clip' in sample:
-        metrics = dict(frames=8 if 'window' in sample else 6 * sample['stream'].index + 2)
+    if 'stream' in sample:
+        metrics = dict(frames=len(sample['frame_ids']))
     else:
         metrics = dict(frames=len(sample['frame_ids']), **geometry_metrics(pred, sample),
                        **alignment_metrics(pred, sample, args.canonical_options),
@@ -209,7 +209,7 @@ def main(default_config=None):
             events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
             pred, losses = train(samples, step)
-        processed += module.rollout_info.get('clip_windows', len(samples))
+        processed += len(samples)
         if measure:
             events[1].record()
         losses['total'].backward()

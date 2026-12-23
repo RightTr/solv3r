@@ -39,13 +39,10 @@ torchrun --standalone --nproc_per_node=1 -m train.train_terra3r \
   --config train/config/tiles.json
 ```
 
-To compare a single SAH pass with four shared-weight passes, run each
-experiment separately. Both use the two-stage schedule below and write to
-separate directories under `experiments/terra3r_sim3_sah_*`.
+For Stage 2 alone, initialize from the Stage 1 checkpoint.
 
 ```bash
-TERRA_CONFIG=train/config/sah_single.json bash train/run.sh
-TERRA_CONFIG=train/config/sah_refine4.json bash train/run.sh
+TERRA_CONFIG=train/config/sah_keyrope_stage2_20k.json bash train/run.sh --checkpoint /path/to/stage1.pt
 ```
 
 Set the data split and released base checkpoint paths in the configuration.
@@ -58,12 +55,12 @@ schedule. `train/config/pose_graph.json` points to the same two-stage config.
 | Optimizer steps | Training input per GPU | Updates |
 | --- | --- | --- |
 | 1–20,000 | One 8-frame window with a noisy pose prior | Geometry, alignment, height, matching and confidence |
-| 20,001–80,000 | Five overlapping windows from 32 frames | Joint streaming and Sim(3) graph losses |
+| 20,001–80,000 | One 8-frame window per update, five windows per 32-frame clip | Joint streaming and Sim(3) graph losses |
 
-Stage one calibrates XY and log-scale precision from the final SAH estimate
-using Gaussian NLL with `train.confidence_weight` (default 0.01). Detached
-features and residuals isolate this loss to the confidence head. Stage two
-uses the same calibration once per window with joint feature gradients.
+Stage one calibrates the four confidence outputs with Gaussian NLL and
+`train.confidence_weight` (default 0.01). Detached features and residuals
+isolate this loss to the confidence heads. Stage two backpropagates through
+the current window's features while keeping calibration targets detached.
 
 Both stages backpropagate through all 16 solver calls per window. The
 transition preserves model weights, optimizer moments and scheduler state.
@@ -87,13 +84,12 @@ the head. Normal streaming inference skips it.
 
 ### Streaming training
 
-Each clip starts with one noisy prior. Subsequent windows reuse both
-overlapping UAV residuals, satellite memory and the optimized camera pose.
-All five windows share one backward pass and one optimizer step. Activation
-checkpointing recomputes solver states during backward. Gradients cross
-window boundaries through the UAV residuals, satellite features, continuous
-pose prior and graph. Tile selection and crop bounds are discrete.
-Each new clip starts with empty memory.
+Each 32-frame clip starts with a noisy prior and empty memory. Windows
+cover frames 0–7, 6–13, 12–19, 18–25 and 24–31. Each window runs 16 solver
+calls, one SAH readout, one backward pass and one optimizer step. The next
+window inherits the two overlapping UAV residuals, satellite memory, pose
+prior and graph state. All inherited tensors are detached at the boundary.
+A complete clip therefore advances the learning rate schedule five steps.
 
 Set `validation.stream_val_windows` to a mapping such as
 `{"default": 10, "industrial9": 50}`. Each scene uses the first validation
@@ -116,30 +112,45 @@ GPUS=1 bash train/run.sh --noise-steps 0 --checkpoint /path/to/model.pt
 Use `--resume` only with matching model and optimizer groups. Loading an
 old XY graph with `--checkpoint` replaces its confidence heads.
 
-Each node maps canonical geometry to metric coordinates. SAH predicts XY
-and yaw corrections. Gravity and yaw determine the initial rotation.
+Each frame has its own Sim(3) node mapping canonical geometry to metric
+coordinates. Frames share one SAH XY and yaw observation per window.
+The graph divides its weight across the nodes so the observation counts
+once. Each frame supplies its own gravity, scale and confidence estimates.
 The canonical scale in metres is the predicted pixel scale times GSD.
-Learned inverse variances weight XY (shared per axis) and log scale, with
-initial standard deviations of 0.8 m and 0.05. Rotation uses a fixed
-standard deviation of 0.05 rad.
+The RoPE view query predicts `xy_conf` and `yaw_conf`. A separate head
+predicts tilt and log-scale variances for every frame. The window variance
+is the mean predicted variance plus the mean squared deviation from the
+window prediction. Tilt uses half the squared up-vector distance in the
+shared reconstruction frame, accounting for two tilt axes. The deviations
+are detached. The graph uses `frame_gravity_conf` and `frame_scale_conf`
+from the individual variances including each frame's deviation. The pooled
+`gravity_conf` and `scale_conf` remain available as window summaries.
+Initial standard deviations are 0.8 m per horizontal axis, 0.05 rad for
+yaw and tilt, and 0.05 for log scale. Loading an older joint confidence
+head initializes both new heads from scratch.
 
 The graph fixes the first camera at Z = 0. Each subsequent window starts
 at the preceding window's predicted height for the shared camera. Overlap
 constraints refine relative heights. No absolute elevation enters the graph
 or the alignment head. Vertical drift can accumulate over long sequences.
 
-Four damped Gauss–Newton iterations jointly refine two consecutive nodes.
+Four damped Gauss–Newton iterations refine the eight nodes in the first
+window, then sixteen nodes across two consecutive windows. Adjacent nodes
+within a window have a soft constraint on their canonical-to-map transforms.
 Each shared frame constrains camera position, camera orientation and the
 log median distance to the observed surface. This compares physical ranges
 across windows with different canonical scales. The preceding finalized
 overlap anchors the active pair. Each update finalizes six cameras and
 revises the last eight. The revised pose and footprint drive the next crop.
 
-Training supervises optimized XY, relative XYZ displacement, rotation and
-log scale. Gaussian negative log likelihood calibrates XY and scale.
+Training supervises optimized XYZ translation, frame-to-frame XYZ
+displacement, full rotation and log scale. Ground-truth Z is relative to
+the first frame of the clip. The graph receives no ground-truth heights.
+Gaussian negative log likelihood calibrates all four confidence outputs.
 For graph runs, `windows.jsonl` includes `graph_xyz_m` with Z relative to
 the first camera, `graph_rotations` (camera to world), `graph_frame_ids`,
-window scales in chronological order and both precisions. The CSV and
+and `graph_scales_m` in the same frame order. Raw frame confidences follow
+the current window's `frame_ids`. The CSV and
 point clouds use the same final transforms.
 
 For multi-GPU tile training, each rank groups four prefetched batches and
@@ -191,16 +202,22 @@ up vector, which its predicted camera-to-world rotation maps into the common
 reconstruction frame before averaging and normalization. GSD converts pixels
 to metres outside the decoder.
 
+For S frames the decoder returns `frame_gravity_camera` and `frame_gravity`
+as S × 3 up vectors in camera and shared reconstruction coordinates.
+`frame_scale` is S × 1 in pixels per canonical unit and `frame_log_scale`
+is its natural logarithm. Streaming projections and graph observations use each frame’s values.
+Offline alignment retains the window-level `gravity` and `log_scale`.
+
 Direct supervision for the two shared heads uses `gravity_weight` and
-`scale_weight` in `loss.geometry_weights`. The four-pass tile config and
+`scale_weight` in `loss.geometry_weights`. The tile config and
 the streaming fine-tune use 0.5 for each. Omitted weights default to zero.
-All four SAH passes share a single gravity and scale estimate. The gravity target
-is map +Z expressed in camera 0 and rotated into the reconstruction frame
-with the detached predicted camera rotation. The scale target is the log
-of the GT canonical first-camera radius in metres divided by map GSD.
-Smooth L1 penalizes the unit-vector distance and log-scale residual once
-per window, with beta 0.02 and 0.05 respectively. Logs report
-`gravity_error_deg` and `scale_rel_error` (a fraction).
+Each frame receives independent supervision before window aggregation.
+Its camera-space up target is the third row of its ground-truth camera-to-world
+rotation. All frames estimate the same canonical unit, so each log-scale target
+is the log of the first-camera canonical radius in metres divided by map GSD.
+The loss averages per-frame Smooth L1 penalties over valid targets, using beta
+0.02 for up-vector distance and 0.05 for log scale. Logs report the frame
+means of `gravity_error_deg` and `scale_rel_error` (a fraction).
 
 The frozen DINO encoder interpolates its pretrained position table over
 each 3×3 neighbourhood. Each tile always uses the centre of that grid.
@@ -217,19 +234,10 @@ and yaw (radians). The decoder rotates the translation back to map axes
 before adding it to the prior. All three residuals start at zero. Without a
 prior, the reference is the mosaic centre with yaw zero.
 
-The tile experiment sets `model.sah_iterations` to 4.
-Each pass feeds the updated view into the shared head against fixed spatial
-tokens. The decoder recomputes both position encodings from the updated XY and yaw.
 The tile config adds direct first-camera XY (Smooth L1 in 512-pixel units)
 and yaw (1 − cos of the angular error) losses with weights 0.5 each.
 Yaw uses the GT map orientation in the detached first-camera reconstruction frame.
-Training averages these and the camera XY and point XYZ projection losses
-across all four passes with normalized weights proportional to
-`[gamma³, gamma², gamma, 1]`, where `loss.sah_loss_gamma` is 0.8. Omitting
-the setting keeps final-pass supervision. Geometry, height and matching are
-computed once. Validation scores the final estimate and logs mean camera XY
-error after each pass in `sah_camera_xy_error_m_by_iteration`. Checkpoints
-without an iteration count retain one pass.
+The single SAH prediction also receives camera XY and point XYZ projection losses.
 
 The absolute-position model from commit `9e03c3c` uses different matching
 and alignment heads. Use that revision to evaluate its checkpoints.

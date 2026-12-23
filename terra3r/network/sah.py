@@ -63,15 +63,22 @@ class SatelliteAlignmentHead(nn.Module):
         return xy, yaw, view
 
 
+def frame_axes(phi, frame_gravity):
+    """Satellite X, Y and up axes with one heading reference for the entire window."""
+    up = F.normalize(frame_gravity, dim=-1)
+    # Choose the reference once so noisy frames cannot flip the heading at the .9 threshold.
+    ex, ey = up.new_tensor((1., 0., 0.)), up.new_tensor((0., 1., 0.))
+    ref = torch.where(phi[0].abs() < .9, ex, ey)
+    a = F.normalize(ref - (ref * up).sum(-1, keepdim=True) * up, dim=-1)
+    b = torch.cross(up, a, dim=-1)
+    c, s = phi[3:5].to(up).unbind()
+    return torch.stack((c * a + s * b, s * a - c * b, up), 1)
+
+
 def satellite_axes(phi):
     phi = activate_phi(phi)
-    gravity = phi[:3]
-    ex, ey = gravity.new_tensor((1., 0., 0.)), gravity.new_tensor((0., 1., 0.))
-    reference = torch.where(gravity[0].abs() < .9, ex, ey)
-    a = F.normalize(reference - (reference * gravity).sum() * gravity, dim=-1)
-    b = torch.cross(gravity, a, dim=-1)
-    cos, sin = phi[3], phi[4]
-    return phi, gravity, cos * a + sin * b, sin * a - cos * b
+    x, y, up = frame_axes(phi, phi[None, :3])[0].unbind()
+    return phi, up, x, y
 
 
 def project_to_satellite(points, phi):

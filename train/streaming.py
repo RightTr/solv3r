@@ -1,4 +1,4 @@
-"""Full-clip streaming training and fixed-trajectory evaluation."""
+"""Truncated streaming training and fixed-trajectory evaluation."""
 import json
 import math
 from pathlib import Path
@@ -13,7 +13,7 @@ from terra3r.pose_graph import Sim3Graph
 
 
 def alignment_prior(node, crop):
-    """Differentiable frame-six pose in the new, discretely selected raster."""
+    """Frame-six pose in the new, discretely selected raster."""
     rotation = node.rotations[6]
     up = rotation[2]
     # Match satellite_axes' horizontal reference for near-vertical camera X.
@@ -26,7 +26,7 @@ def alignment_prior(node, crop):
 
 
 class StreamClip:
-    """Retain recurrent gradients for one clip, then start a fresh graph."""
+    """Carry observations across windows, truncating gradients at every update."""
     def __init__(self, manager, crop, prior):
         self.manager, self.crop, self.prior = manager, crop, prior
         self.graph = Sim3Graph()
@@ -34,13 +34,14 @@ class StreamClip:
         self.offset = self.current = None
         self.index = 0
 
-    def advance(self, current, canonical, z, x0, info):
-        self.current = current
-        self.offset = z[-2:] - x0[-2:]
-        self._select_crop(current, canonical, info)
-
     @torch.no_grad()
-    def _select_crop(self, current, canonical, info):
+    def advance(self, current, canonical, z, x0, info):
+        # Keep the live window intact for its loss and only detach the next window's inputs.
+        self.current = current.detach()
+        self.graph.pending = self.graph.pending.detach()
+        if self.graph.boundary is not None:
+            self.graph.boundary = self.graph.boundary.detach()
+        self.offset = z[-2:] - x0[-2:]
         self.prior, self.footprint = next_window_state(current, canonical, self.prior)
         xy = current.xyz[:, :2]
         if self.index:
@@ -61,7 +62,7 @@ class StreamClip:
             TerraDataset.supervise_crop(sample, self.manager, self.crop, self.prior)
             if self.current is not None:
                 sample['alignment_init'] = alignment_prior(self.current, self.crop)
-            sample.update(stream=self, tile_memory=self.memory)
+            sample.update(stream=self, tile_memory=self.memory, clip_origin_z=clip['absolute_poses'][0, 2, 3])
             yield sample
 
 
@@ -73,8 +74,7 @@ def stream_batches(args, paths, start, options):
     indices = []
     loader = DataLoader(dataset.dataset, sampler=indices, batch_size=None,
                         persistent_workers=args.num_workers > 0, **options)
-    online = getattr(args, 'stream_step_per_window', False)
-    epoch, skip = divmod(start // args.stream_windows if online else start, len(sampler))
+    epoch, skip = divmod(start // args.stream_windows, len(sampler))
     while True:
         sampler.set_epoch(epoch)
         # Skip already consumed clips before decoding the video.
@@ -84,21 +84,8 @@ def stream_batches(args, paths, start, options):
             manager, crop, prior = dataset.initial_crop(clip, seed)
             if crop is not None:
                 stream = StreamClip(manager, crop, prior)
-                if online:
-                    for sample in stream.windows(clip):
-                        yield [dict(stream=stream, clip=clip, window=sample)]
-                        # Keep the overlap and graph boundary as observations for the next update.
-                        stream.offset = stream.offset.detach()
-                        stream.memory.hidden = {k: v.detach() for k, v in stream.memory.hidden.items()}
-                        if stream.memory.view is not None:
-                            stream.memory.view = stream.memory.view.detach()
-                        for node in (stream.current, stream.graph.pending):
-                            for key, value in vars(node).items():
-                                setattr(node, key, value.detach())
-                        if stream.graph.boundary is not None:
-                            stream.graph.boundary = stream.graph.boundary.detach()
-                else:
-                    yield [dict(stream=stream, clip=clip)]
+                for sample in stream.windows(clip):
+                    yield [sample]
         epoch += 1
         skip = 0
 

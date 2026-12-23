@@ -40,24 +40,25 @@ def satellite_image(path, patch_size):
     return torch.from_numpy(pixels).permute(2, 0, 1).float() / 255
 
 
-def archive_window(directory, ids, output, images, state, rotation=None, translation=0):
-    """Write all finite points in the fixed bootstrap canonical frame."""
+def archive_frame(directory, frame_id, xyz, image, pose):
+    xyz = xyz.reshape(-1, 3)
+    color = image.permute(1, 2, 0).reshape(-1, 3).to(xyz.device)
+    valid = torch.isfinite(xyz).all(-1)
+    np.savez_compressed(directory / f'{int(frame_id):08d}.npz',
+                        points=xyz[valid].cpu().numpy(),
+                        rgb=(color[valid].clamp(0, 1) * 255).byte().cpu().numpy(),
+                        pose=pose.cpu().numpy())
+
+
+def archive_window(directory, ids, output, images, state):
+    """Write offline points in the shared canonical frame."""
     poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
-    points = output['world_points'].float()
     origin, scale = state.canonical_origin, state.canonical_scale
-    if rotation is None:
-        rotation = torch.eye(3, device=points.device)
     for i, frame_id in enumerate(ids):
-        xyz = ((points[i].reshape(-1, 3) - origin) / scale) @ rotation.T + translation
-        color = images[i].permute(1, 2, 0).reshape(-1, 3).to(xyz.device)
-        valid = torch.isfinite(xyz).all(-1)
+        xyz = (output['world_points'][i].float() - origin) / scale
         pose = poses[i].clone()
-        pose[:3, :3] = rotation @ pose[:3, :3]
-        pose[:3, 3] = rotation @ ((pose[:3, 3] - origin) / scale) + translation
-        np.savez_compressed(directory / f'{int(frame_id):08d}.npz',
-                            points=xyz[valid].cpu().numpy(),
-                            rgb=(color[valid].clamp(0, 1) * 255).byte().cpu().numpy(),
-                            pose=pose.cpu().numpy())
+        pose[:3, 3] = (pose[:3, 3] - origin) / scale
+        archive_frame(directory, frame_id, xyz, images[i], pose)
 
 
 def add_map_overlay(out, satellite, bounds, c2w):
@@ -148,33 +149,50 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
     prior = InitialPosePrior(center, 0., 0., 0., 1., torch.eye(3))
     solver = Terra3rIncremental(model, manager, prior, initial_crop=crop, bootstrap_calls=args.bootstrap_calls,
                                        incremental_calls=args.calls, canonical_options=options)
+    pending = None
     height = 0.
+
+    def write_frames(node, data, count):
+        # Convert each corrected map transform back to the fixed bootstrap frame for export_result.
+        frame_ids, points, rgb = data
+        rotations = base_rotation.T @ node.rotations
+        centers = (node.xyz - base_center) @ base_rotation / base_scale
+        for i in range(count):
+            world = node.transform(points[i], i)
+            xyz = (world - base_center) @ base_rotation / base_scale
+            pose = torch.cat((rotations[i], centers[i, :, None]), 1)
+            archive_frame(archive, frame_ids[i], xyz.float(), rgb[i], pose.float())
+
     for ids in chunk_indices(len(paths)):
         images = load_images([paths[i] for i in ids], size).to(device)
         result = solver.process(images, ids)
-        crop, geo = result['crop'], result['canonical']
-        phi, gravity, x_axis, y_axis = satellite_axes(result['output']['geo_state']['phi'])
-        axes = (crop.pixel_to_global[:2, :2] / crop.gsd).to(phi) @ torch.stack((x_axis, y_axis))
-        rotation = torch.vstack((axes, gravity))
-        scale = phi[5].exp() * crop.gsd
-        center = crop.pixels_to_global(phi[6:8]).to(phi)
+        geo, node = result['canonical'], result['current']
         if ids[0] == 0:
-            # The first tile mosaic may be larger than the original input raster.
+            crop = result['crop']
+            phi, gravity, x_axis, y_axis = satellite_axes(result['output']['geo_state']['phi'])
+            axes = (crop.pixel_to_global[:2, :2] / crop.gsd).to(phi) @ torch.stack((x_axis, y_axis))
+            base_rotation = torch.vstack((axes, gravity)).double()
+            base_scale = phi[5].double().exp() * crop.gsd
+            base_center = F.pad(crop.pixels_to_global(phi[6:8]).to(base_rotation), (0, 1))
             raster_phi = phi.clone()
             raster_phi[5] += float(np.log(crop.gsd))
-            raster_phi[6:8] = center * center.new_tensor([1., -1.])
+            raster_phi[6:8] = base_center[:2] * phi.new_tensor([1., -1.])
             base = Terra3rOfflineState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
-                                     torch.tensor(origin, dtype=torch.float64), (h, w))
-            base_rotation, base_scale, base_center = rotation, scale, center
-        offset = torch.cat((center - base_center, phi.new_tensor([height])))
-        translation = base_rotation.T @ offset / base_scale
-        state = Terra3rOfflineState(geo['origin'], geo['scale'] * base_scale / scale, phi,
-                                  base.satellite_gsd, base.satellite_origin_xy, base.satellite_hw)
-        archive_window(archive, ids, result['output'], images, state, base_rotation.T @ rotation, translation)
-        height += float((geo['cameras'][-2] @ gravity) * scale)
+                                      torch.tensor(origin, dtype=torch.float64), (h, w))
+        if pending is not None:
+            write_frames(result['previous'], pending, len(ids) - 2)
+        data = ids, geo['points'], images
+        if solver.graph:
+            pending = data
+        else:
+            node = node.with_z(node.translation.new_tensor(height))
+            write_frames(node, data, len(ids))
+            height = float(node.xyz[-2, 2])
         if args.animate:
             xy = torch.stack(list(solver.trajectory.values())) * torch.tensor(gsd) + base.satellite_origin_xy
             history.append({'frames': len(xy), 'cameras': xy.tolist()})
+    if pending is not None:
+        write_frames(node, pending, len(ids))
     return base
 
 
