@@ -22,8 +22,9 @@ class Terra3RLoss(nn.Module):
         self.alignment_weights = alignment_weights
         self.canonical_options = canonical_options or {}
 
-    def forward(self, outputs, targets):
-        canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **self.canonical_options)
+    def forward(self, outputs, targets, *, canonical=None, return_scale_target=False):
+        if canonical is None:
+            canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **self.canonical_options)
         alignment = satellite_loss(outputs, targets, self.alignment_weights, canonical=canonical)
         height = satellite_height_loss(outputs['geo_state']['satellite_height'], targets)
         geometry = relative_geometry_loss(outputs, targets, canonical=canonical,
@@ -34,4 +35,7 @@ class Terra3RLoss(nn.Module):
         if self.lambda_matching:
             auxiliary = matching_loss(outputs['geo_state']['matching'], targets, self.patch_size, self.matching_queries)
             total = total + self.lambda_matching * auxiliary['match_loss']
-        return {'total': total, **geometry, **alignment, **height, **auxiliary}
+        # Keep the public metric dictionary scalar even when supervision is per camera.
+        target = geometry.pop('frame_gt_scale_m', geometry['geo_gt_scale_m'])
+        losses = {'total': total, **geometry, **alignment, **height, **auxiliary}
+        return (losses, target) if return_scale_target else losses

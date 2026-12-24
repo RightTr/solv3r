@@ -37,13 +37,14 @@ class SatelliteMatchingHead(nn.Module):
         calibrated inlier probability. No sub-pixel refinement is performed.
         """
         uav, satellite = descriptors['uav'], descriptors['satellite']
+        if not satellite_mask.any():
+            empty = uav.new_empty((0, 2))
+            return dict(frame_ids=empty.new_empty(0, dtype=torch.long), uav_xy=empty,
+                        satellite_xy=empty.clone(), confidence=uav.new_empty(0))
         frame_ids, uav_points, sat_points, confidences = [], [], [], []
         for frame, features in enumerate(uav):
             similarity = features.float() @ satellite.float().T
             logits = (similarity / self.temperature).masked_fill(~satellite_mask[None], -torch.inf)
-            # Skip crops with no usable satellite patches before softmax.
-            if not satellite_mask.any():
-                continue
             reverse_logits = logits.masked_fill(~satellite_mask[None], 0.)
             confidence = logits.softmax(-1) * reverse_logits.softmax(-2)
             scores, target = confidence.max(-1)
@@ -56,10 +57,9 @@ class SatelliteMatchingHead(nn.Module):
             uav_points.append(torch.stack((source % uav_grid[1], source // uav_grid[1]), -1))
             sat_points.append(descriptors['xy'][target])
             confidences.append(scores[keep])
-        empty_xy = uav.new_empty((0, 2))
         return {
-            'frame_ids': torch.cat(frame_ids) if frame_ids else torch.empty(0, device=uav.device, dtype=torch.long),
-            'uav_xy': (torch.cat(uav_points).float() + .5) * patch_size - .5 if uav_points else empty_xy,
-            'satellite_xy': (torch.cat(sat_points).float() + .5) * patch_size - .5 if sat_points else empty_xy.clone(),
-            'confidence': torch.cat(confidences) if confidences else uav.new_empty(0),
+            'frame_ids': torch.cat(frame_ids),
+            'uav_xy': (torch.cat(uav_points).float() + .5) * patch_size - .5,
+            'satellite_xy': (torch.cat(sat_points).float() + .5) * patch_size - .5,
+            'confidence': torch.cat(confidences),
         }

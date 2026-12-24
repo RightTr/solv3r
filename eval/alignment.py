@@ -1,7 +1,7 @@
 """Project decoded UAV geometry into satellite pixels and metric coordinates."""
 import torch
 from terra3r.network.cameras import pose_enc_to_extri_intri
-from terra3r.network.sah import project_to_satellite, pixels_to_world_xy
+from terra3r.network.sah import project_window, pixels_to_world_xy
 
 
 def global_alignment(output, origin, scale, phi, gsd=None, satellite_origin=None, crop=None):
@@ -13,8 +13,7 @@ def global_alignment(output, origin, scale, phi, gsd=None, satellite_origin=None
     pose = pose_enc_to_extri_intri(output['pose_enc'].float())[0].clone()
     pose[..., :3, 3] = (pose[..., :3, 3] - origin) / scale
     points = (output['world_points'].float() - origin) / scale
-    camera_pixels = project_to_satellite(pose[..., :3, 3], phi)
-    points_pixels = project_to_satellite(points, phi)
+    camera_pixels, points_pixels = project_window(output['geo_state'], pose[..., :3, 3], points)
     if crop is None:
         if gsd is None or satellite_origin is None:
             raise ValueError('legacy alignment requires gsd and satellite_origin')

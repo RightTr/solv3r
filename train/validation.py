@@ -6,7 +6,7 @@ from itertools import zip_longest
 import torch
 import torch.nn.functional as F
 
-from terra3r.network.sah import activate_phi, project_to_satellite
+from terra3r.network.sah import frame_projection, project_window, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 from tqdm.auto import tqdm
 
@@ -79,11 +79,9 @@ def alignment_metrics(pred, sample, canonical_options=None):
 
 def alignment_projection(pred, sample, canonical_options=None):
     """Use the same SAH projection and in-crop point selection for metrics and exports."""
-    phi = pred['geo_state']['phi'].detach().float()
     canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
-    predicted = project_to_satellite(canonical['cameras'], phi)
+    predicted, predicted_points = project_window(pred['geo_state'], canonical['cameras'], canonical['points'])
     mask_points = sample['satellite_point_mask'].bool()
-    predicted_points = project_to_satellite(canonical['points'], phi)
     truth_points = sample['satellite_point_pixels'].float()
     h, w = sample['satellite'].shape[-2:]
     mask_points = (mask_points & torch.isfinite(predicted_points).all(-1) & torch.isfinite(truth_points).all(-1)
@@ -110,16 +108,15 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
         'point_inside_dop_fraction_by_frame': (point_coverage.flatten(1).sum(1) /
                                                 depth_valid.flatten(1).sum(1).clamp_min(1)).tolist(),
     }
-    initial = pred['geo_state'].get('alignment_init', sample.get('alignment_init'))
-    initial_metrics = {}
-    if initial is not None:
-        initial = activate_phi(torch.as_tensor(initial, device=canonical['cameras'].device, dtype=torch.float32))
-        initial_pixels = project_to_satellite(canonical['cameras'], initial)
-        initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
-        initial_metrics.update(first_camera_metrics(sample, initial_pixels[0], predicted[0]))
-        if initial_mask.any():
-            initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
-            initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])
+    state = pred['geo_state']
+    initial = state['alignment_init']
+    initial_pixels = (state['frame_priors'][:, 6:8] if 'frame_priors' in state
+                      else project_to_satellite(canonical['cameras'], initial))
+    initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
+    initial_metrics = first_camera_metrics(sample, initial_pixels[0], predicted[0])
+    if initial_mask.any():
+        initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
+        initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])
     if not mask.any():
         return {**coverage, **initial_metrics}
     pixel_delta = predicted[mask] - truth[mask]
@@ -138,8 +135,9 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
         (ray_centers - canonical['cameras']).norm(dim=-1).mean())
-    result['camera_ray_center_gap_px'] = float(
-        (project_to_satellite(ray_centers, phi) - predicted).norm(dim=-1).mean())
+    ray_xy = (frame_projection(state, canonical['cameras'], ray_centers)[:, :2]
+              if 'frame_phi' in state else project_to_satellite(ray_centers, phi))
+    result['camera_ray_center_gap_px'] = float((ray_xy - predicted).norm(dim=-1).mean())
     result.update(canonical_scale=float(canonical['scale']),
                   raw_uav_scale=float(canonical['raw_scale']),
                   canonical_scale_valid=bool(canonical['scale_valid']),
@@ -147,6 +145,9 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
                   canonical_sampled_points=canonical['sampled_points'],
                   sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()),
                   pixel_scale=float(phi[5].exp() / canonical['scale']))
+    if 'camera_range_ratio' in state:
+        result.update(camera_range_ratio_by_frame=state['camera_range_ratio'].detach().tolist(),
+                      camera_range_m_by_frame=(state['frame_phi'][:, 5].exp() * sample['satellite_gsd']).tolist())
     if mask_points.any():
         p, t = predicted_points[mask_points], truth_points[mask_points]
         result['point_pixel_error_px'] = float((p - t).norm(dim=-1).mean())
@@ -298,14 +299,16 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
     x0, pos, _, _ = uav
     encoded, mask = satellite_inputs(model, sample)
     base, coords = model.satellite_tokens(encoded)
-    z, sat = x0, base
+    z = x0
+    sat, base, solver_coords, solver_mask = model.solver_tokens(encoded, base, coords, mask, len(x0))
     for call in range(1, max(calls) + 1):
         cross = [] if call in calls and call in (1, 4, 8, 12, 16) else None
-        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=1, initial_z=z,
+        z, sat = model.solve_iterations(x0, pos, sat, solver_coords, solver_mask, calls=1, initial_z=z,
                                         satellite0=base, cross_metrics=cross)
         if call not in calls:
             continue
-        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
+        decoded = model.unpack_views(sat, encoded, len(z))
+        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, decoded)
         metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
         metrics.update(geometry_metrics(pred, sample))
         metrics.update(trajectory_metrics(pred, sample, canonical))
@@ -331,7 +334,7 @@ def _ablation_report(correct, variants, calls):
 @torch.no_grad()
 def run_validation(model, criterion, loader, args, step, output, write_log):
     baseline = args.solver_calls
-    records = {n: [] for n in sorted(set(getattr(args, 'eval_solver_calls', [])) | {baseline})}
+    records = {n: [] for n in sorted(set(args.eval_solver_calls) | {baseline})}
     variants = {}
     device = next(model.parameters()).device
     dataset = loader.dataset
@@ -340,7 +343,7 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     for index, sample in enumerate(tqdm(loader, desc='Validation', unit='window', leave=False)):
         sample = move(sample, device)
         images = {'correct': {}}
-        if getattr(args, 'satellite_ablation', False):
+        if args.satellite_ablation:
             images.update(satellite_ablation_inputs(dataset, sample, model.patch_size, args.seed + index))
             sample.pop('satellite_features', None)
         with torch.autocast('cuda', dtype=torch.bfloat16):

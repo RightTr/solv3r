@@ -13,7 +13,7 @@ from eval.incremental import Terra3rIncremental
 from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
 from eval.streaming import Terra3rStreaming, chunk_indices, load_inference_model, window_tracks
 from terra3r.network.cameras import canonicalize_geometry
-from terra3r.network.sah import project_to_satellite
+from terra3r.network.sah import project_window
 from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
@@ -33,7 +33,7 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
         elif name != 'correct':
             window['scene'] = sample['scene']
             window.update(satellite_ablation_inputs(dataset, window, model.patch_size, index)[name])
-        return predict(model, window, steps, overlap=2)
+        return predict(model, window, steps, overlap=runner.overlap)
 
     kwargs = dict(initial_crop=first, canonical_options=options, infer=infer, bootstrap_calls=calls,
                   tile_history=tile_history)
@@ -45,20 +45,20 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
     points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
     previous_points = None
-    for ids in chunk_indices(len(cameras)):
+    for ids in chunk_indices(len(cameras), runner.step):
         frames = slice(ids[0], ids[-1] + 1)
         result = runner.process(sample['rgb'][frames], sample['frame_ids'][frames].tolist(),
                                 features=sample['uav_features'][frames])
         records.append(result['record'])
         if result['previous'] is not None:
-            start = ids[0] - 6
+            start = ids[0] - runner.step
             node = result['previous']
-            cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:-2]).to(cameras)
-            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points, slice(None, -2))).to(points)
+            cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:runner.step]).to(cameras)
+            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points, slice(None, runner.step))).to(points)
         node = result['current']
         cameras[frames] = first.global_to_pixels(node.xyz).to(cameras)
         points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])).to(points)
-        previous_points = result['canonical']['points'][:-2]
+        previous_points = result['canonical']['points'][:runner.step]
     return cameras, points, records
 
 
@@ -123,8 +123,7 @@ def render(model, dataset, index, config, args, out):
             if mode == 'offline':
                 pred = predict(model, variant, steps=calls)
                 geo = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **options)
-                cameras = project_to_satellite(geo['cameras'], pred['geo_state']['phi'])
-                points = project_to_satellite(geo['points'], pred['geo_state']['phi'])
+                cameras, points = project_window(pred['geo_state'], geo['cameras'], geo['points'])
                 records = []
             else:
                 cameras, points, records = sliding(model, variant, manager, prior, dataset, index, mode, name,

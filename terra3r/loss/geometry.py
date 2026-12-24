@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from ..network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
+from ..network.cameras import camera_ranges, pose_enc_to_extri_intri, canonicalize_geometry
 
 
 def _mean(values, mask):
@@ -119,7 +119,7 @@ def _gravity_scale_loss(outputs, targets, gt_scale_m):
     gravity = F.smooth_l1_loss(chord, torch.zeros_like(chord), beta=.02, reduction='none')
     angle = torch.rad2deg(2 * (chord.detach() * .5).clamp_max(1).asin())
 
-    # Every frame estimates the same first-camera canonical unit in map pixels.
+    # Camera units have one metric target per frame. Window units share a scalar.
     log_scale = outputs['frame_log_scale'].float().squeeze(-1)
     gsd = targets['satellite_gsd'].float().reshape(())
     valid_scale = torch.isfinite(gt_scale_m) & (gt_scale_m > 0) & torch.isfinite(gsd) & (gsd > 0)
@@ -166,6 +166,11 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     if canonical is None:
         canonical = canonicalize_geometry(world, pose_input, **options)
     canonical_metrics = _canonical_loss(outputs, gt_points, gt_pose, pose, clean_depth, valid, canonical, options)
+    if 'camera_ranges' in outputs:
+        # GT points are metric in each camera basis before relative normalization.
+        # Use radial distances, not optical-axis depth, just as in the prediction.
+        canonical_metrics['frame_gt_scale_m'] = camera_ranges(
+            gt_points.masked_fill(~valid[..., None], torch.nan), gt_points.new_zeros(views, 3), **options)
     local = torch.einsum('nhwi,nij->nhwj', world - pose[:, None, None, :3, 3], pose[:, :3, :3])
     local = torch.where(valid[..., None], local, 0.)
     pred_norm = _mean(local.norm(dim=-1), valid).clamp_min(1e-6)
@@ -206,7 +211,8 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
              translation_weight * translation + rotation_weight * (rotation + quaternion) + normal_weight * normal +
              canonical_weight * canonical_metrics['geo_canonical'])
     if gravity_weight or scale_weight:
-        direct = _gravity_scale_loss(outputs, targets, canonical_metrics['geo_gt_scale_m'])
+        gt_scale = canonical_metrics.get('frame_gt_scale_m', canonical_metrics['geo_gt_scale_m'])
+        direct = _gravity_scale_loss(outputs, targets, gt_scale)
         total = total + gravity_weight * direct['geo_gravity'] + scale_weight * direct['geo_scale']
         canonical_metrics.update(direct)
     return {'geo_total': total, 'geo_point': point, 'geo_relative': relative, 'geo_ray': ray,

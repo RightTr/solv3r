@@ -24,7 +24,7 @@ from terra3r.export import write_html, write_ply  # noqa: E402
 from eval.incremental import Terra3rIncremental, animate_history
 from eval.plot_utils import plot_map, plt, save_figure  # noqa: E402
 from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
-from terra3r.network.sah import project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
+from terra3r.network.sah import frame_projection, project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
 from eval.offline import Terra3rOffline, Terra3rOfflineState
 from eval.streaming import chunk_indices, load_inference_model
 from terra3r.satellite import InitialPosePrior, SatelliteCropManager
@@ -54,10 +54,29 @@ def archive_window(directory, ids, output, images, state):
     """Write offline points in the shared canonical frame."""
     poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
     origin, scale = state.canonical_origin, state.canonical_scale
+    geo = output['geo_state']
+    centers = (poses[:, :3, 3] - origin) / scale
+    if 'frame_phi' in geo:
+        # The archive exporter applies phi once. Express every corrected frame
+        # in that reference system first, including its camera orientation.
+        with torch.autocast(device_type=poses.device.type, enabled=False):
+            points = (output['world_points'].float() - origin) / scale
+            raster = frame_projection(geo, centers, points)
+            cameras = frame_projection(geo, centers, centers)
+            ref_axes = geo['frame_axes'][0]
+            offset = F.pad(geo['phi'][6:8], (0, 1))
+            unit = geo['phi'][5].exp()
+            centers = (cameras - offset) @ ref_axes / unit
+            rotations = ref_axes.T @ geo['frame_axes'] @ poses[:, :3, :3]
     for i, frame_id in enumerate(ids):
-        xyz = (output['world_points'][i].float() - origin) / scale
         pose = poses[i].clone()
-        pose[:3, 3] = (pose[:3, 3] - origin) / scale
+        pose[:3, 3] = centers[i]
+        if 'frame_phi' in geo:
+            with torch.autocast(device_type=poses.device.type, enabled=False):
+                xyz = (raster[i] - offset) @ ref_axes / unit
+                pose[:3, :3] = rotations[i]
+        else:
+            xyz = (output['world_points'][i].float() - origin) / scale
         archive_frame(directory, frame_id, xyz, images[i], pose)
 
 
@@ -163,7 +182,7 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
             pose = torch.cat((rotations[i], centers[i, :, None]), 1)
             archive_frame(archive, frame_ids[i], xyz.float(), rgb[i], pose.float())
 
-    for ids in chunk_indices(len(paths)):
+    for ids in chunk_indices(len(paths), solver.step):
         images = load_images([paths[i] for i in ids], size).to(device)
         result = solver.process(images, ids)
         geo, node = result['canonical'], result['current']
@@ -180,14 +199,14 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
             base = Terra3rOfflineState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
                                       torch.tensor(origin, dtype=torch.float64), (h, w))
         if pending is not None:
-            write_frames(result['previous'], pending, len(ids) - 2)
+            write_frames(result['previous'], pending, solver.step)
         data = ids, geo['points'], images
         if solver.graph:
             pending = data
         else:
             node = node.with_z(node.translation.new_tensor(height))
             write_frames(node, data, len(ids))
-            height = float(node.xyz[-2, 2])
+            height = float(node.xyz[solver.step, 2])
         if args.animate:
             xy = torch.stack(list(solver.trajectory.values())) * torch.tensor(gsd) + base.satellite_origin_xy
             history.append({'frames': len(xy), 'cameras': xy.tolist()})
@@ -201,7 +220,7 @@ def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out
     archive.mkdir(parents=True, exist_ok=True)
     if any(archive.glob('*.npz')):
         raise ValueError(f'{archive} is not empty; choose a new output directory')
-    options = config.get('canonical', {})
+    options = config.get('canonical_options', config.get('canonical', model.canonical_options))
     history = []
     if mode == 'offline':
         images = load_images(paths, size).to(device)
@@ -271,7 +290,7 @@ def main():
     parser.add_argument('--origin', type=float, nargs=2, default=(0., 0.), metavar=('X_LEFT', 'Y_TOP'),
                         help='absolute projected metres of crop upper-left boundary; defaults to local coordinates')
     parser.add_argument('--checkpoint', required=True, help='trained Terra3R .pt checkpoint')
-    parser.add_argument('--config', default='train/config/default.json')
+    parser.add_argument('--image-size', type=int, nargs=2, metavar=('H', 'W'))
     parser.add_argument('--gt-csv', help='optional MovingDrone poses.csv (frame_id,x,y)')
     parser.add_argument('--gt-start', type=int, default=0)
     parser.add_argument('--gt-stride', type=int, help='GT frame interval (defaults to --stride)')
@@ -286,7 +305,6 @@ def main():
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride
-    config = json.loads(Path(args.config).read_text())
     device = torch.device(args.device)
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     if checkpoint.get('architecture') != 'terra_ortho_height_v2':
@@ -299,7 +317,7 @@ def main():
     args.tile_min_coverage = grid.get('tile_min_coverage', 0.)
     args.crop_expansion_ratio = grid.get('crop_expansion_ratio', 1.3)
     args.crop_padding_m = grid.get('crop_padding_m', 10.)
-    model = load_inference_model(checkpoint['model'], saved.get('model', config.get('model', {}))).to(device).eval()
+    model = load_inference_model(checkpoint['model'], saved.get('model', {})).to(device).eval()
     del checkpoint
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size
@@ -333,7 +351,7 @@ def main():
         if missing:
             raise ValueError(f'Ground truth is missing frame IDs: {missing[:10]}')
         ground_truth = np.array([poses[frame_id] for frame_id in ids])
-    size = tuple(config['train']['image_size'])
+    size = tuple(args.image_size or saved.get('image_size', (252, 448)))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     results = {}
@@ -343,7 +361,7 @@ def main():
             for condition, satellite in conditions.items():
                 print(f'Running {mode} / {condition}', flush=True)
                 results[(mode, condition)] = run_mode(mode, model, satellite, paths, size, gsd, origin,
-                                                      config, args, out / mode / condition, device)
+                                                      saved, args, out / mode / condition, device)
     plot_results(results, correct, bounds, ground_truth, out)
     if args.animate:
         image = Image.fromarray((correct.permute(1, 2, 0).numpy() * 255).astype(np.uint8))

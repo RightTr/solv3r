@@ -51,12 +51,13 @@ class TerraDataset(Dataset):
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
                  tile_size=252, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
-                 initial_padding_m=None, tile_min_coverage=0.):
+                 initial_padding_m=None, tile_min_coverage=0., window_tiles=False):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size)
         self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
                                  tile_min_coverage=tile_min_coverage)
+        self.window_tiles = window_tiles
         self.tile_expand_prob = tile_expand_prob
         self.crop_max_side = int(crop_max_side)
         self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
@@ -145,7 +146,9 @@ class TerraDataset(Dataset):
             heading_noise_max_deg=self.heading_noise_max_deg, tilt_noise_max_deg=self.tilt_noise_max_deg,
             agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
             initial_padding_m=self.initial_padding_m)
-        crop, noisy_prior = initializer.initialize(prior, self.dataset.image_size)
+        relative = sample['poses'] if self.window_tiles else None
+        crop, noisy_prior = initializer.initialize(prior, self.dataset.image_size,
+                                                   relative_poses=relative, intrinsics=sample['K'])
         return manager, crop, noisy_prior
 
     @staticmethod

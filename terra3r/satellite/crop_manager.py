@@ -9,9 +9,8 @@ import torch.nn.functional as F
 
 def _transform(points, matrix):
     points = torch.as_tensor(points, device=matrix.device, dtype=matrix.dtype)
-    flat = points.reshape(-1, 2)
-    mapped = torch.cat((flat, torch.ones_like(flat[:, :1])), -1) @ matrix.T
-    return (mapped[:, :2] / mapped[:, 2:].clamp_min(torch.finfo(mapped.dtype).eps)).reshape_as(points)
+    # All map and raster transforms are affine.
+    return points @ matrix[:2, :2].T + matrix[:2, 2]
 
 
 def _pixels(hw, device):
@@ -96,7 +95,7 @@ class SatelliteCropManager:
 
     def _sample_rect(self, source, p2g, h, w):
         image, support, g2p = source
-        pixels = _transform(_transform(_pixels((h, w), self.image.device), p2g), g2p)
+        pixels = _transform(_pixels((h, w), self.image.device), g2p @ p2g)
         sh, sw = image.shape[-2:]
         valid = ((pixels >= 0) & (pixels <= pixels.new_tensor((sw - 1, sh - 1)))).all(-1)
         if not self.use_valid_mask and support is None: valid = torch.ones_like(valid)

@@ -24,9 +24,9 @@ class TileMemory:
         if directory:
             directory.mkdir(parents=True, exist_ok=True)
 
-    def gather(self, ids, slots, encode, device):
+    def gather(self, ids, encode, device):
         self.encoded_last = 0
-        for key, slot in zip(ids, slots, strict=True):
+        for slot, key in enumerate(ids):
             if key in self.features:
                 continue
             path = self.directory and self.directory / f'{key[0]}_{key[1]}.pt'
@@ -84,7 +84,7 @@ class SatelliteEnc(nn.Module):
             return grid[:, side:2*side, side:2*side].flatten(1, 2).contiguous()
 
         if memory is not None:
-            return memory.gather(ids, range(len(ids)), lambda i: centres(slice(i, i+1))[0], images.device)
+            return memory.gather(ids, lambda i: centres(slice(i, i+1))[0], images.device)
         return torch.cat([centres(slice(i, i+2)) for i in range(0, len(slots), 2)])
 
     def forward(self, images, features=None, *, ids=(), slots=None, memory=None, context=None):

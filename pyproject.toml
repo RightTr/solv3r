@@ -12,7 +12,6 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.5",
-    "huggingface_hub",
     "safetensors",
     "numpy",
     "onnxruntime",
@@ -23,10 +22,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-eval = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@f59bb18259ab446a7585c4f47731a77cfdefa426"]
+eval = ["rasterio", "matplotlib"]
 movingdrone = ["rasterio"]
-dvlt-loss = ["dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
-train = ["rasterio", "einops", "dvlt @ git+https://github.com/nv-tlabs/dvlt@d9f1c0c481eea8b6a399b507b30c9f484e99fd69"]
+train = ["rasterio"]
 
 [project.urls]
 Homepage = "https://ubc-vision.github.io/solv3r/"

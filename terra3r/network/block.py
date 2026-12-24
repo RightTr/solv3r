@@ -22,10 +22,10 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates=None, pos=None, mask=None, context=None, value_bias=None):
+    def forward(self, x, gates=None, pos=None, mask=None, context=None, value_bias=None, views=1):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         norm = self.norm1(x)
-        attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias,
+        attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias, views=views,
                               context=self.norm1(context) if context is not None else None)
         h = self.ls1(attention)
         if gates is None:
@@ -86,22 +86,18 @@ class SatelliteCrossBlock(nn.Module):
         self.satellite_global.load_state_dict(block.global_attn.state_dict())
         self.global_gates.copy_(block.g_global)
 
-    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None):
+    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None, views=1):
         """Update the recurrent satellite state after frame attention."""
         dim = uav_frame.shape[-1]
         batch = sat_input.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)
         attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
-        sat = sat_input
-        # As in Cross-View Splatter, the complete current satellite state is
-        # the cross-attention query; there is no fixed/dynamic hybrid query.
-        crossed = self.satellite_cross(sat, context=uav)
+        sat = self.satellite_cross(sat_input, context=uav)
         if metrics is not None:
-            update = crossed - sat
+            update = sat - sat_input
             valid = satellite_mask[..., None] if satellite_mask is not None else 1
             metrics['sat_cross_update_ratio'] = ((update.float() * valid).norm() /
-                                                  (sat.float() * valid).norm().clamp_min(1e-8)).detach()
-        sat = crossed
+                                                  (sat_input.float() * valid).norm().clamp_min(1e-8)).detach()
         # Write the satellite state updated from UAV features back into UAV.
         uav_crossed = self.uav_cross(uav, context=sat, mask=attention_mask)
         # Start with no map feedback into the frozen geometry solver.
@@ -109,7 +105,7 @@ class SatelliteCrossBlock(nn.Module):
         if metrics is not None:
             metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
         uav = uav + uav_update
-        sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask)
+        sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask, views=views)
         if satellite_mask is None:
             sat = block._rescale(sat)
         else:

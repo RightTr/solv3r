@@ -62,7 +62,7 @@ class MovingDroneDataset(BaseSequenceDataset):
         ray = cv2.resize(ray, (out_w, out_h), interpolation=cv2.INTER_NEAREST_EXACT)
         mask = cv2.resize(mask.astype(np.uint8), (out_w, out_h),
                           interpolation=cv2.INTER_NEAREST_EXACT).astype(bool)
-        return torch.from_numpy(ray.copy()), torch.from_numpy(mask)
+        return torch.from_numpy(ray), torch.from_numpy(mask)
 
     def load_images(self, sequence, frame_ids):
         if sequence not in self._captures:
@@ -74,9 +74,11 @@ class MovingDroneDataset(BaseSequenceDataset):
             if last_frame_id != frame_id:
                 capture.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
             ok, frame = capture.read()
-            self._captures[sequence][1] = frame_id + 1 if ok else None
+            if not ok:
+                raise OSError(f'Cannot decode {sequence}/video.mp4 frame {frame_id}')
+            self._captures[sequence][1] = frame_id + 1
             frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-            image = torch.from_numpy(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).copy())
+            image = torch.from_numpy(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             image = image.permute(2, 0, 1).float() / 255
             images.append(self.transform(image) if self.transform is not None else image)
         return torch.stack(images)
@@ -87,19 +89,20 @@ class MovingDroneDataset(BaseSequenceDataset):
         poses = self.load_poses(sequence)
         pose_mats = torch.from_numpy(np.stack([poses[i][0] for i in frame_ids]))
         if self.output == "training":
-            out_h, out_w = self.image_size
             K = self.scaled_intrinsics(sequence)
-            depth_info = json.loads((sequence / "depth" / "metadata.json").read_text())
+            directory = sequence / 'depth'
+            cache = self.scene_cache[sequence]
+            if 'depth_scale' not in cache:
+                cache['depth_scale'] = float(json.loads((directory / 'metadata.json').read_text())['scale_m_per_unit'])
             depths = []
             for frame_id in frame_ids:
-                raw = cv2.imread(str(sequence / "depth" / f"depth_{frame_id:06d}.png"),
-                                 cv2.IMREAD_UNCHANGED)
-                depth = raw.astype(np.float32) * float(depth_info["scale_m_per_unit"])
-                depth[raw == 0] = 0
-                # Use the same half-pixel resize convention as RGB and K.
-                depth = cv2.resize(depth, (out_w, out_h), interpolation=cv2.INTER_NEAREST_EXACT)
-                depths.append(torch.from_numpy(depth.copy()))
-            depths = torch.stack(depths)
+                path = directory / f'depth_{frame_id:06d}.png'
+                raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+                if raw is None:
+                    raise FileNotFoundError(path)
+                resized = cv2.resize(raw, self.image_size[::-1], interpolation=cv2.INTER_NEAREST_EXACT)
+                depths.append(torch.from_numpy(resized.astype(np.float32)))
+            depths = torch.stack(depths) * cache['depth_scale']
             dop = self.load_dop(sequence)
             return {
                 "poses": (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float(),
@@ -129,23 +132,13 @@ class MovingDroneDataset(BaseSequenceDataset):
         h, w = self.image_size
         yy, xx = torch.meshgrid(torch.arange(h, dtype=torch.float32),
                                 torch.arange(w, dtype=torch.float32), indexing="ij")
-        pixels = torch.stack((xx, yy, torch.ones_like(xx)), dim=0).reshape(3, -1)
-        rays = torch.linalg.inv(K) @ pixels
-        ray_norm = torch.linalg.vector_norm(rays, dim=0).reshape(h, w)
-        z_depths, local_points = [], []
-        for ray, mask in zip(ray_depths, masks):
-            z = ray / ray_norm
-            z[~mask] = 0
-            z_depths.append(z)
-            local_points.append((rays * z.reshape(1, -1)).T.reshape(h, w, 3))
-        z_depths = torch.stack(z_depths)
-        local_points = torch.stack(local_points)
-
-        relative_poses = (torch.linalg.inv(pose_mats[0]).unsqueeze(0) @ pose_mats).float()
-        global_points = torch.stack([
-            points @ pose[:3, :3].T + pose[:3, 3]
-            for points, pose in zip(local_points, relative_poses)
-        ])
+        pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
+        rays = pixels @ torch.linalg.inv(K).T
+        z_depths = (ray_depths / rays.norm(dim=-1)).masked_fill(~masks, 0.)
+        local_points = z_depths[..., None] * rays
+        relative_poses = (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float()
+        global_points = (torch.einsum('nij,nhwj->nhwi', relative_poses[:, :3, :3], local_points)
+                         + relative_poses[:, None, None, :3, 3])
         norm_factor = torch.linalg.vector_norm(global_points[masks], dim=-1).mean()
         if not torch.isfinite(norm_factor) or norm_factor <= 0:
             raise ValueError(f"No valid depth points for geometry sample: {sequence}")

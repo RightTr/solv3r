@@ -2,7 +2,6 @@
 import base64
 import json
 import os
-import warnings
 
 import numpy as np
 import torch
@@ -110,9 +109,7 @@ def sky_mask(images):
     (onnxruntime; the model, 176 MB, is downloaded to ./skyseg.onnx on first use)."""
     from terra3r.viewer.skyseg import segment_sky
 
-    with warnings.catch_warnings():                       # the CPU build of onnxruntime has no CUDA provider to offer
-        warnings.filterwarnings("ignore", message="Specified provider 'CUDAExecutionProvider'")
-        return segment_sky(torch.as_tensor(images).float().cpu())
+    return segment_sky(torch.as_tensor(images).float().cpu())
 
 
 def scene_points(points, conf, depth, images, keep=1.0, sky=False, view_keep=1.0):

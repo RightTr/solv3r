@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from ..network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
-from ..network.sah import frame_axes, project_to_satellite, satellite_axes
+from ..network.sah import camera_heading, frame_projection, project_to_satellite, satellite_axes
 
 
 def _pixel_loss(pred, target, beta):
@@ -14,12 +14,14 @@ def _pixel_loss(pred, target, beta):
 @torch.no_grad()
 def _yaw_target(outputs, targets):
     """Project the reconstruction horizontal reference into the GT raster."""
-    pose, _ = pose_enc_to_extri_intri(outputs['pose_enc'][:1].float())
-    with torch.autocast(device_type=pose.device.type, enabled=False):
-        rotation = targets['absolute_poses'][0, :3, :3].float() @ pose[0, :3, :3].T
-        # Match the X/Y reference switch in satellite_axes at steep tilt.
-        reference = torch.where(rotation[2, 0].abs() >= .9, rotation[:2, 1], rotation[:2, 0])
-        return F.normalize(targets['satellite_axes_xy'].float() @ reference, dim=0)
+    rotation = targets['absolute_poses'][:, :3, :3].float()
+    with torch.autocast(device_type=rotation.device.type, enabled=False):
+        if 'frame_phi' not in outputs['geo_state']:
+            # Chunk heading is relative to the reconstruction, camera heading to the camera itself.
+            pose, _ = pose_enc_to_extri_intri(outputs['pose_enc'][:1].float())
+            rotation = rotation[:1] @ pose[:, :3, :3].mT
+        axes = torch.cat((targets['satellite_axes_xy'].float() @ rotation[:, :2], rotation[:, 2:]), 1)
+        return camera_heading(axes)
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
@@ -36,16 +38,14 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     height = targets['satellite_point_height_px'][mask].float()
     gt = torch.cat((targets['satellite_point_pixels'][mask].float(), height[:, None]), -1)
 
-    if 'stream' in targets:
-        # Preserve frame indices through projection, then apply the sparse supervision masks.
+    state = outputs['geo_state']
+    frames = state.get('frame_phi')
+    if frames is not None:
         with torch.autocast(device_type=phi.device.type, enabled=False):
-            axes = frame_axes(phi, outputs['frame_gravity'].float())
-            transform = axes * outputs['frame_scale'].float()[:, :, None]
-            camera_xy = (transform[:, :2] @ canonical['cameras'][:, :, None]).squeeze(-1) + phi[6:8]
-            camera_xy = camera_xy[valid_camera]
-            projected = canonical['points'].flatten(1, 2) @ transform.mT
-            xyz = projected.reshape_as(canonical['points'])[mask] + F.pad(phi[6:8], (0, 1))
+            camera_xy = frames[valid_camera, 6:8]
+            xyz = frame_projection(state, canonical['cameras'], canonical['points'])[mask]
     else:
+        # Both training stages project the entire chunk with its shared Sim(3).
         cameras = canonical['cameras'][valid_camera]
         points = canonical['points'][mask]
         _, gravity, _, _ = satellite_axes(phi)
@@ -58,10 +58,10 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     }
     if weights.get('xy'):
         target = torch.where(valid_camera[0], first_gt, phi[6:8].detach())
-        losses['xy'] = _pixel_loss(phi[6:8], target, delta)
+        losses['xy'] = losses['camera_xy'] if frames is not None else _pixel_loss(phi[6:8], target, delta)
     if weights.get('yaw'):
-        # Half squared unit chord equals 1 - cos(angle error), including at ±pi.
-        losses['yaw'] = .5 * (phi[3:5] - _yaw_target(outputs, targets)).square().sum()
+        yaw = state.get('frame_phi', phi[None])[:, 3:5]
+        losses['yaw'] = .5 * (yaw - _yaw_target(outputs, targets)).square().sum(-1).mean()
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
     metrics['sat_total'] = sum(weights[name] * loss for name, loss in losses.items())
     return metrics

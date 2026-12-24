@@ -1,29 +1,33 @@
-"""Incremental alignment with a two-frame overlap and dynamic satellite crops."""
+"""Incremental alignment with configurable overlap and dynamic satellite crops."""
 if __name__ == '__main__':
     import sys
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from eval.streaming import Terra3rStreaming
+from terra3r.streaming import WINDOW_SIZE
 import torch
 
 
 class Terra3rIncremental(Terra3rStreaming):
-    """Bootstrap with eight views, then append six and re-solve the last two."""
+    """Bootstrap with eight views, then append one or six frames."""
 
     def __init__(self, model, manager, prior, *, bootstrap_calls=16, incremental_calls=8, **kwargs):
         super().__init__(model, manager, prior, bootstrap_calls=bootstrap_calls, calls=incremental_calls, **kwargs)
 
     def bootstrap(self, images, frame_ids=None):
-        result = self.process(images, range(8) if frame_ids is None else frame_ids)
-        self.tail = images[-2:].detach().clone()
+        result = self.process(images, range(WINDOW_SIZE) if frame_ids is None else frame_ids)
+        self.tail = images[self.step:].detach().clone()
         return result
 
     def add_frames(self, new_images, frame_ids=None):
         start = self.overlap_ids[-1] + 1
         ids = list(range(start, start + len(new_images)) if frame_ids is None else frame_ids)
-        result = self.process(torch.cat((self.tail, new_images)), self.overlap_ids + ids)
-        self.tail = new_images[-2:].detach().clone()
+        if len(new_images) != self.step or len(ids) != self.step:
+            raise ValueError(f'Expected {self.step} new frames')
+        images = torch.cat((self.tail, new_images))
+        result = self.process(images, self.overlap_ids + ids)
+        self.tail = images[self.step:].detach().clone()
         return result
 
 

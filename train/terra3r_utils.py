@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import re
 import shutil
 from pathlib import Path
 
@@ -13,37 +12,29 @@ from safetensors.torch import load_file
 
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.layers import ActivationCache
-from terra3r.pose_graph import CONF_KEYS, confidence_nll, frame_conf, frame_rotations, graph_loss, observe
-
-# Parameter names in the released checkpoint (DVLT-style) -> names in Solv3R. The rules are mutually exclusive.
-_CHECKPOINT_KEYS = [
-    (r"base\.patch_embed_encoder\.mask_token", None),       # DINOv2's masked-training token, unused at inference
-    (r"base\.patch_embed_encoder\.(?!mask_token$)", "net.encoder."),
-    (r"base\.camera_token", "net.camera_token"),
-    (r"base\.register_token", "net.register_token"),
-    (r"base\.ray_decoder\.", "net.ray_head."),
-    (r"base\.depth_decoder\.", "net.depth_head."),
-    (r"base\.camera_head\.", "net.camera_head."),
-    (r"block\.", "net.block."),
-    (r"(g_frame|g_global|inj\.weight|inj\.bias|target_rms)$", r"net.block.\1"),
-]
+from terra3r.streaming import WINDOW_SIZE, window_features
+from terra3r.pose_graph import (CONF_KEYS, confidence_nll, frame_rotations, graph_loss, observe,
+                               observation_conf)
 
 
 def remap_checkpoint(state_dict):
-    """Released checkpoint -> Solv3R state dict. Every key must match exactly one rule (a rule mapping to None drops
-    the key), and every rule must be used."""
-    out, used = {}, set()
+    """Map the released UAV weights directly to Terra3R modules."""
+    prefixes = {
+        'base.patch_embed_encoder.': 'encoder.',
+        'base.ray_decoder.': 'ray_head.',
+        'base.depth_decoder.': 'depth_head.',
+        'base.camera_head.': 'camera_head.',
+        'base.camera_token': 'camera_token',
+        'base.register_token': 'register_token',
+        'block.': 'block.',
+    }
+    result = {}
     for key, value in state_dict.items():
-        hits = [i for i, (pat, _) in enumerate(_CHECKPOINT_KEYS) if re.match(pat, key)]
-        if len(hits) != 1:
-            raise KeyError(f"checkpoint key {key} matches {len(hits)} remapping rules")
-        pat, repl = _CHECKPOINT_KEYS[hits[0]]
-        used.add(hits[0])
-        if repl is not None:
-            out[re.sub("^" + pat, repl, key)] = value
-    if len(used) != len(_CHECKPOINT_KEYS):
-        raise KeyError(f"unused remapping rules: {[_CHECKPOINT_KEYS[i][0] for i in sorted(set(range(len(_CHECKPOINT_KEYS))) - used)]}")
-    return out
+        if key == 'base.patch_embed_encoder.mask_token':
+            continue
+        name = next((dst + key[len(src):] for src, dst in prefixes.items() if key.startswith(src)), 'block.' + key)
+        result[name] = value
+    return result
 
 
 def keep_frozen_eval(model):
@@ -59,14 +50,15 @@ def load_base(model, path):
             raise ValueError('Expected a Terra3R pixel_v1 checkpoint')
         state = saved['model']
         # Legacy XY confidence heads predict different quantities. Reuse all other weights.
-        if any(k.startswith(('confidence.uav.', 'confidence.satellite.')) for k in state):
+        saved_frame = saved.get('args', {}).get('model', {}).get('frame_alignment', False)
+        if (model.confidence is None or saved_frame != model.frame_alignment or
+                any(k.startswith(('confidence.uav.', 'confidence.satellite.')) for k in state)):
             state = {k: v for k, v in state.items() if not k.startswith('confidence.')}
         if model.confidence is not None and not any(k.startswith('confidence.') for k in state):
             state.update(model.confidence.state_dict(prefix='confidence.'))
         model.load_state_dict(state, strict=True)
         return
-    state = {key.removeprefix('net.'): value
-             for key, value in remap_checkpoint(load_file(str(path))).items()}
+    state = remap_checkpoint(load_file(str(path)))
     expected = {key for key in model.state_dict() if key.startswith(
         ('encoder.', 'block.', 'ray_head.', 'depth_head.', 'camera_head.'))
         or key in ('camera_token', 'register_token')}
@@ -81,11 +73,13 @@ def load_base(model, path):
 
 def uav_inputs(model, sample):
     images = sample['rgb']
-    _, _, h, w = images.shape
-    with torch.no_grad():
-        features = sample.get('uav_features')
-        if features is None:
-            features = model.encode_images(images)
+    h, w = images.shape[-2:]
+    features = sample.get('uav_features')
+    if features is None:
+        stream = sample.get('stream') if model.frame_alignment else None
+        features = window_features(model, images, stream.feature_tail if stream else None)
+        if stream:
+            stream.feature_tail = features[stream.step:].clone()
     x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
     pos = model.rope_positions(len(images), h, w, images.device)
     return x0, pos, h, w
@@ -95,6 +89,7 @@ def satellite_inputs(model, sample):
     ids = tuple(map(tuple, sample.get('tile_ids', ())))
     sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'),
                                  context=sample.get('satellite_context'), ids=ids, slots=sample.get('tile_slots'), memory=sample.get('tile_memory'))
+    sat['history'] = sample.get('frame_history')
     return sat, model.satellite_encoder.tile_mask(sat, sample.get('satellite_patch_mask'))
 
 
@@ -108,7 +103,7 @@ def predict(model, sample, steps=16, *, overlap=0):
         initial_z = x0.clone()
         initial_z[:overlap] += sample['overlap_offset']
     z, output = model.solve(x0, pos, sat, (h, w), calls=steps, initial_z=initial_z,
-                            satellite_mask=mask, alignment_init=sample.get('alignment_init'))
+                            satellite_mask=mask, alignment_init=sample.get('alignment_init'), frame_history=sat['history'])
     if overlap:
         output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
     return output
@@ -125,16 +120,12 @@ def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, *, cach
     return pred
 
 
-def _mean_losses(rows):
-    return {key: torch.stack([row[key] for row in rows]).mean() for key in rows[0]}
-
-
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, args):
         super().__init__()
         self.model, self.criterion, self.args = model, criterion, args
         self.rollout_info = {}
-        self.target_gib = getattr(args, 'gpu_target_gib', None)
+        self.target_gib = args.gpu_target_gib
         self.cache_gib = args.solver_cache_gib
         self.margin_gib = 0.
 
@@ -144,8 +135,10 @@ class TrainingStep(torch.nn.Module):
             excess = peak_bytes / 2**30 - (self.target_gib - 1)
             self.margin_gib = min(self.target_gib, max(0., self.margin_gib + max(-1., excess)))
 
-    def _window(self, sample, pre, grad):
+    def forward(self, sample):
         model = self.model
+        calls = self.args.solver_calls
+        self.rollout_info = {}
         uav = uav_inputs(model, sample)
         x0, pos, h, w = uav
         encoded, mask = satellite_inputs(model, sample)
@@ -154,97 +147,71 @@ class TrainingStep(torch.nn.Module):
             mask = None
         base, coords = model.satellite_tokens(encoded)
 
-        z, sat = x0, base
+        z = x0
+        sat, base, solver_coords, solver_mask = model.solver_tokens(encoded, base, coords, mask, len(x0))
         if stream is not None:
-            sat = model.satellite_encoder.restore(encoded, base)
             if stream.offset is not None:
                 z = x0.clone()
-                z[:2] += stream.offset
+                z[:stream.overlap] += stream.offset
             self.rollout_info.update(stream_window=stream.index,
                                      inherited_tiles=sum(k in stream.memory.hidden for k in encoded['ids']))
-        if pre:
-            with torch.no_grad():
-                z, sat = model.solve_iterations(x0, pos, base, coords, mask, calls=pre)
-            # Parameter casts from no_grad must not leak into the differentiable suffix.
-            if torch.is_autocast_enabled():
-                torch.clear_autocast_cache()
         cache = None
         if model.training and torch.is_grad_enabled():
             state_bytes = (x0.numel() + base.numel()) * 4
             target = self.target_gib - self.margin_gib if self.target_gib else None
-            cache = ActivationCache(x0.device, state_bytes, grad, self.cache_gib, target)
+            cache = ActivationCache(x0.device, state_bytes, calls, self.cache_gib, target)
 
-        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=grad,
+        z, sat = model.solve_iterations(x0, pos, sat, solver_coords, solver_mask, calls=calls,
                                         initial_z=z, satellite0=base, cache=cache)
+        sat = model.unpack_views(sat, encoded, len(z))
         keep_depth = stream is None and cache is not None and cache.keep_depth(len(z) * h * w)
         pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, cache_depth=keep_depth)
-        losses = self.criterion(pred, sample)
+        canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
+        losses, gt_scale = self.criterion(pred, sample, canonical=canonical, return_scale_target=True)
         side = model.satellite_encoder.side
         if cache is not None:
             rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
             self.rollout_info.update(solver_cache_gib=round(cache.budget / 2**30, 3), cached_calls=cache.cached,
                                      attention_cache_calls=cache.attention_calls,
-                                     checkpointed_calls=grad - cache.cached,
+                                     checkpointed_calls=calls - cache.cached,
                                      depth_cached=keep_depth, active_tiles=len(encoded['slots']),
                                      mosaic_tiles=rows * cols, mosaic_hw=list(sample['satellite'].shape[-2:]))
-        if stream is not None:
-            model.satellite_encoder.remember(encoded, sat.detach(), mask)
-            with torch.autocast(device_type=z.device.type, enabled=False):
-                canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
-                raw = observe(pred, sample['satellite_crop'], canonical)
-                _, current = stream.graph.push(raw)
-                losses.update(graph_loss(raw, current, sample['absolute_poses'].double(),
-                                         losses['geo_gt_scale_m'].double(), sample['clip_origin_z'].double()))
-            stream.advance(current, canonical, z, x0, self.rollout_info)
-            args = self.args
-            losses.update(dict(zip(CONF_KEYS, raw.conf.detach().mean(0).unbind())))
-            losses['total'] = (losses['total'] + args.graph_translation_weight * losses['graph_translation']
-                               + args.graph_step_weight * losses['graph_step']
-                               + args.graph_rotation_weight * losses['graph_rotation']
-                               + args.graph_scale_weight * losses['graph_scale']
-                               + args.confidence_weight * losses['confidence_nll'])
-            return {}, losses
         if model.confidence is not None:
-            # The first canonical camera is at the origin. Its map position is SAH's final XY.
+            # Both stages calibrate raw observations in metres, before any graph update.
             state = pred['geo_state']
-            phi, gsd = state['phi'].float(), sample['satellite_gsd'].float()
-            delta = (phi[6:8] - sample['satellite_camera_pixels'][0]) * gsd
-            with torch.autocast(device_type=phi.device.type, enabled=False):
+            observations = state.get('frame_phi', state['phi'][None])
+            n = len(observations)
+            gsd = sample['satellite_gsd'].float()
+            delta = (observations[:, 6:8] - sample['satellite_camera_pixels'][:n]) * gsd
+            with torch.autocast(device_type=z.device.type, enabled=False):
                 rotation = frame_rotations(pred, sample['satellite_axes_xy'].float().T)
-                pose = pose_enc_to_extri_intri(pred['pose_enc'].float())[0]
-                error = rotation @ pose[:, :3, :3] @ sample['absolute_poses'][:, :3, :3].float().mT
-                log_scale = pred['frame_log_scale'].squeeze(-1) + gsd.log()
-                nll = confidence_nll(frame_conf(state), delta, log_scale, losses['geo_gt_scale_m'], error)
-            losses.update({k: state[k].detach() for k in CONF_KEYS})
+                pose = pose_enc_to_extri_intri(pred['pose_enc'][:n].float())[0]
+                error = rotation @ pose[:, :3, :3] @ sample['absolute_poses'][:n, :3, :3].float().mT
+                nll = confidence_nll(observation_conf(state), delta, observations[:, 5] + gsd.log(), gt_scale, error)
+            losses.update({k: state[k].detach().mean() for k in CONF_KEYS})
             losses['confidence_nll'] = nll
             losses['total'] = losses['total'] + self.args.confidence_weight * nll
-        return pred, losses
 
-    def forward(self, samples, step):
-        args = self.args
-        pre, grad = 0, args.solver_calls
-        if self.model.training and args.backprop_mode == 'rdd':
-            grad = args.rdd['grad_calls']
-            pre = random.choice(args.rdd['train_calls']) - grad
-        schedule = pre, grad
-        self.rollout_info = dict(backprop_mode=args.backprop_mode, train_solver_calls=pre + grad,
-                                 pre_calls=pre, grad_calls=grad)
-        if len(samples) == 1:
-            return self._window(samples[0], *schedule)
-        # Keep windows independent so smaller maps never pay for padding to the largest one.
-        schedule_info = self.rollout_info
-        losses = []
-        for sample in samples:
-            self.rollout_info = schedule_info.copy()
-            pred, loss = self._window(sample, *schedule)
-            losses.append(loss)
-        return pred, _mean_losses(losses)
+        if stream is not None:
+            model.satellite_encoder.remember(encoded, sat.detach(), mask)
+            graph = stream.graph
+            with torch.set_grad_enabled(graph is not None and torch.is_grad_enabled()), torch.autocast(device_type=z.device.type, enabled=False):
+                current = observe(pred, sample['satellite_crop'], canonical, graph=graph is not None)
+                if graph is not None:
+                    _, current = graph.push(current)
+                    losses.update(graph_loss(current, sample['absolute_poses'].double(), gt_scale.double(),
+                                             sample['clip_origin_z'].double(), camera_canonical=model.camera_canonical))
+                    for key in ('graph_translation', 'graph_step', 'graph_rotation', 'graph_scale'):
+                        losses['total'] = losses['total'] + getattr(self.args, key + '_weight') * losses[key]
+            stream.advance(current, canonical, z, x0, self.rollout_info, pred['geo_state'].get('views'))
+            return {}, losses
+        return pred, losses
 
 
 class RandomFrameBatchSampler(torch.utils.data.BatchSampler):
     """Sample one frame count per batch while retaining the first reference view."""
-    def __init__(self, sampler, batch_size, min_frames, max_frames, seed):
-        super().__init__(sampler, batch_size, drop_last=True)
+    def __init__(self, sampler, min_frames, max_frames, seed):
+        super().__init__(sampler, 1, drop_last=True)
         self.min_frames, self.max_frames = min_frames, max_frames
         self.seed = seed
         self.skip_batches = 0
@@ -261,9 +228,9 @@ class RandomFrameBatchSampler(torch.utils.data.BatchSampler):
 
 def window_batch(samples):
     # Discard evaluation-only data before worker IPC and pinned-memory copies.
-    for sample in samples:
-        sample.pop('satellite_crop', None)
-    return samples
+    sample, = samples
+    sample.pop('satellite_crop', None)
+    return sample
 
 
 def move(sample, device):
@@ -288,39 +255,12 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
-    if state.get('architecture') != 'terra_ortho_height_v2':
-        raise ValueError('Resume requires a Terra3R Ortho Height checkpoint')
-    if state.get('sah_parameterization') != 'pixel_v1':
-        raise ValueError('Resume checkpoint uses incompatible SAH coordinates')
-    old_args = state.get('args', {})
-    if old_args.get('canonical_options') != args.canonical_options:
-        raise ValueError('Resume requires the same canonical scale settings')
-    if old_args.get('rdd') != args.rdd:
-        raise ValueError('Resume requires the same RDD settings')
-    if model.confidence is not None and not any(k.startswith('confidence.') for k in state['model']):
-        groups = state['optimizer']['param_groups']
-        current = optimizer.state_dict()['param_groups']
-        signature = lambda gs: [(g['name'], len(g['params'])) for g in gs]
-        if current[-1]['name'] != 'confidence' or signature(groups) != signature(current[:-1]):
-            raise ValueError('Expected only the new Pose Graph confidence parameter group')
-        state['model'].update(model.confidence.state_dict(prefix='confidence.'))
-        groups.append(current[-1])
-        schedule = state['scheduler']
-        schedule['base_lrs'].append(current[-1]['initial_lr'])
-        schedule['_last_lr'].append(current[-1]['lr'])
-        schedule['lr_lambdas'].append(None)
-        print('Restoring Stream5 with a newly initialized Pose Graph confidence head', flush=True)
-    model.load_state_dict(state['model'], strict=True)
-    criterion.load_state_dict(state['criterion'], strict=True)
-    if model.confidence is not None and 'confidence.head.3.weight' in state['model']:
-        # Confidence is the last parameter group. Keep its schedule but reset incompatible moments.
-        saved = state['optimizer']['param_groups'][-1]
-        current = optimizer.state_dict()['param_groups'][-1]
-        if saved['name'] != 'confidence' or current['name'] != 'confidence':
-            raise ValueError('Expected confidence as the last optimizer group')
-        for key in saved['params']:
-            state['optimizer']['state'].pop(key, None)
-        saved['params'] = current['params']
+    old = state['args']
+    if (state['sah_parameterization'] != 'pixel_v1' or old['canonical_options'] != args.canonical_options
+            or old['model'].get('camera_canonical', False) != model.camera_canonical):
+        raise ValueError('Coordinate conventions changed. Initialize with --checkpoint instead of --resume.')
+    model.load_state_dict(state['model'])
+    criterion.load_state_dict(state['criterion'])
     optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
     rng = state['rank_rng'][rank]
@@ -330,46 +270,39 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
     return int(state['step']), state.get('best_score', float('inf'))
 
 
-def initialize_model_weights(path, model):
-    """Load model weights from a training checkpoint without restoring optimizer state."""
-    state = torch.load(path, map_location='cpu', weights_only=False)
-    weights = state.get('model', state) if isinstance(state, dict) else state
-    if not isinstance(weights, dict):
-        raise ValueError(f'No model state found in initialization checkpoint: {path}')
-    current = model.state_dict()
-    compatible = {name: value for name, value in weights.items()
-                  if name in current and torch.is_tensor(value) and current[name].shape == value.shape}
-    if not compatible:
-        raise ValueError(f'No compatible model weights found in initialization checkpoint: {path}')
-    result = model.load_state_dict(compatible, strict=False)
-    return dict(loaded=len(compatible), missing=result.missing_keys, unexpected=result.unexpected_keys,
-                skipped=[name for name in weights if name not in compatible])
-
-
 def configure_trainable(model):
     """Freeze the encoder/solver; train satellite modules and geometry heads."""
     model.requires_grad_(False)
-    if model.confidence is not None:
-        model.confidence.requires_grad_(True)
-    for module in (model.satellite_encoder.output_projection, model.satellite_encoder.view_token,
-                   model.refiner, model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
-                   model.ray_head, model.depth_head, model.camera_head):
-        module.requires_grad_(True)
-    if model.matching_head is not None:
-        model.matching_head.requires_grad_(True)
-    model.satellite_encoder.history_proj.requires_grad_(True)
+    sat = model.satellite_encoder
+    for module in (sat.output_projection, sat.view_token, sat.history_proj, model.refiner,
+                   model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
+                   model.ray_head, model.depth_head, model.camera_head, model.matching_head, model.confidence):
+        if module is not None:
+            module.requires_grad_(True)
 
 
-def make_args(default_config=None):
+def load_config(path):
+    """Presets override individual keys inside the shared configuration sections."""
+    path = Path(path)
+    config = json.loads(path.read_text())
+    if 'base' not in config:
+        return config
+    base = json.loads((path.parent / config.pop('base')).read_text())
+    for section, overrides in config.items():
+        base[section].update(overrides)
+    return base
+
+
+def make_args():
     seed_parser = argparse.ArgumentParser(add_help=False)
-    seed_parser.add_argument('--config', default=default_config or str(Path(__file__).parent / 'config' / 'tiles.json'))
+    seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'frame_alignment.json'))
     seed, _ = seed_parser.parse_known_args()
-    config = json.loads(Path(seed.config).read_text())
+    config = load_config(seed.config)
     defaults = {**config['paths'], **config['train'], **config['validation']}
     parser = argparse.ArgumentParser(description=__doc__, parents=[seed_parser])
-    for name in ('split', 'checkpoint', 'output', 'resume', 'init_training_checkpoint'):
+    for name in ('split', 'checkpoint', 'output', 'resume'):
         parser.add_argument('--' + name)
-    for name in ('steps', 'batch-size', 'solver-calls', 'frames', 'min-frames', 'stride', 'warmup',
+    for name in ('steps', 'solver-calls', 'min-frames', 'stride', 'warmup',
                  'validate-every', 'seed', 'crop-max-side', 'val-stride', 'val-max-windows',
                  'num-workers', 'log-every'):
         parser.add_argument('--' + name, type=int)
@@ -381,33 +314,24 @@ def make_args(default_config=None):
     parser.add_argument('--solver-cache-gib', type=float,
                         help='Override automatic solver cache sizing. Use 0 for full checkpointing.')
     parser.add_argument('--tile-angle-deg', type=float, help='Fixed map grid angle for tiled training')
-    parser.add_argument('--backprop-mode', choices=('full', 'rdd'), default='rdd' if config.get('rdd') else 'full')
     parser.add_argument('--noise-steps', type=int, default=0)
-    parser.set_defaults(height_lr=1e-4, geometry_head_lr=3e-6, num_workers=0, log_every=25)
+    parser.set_defaults(frames=WINDOW_SIZE, min_frames=WINDOW_SIZE, height_lr=1e-4, geometry_head_lr=3e-6,
+                        stop_at=None, lr_factor=1., eval_solver_calls=[])
     parser.set_defaults(graph_translation_weight=.1, graph_step_weight=1.,
                         graph_rotation_weight=1., graph_scale_weight=1., confidence_weight=.01)
     parser.set_defaults(**defaults)
     args = parser.parse_args()
-    args.canonical_options = config.get('canonical', {})
-    args.satellite_crop = config.get('satellite_crop', {})
-    args.model = config.setdefault('model', {})
-    args.satellite_crop['tile_size'] = args.model.setdefault('tile_size', 252)
+    args.model = config['model']
+    args.model.setdefault('frame_alignment', False)
+    args.model.setdefault('pose_graph', False)
+    args.canonical_options = config['canonical']
+    args.satellite_crop = dict(config['satellite_crop'], tile_size=args.model['tile_size'])
+    if args.model['frame_alignment']:
+        args.model.update(camera_canonical=True, canonical_options=args.canonical_options)
     if args.tile_angle_deg is not None:
         args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
-    if args.noise_steps < 0:
-        parser.error('noise_steps cannot be negative')
-    if args.model.get('pose_graph'):
-        if getattr(args, 'stream_windows', 0) < 2 or args.frames != 8 or args.batch_size != 1:
-            parser.error('Sim(3) training requires at least two 8-frame windows and batch size one')
-        if min(args.graph_translation_weight, args.graph_rotation_weight, args.graph_scale_weight) <= 0:
-            parser.error('Pose graph training requires positive translation, rotation and scale weights')
-        if args.backprop_mode != 'full':
-            parser.error('Sim(3) requires full backpropagation within each window')
-    elif args.noise_steps or getattr(args, 'stream_windows', 0):
-        parser.error('Streaming training requires model.pose_graph')
-    args.rdd = config.get('rdd')
-    if args.backprop_mode == 'rdd' and args.rdd is None:
-        parser.error('--backprop-mode rdd requires an rdd configuration')
+    if not 2 <= args.min_frames <= WINDOW_SIZE or args.noise_steps < 0 or args.stream_windows < 1:
+        parser.error('Expected 2–8 frames, nonnegative noise steps and at least one window')
     return args, config
 
 

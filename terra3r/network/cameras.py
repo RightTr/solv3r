@@ -110,15 +110,32 @@ def cameras_from_pose_enc(pose_enc, hw):
     return to4x4(extrinsics)[0], intrinsics[0]
 
 
+def _sample_offsets(points, centers, grid_size):
+    height, width = points.shape[1:3]
+    rows = torch.linspace(0, height - 1, min(height, grid_size), device=points.device).long()
+    cols = torch.linspace(0, width - 1, min(width, grid_size), device=points.device).long()
+    return points[:, rows[:, None], cols].float() - centers[:, None, None].float()
+
+
+def camera_ranges(points, centers, grid_size=64, min_scale=1e-4):
+    """Median Euclidean range per camera on the window canonical sampling grid.
+
+    Return zero for missing or degenerate views, so GT losses can mask them.
+    The inputs may also be camera-local GT points with zero centers.
+    """
+    samples = _sample_offsets(points, centers, grid_size)
+    valid = torch.isfinite(samples).all(-1)
+    ranges = torch.where(valid[..., None], samples, 0.).norm(dim=-1)
+    median = ranges.masked_fill(~valid, torch.nan).flatten(1).nanmedian(dim=1).values
+    return torch.where(torch.isfinite(median) & (median >= min_scale), median, 0.)
+
+
 def canonicalize_geometry(world_points, pose_enc, grid_size=64, min_scale=1e-4):
     """Normalize around the first camera. Accept C2W centers or pose encodings."""
     points = world_points.float()
     cameras = pose_enc[..., :3].float()
     origin = cameras[0]
-    height, width = points.shape[1:3]
-    rows = torch.linspace(0, height - 1, min(height, grid_size), device=points.device).long()
-    cols = torch.linspace(0, width - 1, min(width, grid_size), device=points.device).long()
-    distances = (points[0].index_select(0, rows).index_select(1, cols) - origin).norm(dim=-1)
+    distances = _sample_offsets(points[:1], cameras[:1], grid_size).norm(dim=-1)
     valid = torch.isfinite(distances)
     if not valid.any():
         raise ValueError('Canonical scale requires finite first-view points and camera origin')

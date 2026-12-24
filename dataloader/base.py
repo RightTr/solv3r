@@ -43,11 +43,9 @@ class BaseSequenceDataset(Dataset):
         if mode == "frame":
             return [(sequence, (frame_id,)) for frame_id in frame_ids]
         available = set(frame_ids)
-        return [
-            (sequence, tuple(frame_id + i * frame_step for i in range(window_size)))
-            for frame_id in frame_ids[::stride]
-            if all(frame_id + i * frame_step in available for i in range(window_size))
-        ]
+        windows = (tuple(range(start, start + window_size * frame_step, frame_step))
+                   for start in frame_ids[::stride])
+        return [(sequence, ids) for ids in windows if available.issuperset(ids)]
 
     def __len__(self):
         return len(self.index)
@@ -57,12 +55,9 @@ class BaseSequenceDataset(Dataset):
         return {"name": scene, "path": str(sequence), "variant": sequence.name}
 
     def __getitem__(self, index):
-        if isinstance(index, tuple):
-            index, frame_count = index
-            sequence, frame_ids = self.index[index]
-            frame_ids = frame_ids[:frame_count]
-        else:
-            sequence, frame_ids = self.index[index]
+        index, count = index if isinstance(index, tuple) else (index, None)
+        sequence, ids = self.index[index]
+        frame_ids = ids[:count]
         fps = self.sequence_fps[sequence]
 
         sample = {
