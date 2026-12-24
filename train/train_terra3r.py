@@ -18,11 +18,21 @@ from tqdm.auto import tqdm
 from dataloader import TerraDataset
 from terra3r.loss import Terra3RLoss
 from terra3r.network import Terra3RNetwork
-from .terra3r_utils import (RandomFrameBatchSampler, TrainingStep, build_optimizer, configure_trainable,
+from terra3r.streaming import WINDOW_SIZE
+from .terra3r_utils import (TrainingStep, build_optimizer, configure_trainable,
                             keep_frozen_eval, load_base, load_training_state, make_args,
                             move, save_state, window_batch)
 from .streaming import stream_batches, validate_stream
 from .validation import alignment_metrics, geometry_metrics, run_validation, se3_xy_trajectory_error
+
+
+class WindowSampler(DistributedSampler):
+    """Pass the epoch to persistent workers and skip windows already processed."""
+    skip = 0
+
+    def __iter__(self):
+        for index in islice(super().__iter__(), self.skip, None):
+            yield index, WINDOW_SIZE, self.epoch
 
 
 def training_batches(loader, sampler, start, seed, window):
@@ -33,7 +43,7 @@ def training_batches(loader, sampler, start, seed, window):
         rng = random.Random(seed + epoch)
         # Skip complete groups before image decoding, preserving the group's shuffle sequence.
         skip = offset - offset % window
-        loader.batch_sampler.skip_batches = skip
+        sampler.skip = skip
         for _ in range(skip // window):
             rng.shuffle(list(range(window)))
         offset -= skip
@@ -57,7 +67,7 @@ def streaming_stage(args, completed):
 
 def make_loaders(args, start, rank, world_size):
     split = json.loads(Path(args.split).read_text())
-    data = dict(frames=args.frames, image_size=args.image_size, crop_max_side=args.crop_max_side,
+    data = dict(frames=WINDOW_SIZE, image_size=args.image_size, crop_max_side=args.crop_max_side,
                 crop_seed=args.seed, **args.satellite_crop)
     options = dict(num_workers=args.num_workers, pin_memory=True)
     if args.num_workers:
@@ -66,9 +76,8 @@ def make_loaders(args, start, rank, world_size):
         return stream_batches(args, split['train'], start - args.noise_steps, options), None
     train = TerraDataset(split['train'], stride=args.stride,
                          tile_expand_prob=args.tile_expand_prob, **data)
-    sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
-    batches = RandomFrameBatchSampler(sampler, args.min_frames, args.frames, args.seed + rank)
-    loader = DataLoader(train, batch_sampler=batches, collate_fn=window_batch,
+    sampler = WindowSampler(train, shuffle=True, seed=args.seed)
+    loader = DataLoader(train, sampler=sampler, batch_size=1, collate_fn=window_batch,
                         persistent_workers=args.num_workers > 0, **options)
     window = args.tile_balance_window if world_size > 1 else 1
     windows = training_batches(loader, sampler, start, args.seed, max(1, window))
@@ -211,8 +220,7 @@ def main():
                                        scale_grad_norm=float(module_grad_norm(model.scale_head)))
             if streaming:
                 module.rollout_info['history_grad_norm'] = float(module_grad_norm(model.satellite_encoder.history_proj))
-            if model.confidence is not None:
-                module.rollout_info['conf_grad_norm'] = float(module_grad_norm(model.confidence))
+            module.rollout_info['conf_grad_norm'] = float(module_grad_norm(model.confidence))
             cross_norm = module_grad_norm(model.refiner.uav_cross, model.refiner.satellite_cross)
             height_norm = module_grad_norm(model.satellite_height_head)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)

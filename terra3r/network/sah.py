@@ -76,21 +76,6 @@ def project_to_satellite(points, phi):
     return phi[5].exp() * xy + phi[6:8]
 
 
-def pixels_to_world_xy(pixels, origin, gsd):
-    pixels = pixels.double()
-    origin = torch.as_tensor(origin, device=pixels.device, dtype=pixels.dtype)
-    gsd = torch.as_tensor(gsd, device=pixels.device, dtype=pixels.dtype)
-    return origin + pixels * gsd * pixels.new_tensor((1., -1.))
-
-
-def resize_gsd(gsd, original_hw, input_hw):
-    """Convert source pixel spacing (x,y) to the resized image spacing."""
-    gsd = torch.as_tensor(gsd, dtype=torch.float32)
-    old_h, old_w = original_hw
-    new_h, new_w = input_hw
-    return gsd * gsd.new_tensor((old_w / new_w, old_h / new_h))
-
-
 def chunk_axes(phi):
     """Rotation from the shared reconstruction basis to raster axes."""
     up = F.normalize(phi[:3], dim=0)

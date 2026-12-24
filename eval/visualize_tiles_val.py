@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from dataloader import TerraDataset
 from eval.plot_utils import plot_map, plt, save_figure, track_limits, vivid_rgb
 from eval.streaming import load_inference_model
+from terra3r.streaming import WINDOW_SIZE
 from train.terra3r_utils import move, predict
 from train.validation import alignment_projection, projected_metrics
 
@@ -152,7 +153,7 @@ def main():
     train_args = resolved['args']
     split_file = Path(args.split or train_args['split'])
     split = json.loads(split_file.read_text())
-    dataset = TerraDataset(split['val'], frames=train_args['frames'], stride=train_args['val_stride'],
+    dataset = TerraDataset(split['val'], frames=WINDOW_SIZE, stride=train_args['val_stride'],
                            image_size=tuple(train_args['image_size']), crop_max_side=train_args['crop_max_side'],
                            crop_seed=train_args['seed'],
                            **train_args['satellite_crop'])

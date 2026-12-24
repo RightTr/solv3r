@@ -38,11 +38,10 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False,
-                 pose_graph=False, sah_key_rope=True, overlap=DEFAULT_OVERLAP):
+                 sah_key_rope=True, overlap=DEFAULT_OVERLAP):
         super().__init__()
         window_step(overlap)
         self.overlap = overlap
-        self.pose_graph = pose_graph
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
@@ -77,7 +76,7 @@ class Terra3RNetwork(nn.Module):
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
         self.matching_head = SatelliteMatchingHead(embed_dim) if matching_head else None
-        self.confidence = PoseConfidence(geometry_dim, embed_dim) if pose_graph else None
+        self.confidence = PoseConfidence(geometry_dim, embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -142,15 +141,14 @@ class Terra3RNetwork(nn.Module):
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         state = output['geo_state'] = dict(alignment_init=prior, satellite_height=height[0])
         state['phi'] = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
-        if self.confidence is not None:
-            geometry = output.pop('geometry_conf_inputs')
-            with torch.no_grad():
-                scales = output['frame_log_scale']
-                tilt = (output['frame_gravity'] - output['gravity']).square().sum(-1, keepdim=True) / 2
-                disagreement = torch.cat((tilt, (scales - output['log_scale']).square()), -1)
-            if detach_confidence_inputs:
-                geometry, view = geometry.detach(), view.detach()
-            state.update(self.confidence(geometry, view[0, 0], disagreement))
+        geometry = output.pop('geometry_conf_inputs')
+        with torch.no_grad():
+            scales = output['frame_log_scale']
+            tilt = (output['frame_gravity'] - output['gravity']).square().sum(-1, keepdim=True) / 2
+            disagreement = torch.cat((tilt, (scales - output['log_scale']).square()), -1)
+        if detach_confidence_inputs:
+            geometry, view = geometry.detach(), view.detach()
+        state.update(self.confidence(geometry, view[0, 0], disagreement))
         return output
 
     def decode_satellite_height(self, satellite, satellite_pos, encoded, mask=None):
@@ -189,8 +187,8 @@ class Terra3RNetwork(nn.Module):
         uav_inj = self.block.inj(norm(x0.flatten(0, 1)))
         base = satellite if satellite0 is None else satellite0
         sat_inj = self.refiner.satellite_inj(norm(base)) if base is not None else None
-        for _ in range(calls):
-            metrics = {} if cross_metrics is not None and satellite is not None else None
+        for i in range(calls):
+            metrics = cross_metrics if i == calls - 1 and satellite is not None else None
             checkpoint, save_attention = cache.policy() if cache is not None else (False, False)
             z, satellite = recompute(checkpoint, self.solver_step,
                                      z, pos, satellite, satellite_pos, satellite_mask, metrics,
@@ -200,7 +198,6 @@ class Terra3RNetwork(nn.Module):
                 metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
                                                   (valid.sum() * satellite.size(-1))).sqrt().detach()
                 metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
-                cross_metrics.append(metrics)
         return (z[0] if single else z), satellite
 
     # ------------------------------------------------------------------ outputs
@@ -216,14 +213,11 @@ class Terra3RNetwork(nn.Module):
         # Keep the small C2W rotation in FP32 even under autocast.
         up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
         gravity = F.normalize(up_world.mean(0), dim=-1)
-        outputs = {
+        return {
             "gravity": gravity, "log_scale": log_scale,
             "frame_gravity": up_world, "frame_gravity_camera": up_camera,
-            "frame_log_scale": frame_log_scale,
+            "frame_log_scale": frame_log_scale, "geometry_conf_inputs": geometry,
         }
-        if self.confidence is not None:
-            outputs['geometry_conf_inputs'] = geometry
-        return outputs
 
     def decode(self, z, H, W, pos, *, cache_depth=False):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),

@@ -290,26 +290,21 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
 
 
 def _evaluate_window(model, criterion, sample, uav, calls, canonical):
-    """Continue one solve and decode only the requested calls."""
+    """Decode once after the configured solver iterations."""
     x0, pos, _, _ = uav
     encoded, mask = satellite_inputs(model, sample)
     base, coords = model.satellite_tokens(encoded)
-    z = x0
     sat = model.satellite_encoder.restore(encoded, base)
-    for call in range(1, max(calls) + 1):
-        cross = [] if call in calls and call in (1, 4, 8, 12, 16) else None
-        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=1, initial_z=z,
-                                        satellite0=base, cross_metrics=cross)
-        if call not in calls:
-            continue
-        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
-        metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
-        metrics.update(geometry_metrics(pred, sample))
-        metrics.update(trajectory_metrics(pred, sample, canonical))
-        metrics.update(alignment_metrics(pred, sample, canonical))
-        if cross:
-            metrics.update({k: float(v) for k, v in cross[0].items()})
-        yield call, metrics
+    cross = {}
+    z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=calls,
+                                    satellite0=base, cross_metrics=cross)
+    pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
+    metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
+    metrics.update(geometry_metrics(pred, sample))
+    metrics.update(trajectory_metrics(pred, sample, canonical))
+    metrics.update(alignment_metrics(pred, sample, canonical))
+    metrics.update({k: float(v) for k, v in cross.items()})
+    return metrics
 
 
 def _ablation_report(correct, variants, calls):
@@ -327,9 +322,8 @@ def _ablation_report(correct, variants, calls):
 
 @torch.no_grad()
 def run_validation(model, criterion, loader, args, step, output, write_log):
-    baseline = args.solver_calls
-    records = {n: [] for n in sorted(set(args.eval_solver_calls) | {baseline})}
-    variants = {}
+    calls = args.solver_calls
+    records, variants = [], {}
     device = next(model.parameters()).device
     dataset = loader.dataset
     if isinstance(dataset, torch.utils.data.Subset):
@@ -344,18 +338,17 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
             uav = uav_inputs(model, sample)
             for name, variant in images.items():
                 sample.update(variant)
-                calls = records if name == 'correct' else (baseline,)
-                for call, metrics in _evaluate_window(model, criterion, sample, uav, calls, args.canonical_options):
-                    rows = records[call] if name == 'correct' else variants.setdefault(name, [])
-                    rows.append(metrics)
+                rows = records if name == 'correct' else variants.setdefault(name, [])
+                rows.append(_evaluate_window(model, criterion, sample, uav, calls, args.canonical_options))
 
-    results = {n: dict(solver_calls=n, **average_metrics(rows)) for n, rows in records.items() if rows}
-    for n, metrics in results.items():
+    report = dict(step=step, results=[])
+    if records:
+        metrics = dict(solver_calls=calls, **average_metrics(records))
+        report['results'].append(metrics)
         write_log(dict(split='validation', step=step, **metrics))
-        tqdm.write(f"step={step} solver_calls={n} val={metrics['total']:.4f}")
-    report = dict(step=step, results=list(results.values()))
+        tqdm.write(f"step={step} solver_calls={calls} val={metrics['total']:.4f}")
     if variants:
-        ablation = _ablation_report(records[baseline], variants, baseline)
+        ablation = _ablation_report(records, variants, calls)
         key = 'camera_trajectory_satellite_xy_rmse_m'
         scores = '  '.join(f"{name}={row[key]:.2f} m" for name, row in ablation['conditions'].items() if key in row)
         tqdm.write(f"step={step} satellite XY RMSE  {scores}")
@@ -363,4 +356,4 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
         write_log(dict(split='validation_satellite_ablation', step=step, **ablation))
     (output / 'val').mkdir(exist_ok=True)
     (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
-    return results.get(baseline, {}).get('total')
+    return metrics['total'] if records else None

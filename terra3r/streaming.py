@@ -7,12 +7,13 @@ from .satellite.initializer import roll_pitch_from_up
 
 
 WINDOW_SIZE = 8
+MIN_OVERLAP = 2
 DEFAULT_OVERLAP = WINDOW_SIZE - 1
 
 
 def window_step(overlap):
-    if type(overlap) is not int or not 1 <= overlap < WINDOW_SIZE:
-        raise ValueError(f'Expected integer overlap between 1 and {WINDOW_SIZE - 1}')
+    if type(overlap) is not int or not MIN_OVERLAP <= overlap < WINDOW_SIZE:
+        raise ValueError(f'Expected integer overlap between {MIN_OVERLAP} and {WINDOW_SIZE - 1}')
     return WINDOW_SIZE - overlap
 
 

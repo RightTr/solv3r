@@ -124,8 +124,6 @@ class SatelliteEnc(nn.Module):
         return torch.cat((starts.new_zeros(1), patches.flatten()))
 
     def with_history(self, current, history):
-        if hasattr(self, 'history_fusion'):  # Legacy inference checkpoints only.
-            return self.history_fusion(torch.cat((current, history), dim=-1)).to(current)
         return current + self.history_proj(history).to(current)
 
     def restore(self, encoded, base):

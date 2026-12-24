@@ -29,11 +29,11 @@ def alignment_prior(node, crop, step):
 
 class StreamClip:
     """Carry observations across windows, truncating gradients at every update."""
-    def __init__(self, manager, crop, prior, overlap, pose_graph=True):
+    def __init__(self, manager, crop, prior, overlap):
         self.manager, self.crop, self.prior = manager, crop, prior
         self.step = window_step(overlap)
         self.overlap = overlap
-        self.graph = Sim3Graph(overlap) if pose_graph else None
+        self.graph = Sim3Graph(overlap)
         self.feature_tail = None
         self.memory = TileMemory(device='cuda')
         self.offset = self.current = None
@@ -90,7 +90,7 @@ def stream_batches(args, paths, start, options):
             seed = epoch_seed + i
             manager, crop, prior = dataset.initial_crop(clip, seed)
             if crop is not None:
-                stream = StreamClip(manager, crop, prior, overlap, args.model['pose_graph'])
+                stream = StreamClip(manager, crop, prior, overlap)
                 yield from stream.windows(clip)
         epoch += 1
         skip = 0
@@ -146,16 +146,14 @@ def validate_stream(model, args, step, output, write_log):
                    prior_m=float((prior.xy - target[0]).norm()), xy_m=float(error.norm(dim=-1).mean()),
                    end_m=float(error[-1].norm()), overlap_m=sum(changes)/len(changes) if changes else None,
                    seam_rmse_m=_seam_rmse(error, stride))
-        if runner.graph:
-            gt_z = truth[:len(track), 2]
-            row.update(relative_z_mae_m=float((xyz[:, 2] - (gt_z - gt_z[0])).abs().mean()))
-            raw = torch.stack(list(runner.raw_trajectory.values())) - target
-            row.update(raw_xy_m=float(raw.norm(dim=-1).mean()),
-                       raw_seam_rmse_m=_seam_rmse(raw, stride))
+        gt_z = truth[:len(track), 2]
+        row.update(relative_z_mae_m=float((xyz[:, 2] - (gt_z - gt_z[0])).abs().mean()))
+        raw = torch.stack(list(runner.raw_trajectory.values())) - target
+        row.update(raw_xy_m=float(raw.norm(dim=-1).mean()),
+                   raw_seam_rmse_m=_seam_rmse(raw, stride))
         print('stream_val', step, row, flush=True)
         row.update(trajectory_xy=track.tolist(), truth_xy=target.tolist())
-        if runner.graph:
-            row['trajectory_xyz'] = xyz.tolist()
+        row['trajectory_xyz'] = xyz.tolist()
         rows.append(row)
     dataset.dataset.close()
     report = dict(step=step, sequences=rows)

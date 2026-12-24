@@ -21,7 +21,7 @@ checkpoints lack these new parameters and cannot be resumed directly.
 - `terra3r/export.py`: NPZ, PLY and simple HTML exports.
 - `terra3r/viewer`: packed HTML viewer, point/camera controls and animation assets.
 - `train`: Terra3R training and validation.
-- `eval`: incremental and chunk-based streaming inference.
+- `eval`: chunk-based streaming inference and satellite ablation.
 
 ## Install
 
@@ -43,7 +43,7 @@ Set the split and checkpoint paths in `train/config/common.json`. The default
 Select a custom file with `TERRA_CONFIG=/path/to/config.json`.
 
 Each eight-frame chunk has one satellite view token and one Sim(3) transform.
-Set `model.overlap` to any integer from 1 to 7 for validation and inference.
+Set `model.overlap` to any integer from 2 to 7 for validation and inference.
 Stage 2 samples from `train.stream_overlaps`. The step is `8 - overlap`.
 The dataset stride controls sampling between clips independently.
 
@@ -53,17 +53,15 @@ The dataset stride controls sampling between clips independently.
 | 5 | 3 | 0–7, 3–10, 6–13 |
 | 2 | 6 | 0–7, 6–13, 12–19 |
 
-Training saves the overlap in the checkpoint. Streaming, incremental inference
-and ablation accept `--overlap 5` to override it at evaluation time.
-Older chunk checkpoints default to 2. Use chunk checkpoints for initialization,
-resume and inference.
+Training saves the overlap in the checkpoint. Streaming inference and
+ablation accept `--overlap 5` to override it at evaluation time.
+The default overlap is 7 when the model configuration omits it.
 
-Both stages use 16 solver calls per window and one continuous optimizer
-schedule. Steps 1–20,000 use independent windows with noisy localization.
+Both stages use fixed eight-frame windows, 16 solver calls per window
+and one continuous optimizer schedule. Steps 1–20,000 use independent windows with noisy localization.
 Steps 20,001–80,000 start each clip with a noisy camera prior and use
-predicted poses and footprints for subsequent crops. The default preset
-enables the pose graph. Set `model.pose_graph` to false to omit confidence
-heads and graph losses. Resume with `--resume experiments/terra3r_sim3/latest.pt`.
+predicted poses and footprints for subsequent crops. Stage 2 and streaming
+inference always use the Sim(3) pose graph. Resume with `--resume experiments/terra3r_sim3/latest.pt`.
 To train only Stage 2 from a Stage 1 model, pass
 `--noise-steps 0 --checkpoint /path/to/stage1.pt --output experiments/chunk_stage2`.
 
@@ -82,19 +80,18 @@ the head. Normal streaming inference skips it.
 ### Streaming training
 
 From the first Stage 2 update, each clip draws one overlap uniformly from
-`train.stream_overlaps` (default `[1, 2, 3, 4, 5, 6, 7]`). The same overlap
+`train.stream_overlaps` (default `[2, 3, 4, 5, 6, 7]`). The same overlap
 applies to every window and pose graph edge in the clip. Set the list to
 `[5]` for fixed overlap 5, or omit it to use `model.overlap`.
 `train.log` reports the sampled value as `stream_overlap`.
 
 A clip with N windows contains `8 + (N - 1) * (8 - overlap)` frames.
-The default five updates require 12–36 frames. The sampler indexes starts
+The default five updates require 12–32 frames. The sampler indexes starts
 with enough consecutive frames for the longest configured clip and decodes
 only the sampled length. Shared frames retain
 frozen UAV features and solver residuals. History is detached between
 optimizer steps. Streaming inference uses the same rolling window.
 Graph inference requires a checkpoint with learned confidence heads.
-Use `--no-pose-graph` to evaluate the same checkpoint without optimization.
 
 Set `validation.stream_val_windows` to a mapping such as
 `{"default": 10, "industrial9": 50}`. Each scene uses the first validation
@@ -112,9 +109,10 @@ with Gaussian NLL on detached errors and features. Stage 2 retains the
 direct losses and NLL and differentiates through the graph.
 
 Use `--resume` for the same architecture, optimizer groups and canonical
-settings. Use `--checkpoint` to initialize a new run or change graph modes.
-Weight initialization replaces incompatible confidence heads. Resume
-restores the saved optimizer directly without migrating parameter groups.
+settings. Use `--checkpoint` to initialize a new run.
+Terra3R `.pt` files must match the current network, including its confidence
+heads, history projection and attention layers. The released UAV `.safetensors`
+weights can still initialize a new training run.
 
 In chunk mode one satellite view token reads the entire eight-camera window.
 One Sim(3) node maps its canonical reconstruction to metric coordinates.
@@ -134,31 +132,46 @@ window prediction. Tilt uses half the squared up-vector distance in the
 shared reconstruction frame, accounting for two tilt axes. The deviations
 are detached. Chunk anchors use the reciprocals of the pooled variances.
 Initial standard deviations are 0.8 m per horizontal axis, 0.05 rad for
-yaw and tilt, and 0.05 for log scale. Loading an older joint confidence
-head initializes both new heads from scratch.
+yaw and tilt, and 0.05 for log scale.
 
-The graph fixes the first camera at Z = 0. Each subsequent window starts
-at the preceding window's predicted height for the shared camera. Overlap
-constraints refine relative heights. No absolute elevation enters the graph
-or the alignment head. Vertical drift can accumulate over long sequences.
+The graph fixes the first camera at Z = 0. Each adjacent pair of chunks
+has one overlap with up to two Sim(3) factors mapping the new canonical
+coordinates to the preceding chunk. The camera factor averages relative
+orientations in tangent space and uses the mean log ratio of shared
+camera-to-surface ranges for scale. If ranges are unavailable, it uses
+camera baselines or gives scale zero weight. The mean transformed center
+offset gives translation. Disagreement across the shared cameras determines
+the translation, rotation and scale weights.
 
-The first chunk already satisfies its anchor. Each subsequent update runs
-four damped Gauss–Newton iterations on the active pair. Each iteration
-solves a strictly convex quadratic in the local increments. Stage 2
-backpropagates through all four linear solves to the current observations
-and their confidence weights. The full Sim(3) problem remains nonlinear.
-One transform preserves the relative geometry within each chunk.
-Each shared frame constrains camera position, camera orientation and the
-log median distance to the observed surface. This compares physical ranges
-across windows with different canonical scales. The preceding finalized
-overlap anchors the active pair. Each update finalizes `8 - overlap` cameras and
-revises the last eight. The revised pose and footprint drive the next crop.
+The point-cloud factor supplements the camera factor. Matching pixels on a
+32 × 32 grid in each overlapping image supply 3D pairs. RANSAC scores 128
+three-point hypotheses across the entire overlap, using the geometric mean
+of both pixel confidences capped at four times the median. Inliers must
+agree within 5% of the median cloud radius in both canonical frames.
+A differentiable weighted Umeyama fit refines the winning inliers. The
+discrete selection and confidence weights are detached during training.
+
+The cloud factor requires at least six inliers, 20% of valid pairs and
+a nondegenerate fit. Its precision depends on registration error, spatial
+spread and inlier fraction. Each factor contributes seven weighted residuals
+from `Log(Z⁻¹ T_left⁻¹ T_right)`, with noise floors of 0.1 m, 0.01 rad and
+0.02 in log scale. Factor count is independent of overlap length.
+Training and streaming records report `graph_edge_source` as
+`camera+point_cloud`, `camera` or `null` for the first chunk.
+
+The first chunk already satisfies its anchor. Each following chunk starts
+at the height predicted by the relative transform. Four differentiable
+damped Gauss–Newton iterations refine the active pair. The previous factors
+and their finalized left endpoint are held fixed for the next update.
+Each update finalizes `8 - overlap` cameras and revises the last eight.
+The revised pose and footprint drive the next crop. With no absolute
+elevation observation, vertical drift can accumulate over long sequences.
 
 Training supervises optimized XYZ translation, frame-to-frame XYZ
 displacement, full rotation and log scale. Ground-truth Z is relative to
 the first frame of the clip. The graph receives no ground-truth heights.
 Gaussian negative log likelihood calibrates all four confidence outputs.
-For graph runs, `windows.jsonl` includes `graph_xyz_m` with Z relative to
+`windows.jsonl` includes `graph_xyz_m` with Z relative to
 the first camera, `graph_rotations` (camera to world), `graph_frame_ids`,
 and `graph_scales_m` in the same frame order. Each chunk's scale is
 repeated for its cameras at export. Each window records four shared confidence values. The CSV and
@@ -255,10 +268,10 @@ and alignment heads. Use that revision to evaluate its checkpoints.
 
 ```bash
 python eval/ablation.py --experiment experiments/terra3r_ortho_height \
-  --mode incremental streaming --indices 0 1 --frames 20
+  --indices 0 1 --frames 20
 ```
 
-Both modes run by default. Each sample produces one PNG per mode in
+Each sample produces `streaming.png` in
 `satellite_ablation_step<step>/window_<index>/`. Each column compares a different
 satellite input (correct, another scene, or shuffled patches) on the same UAV
 frames. The bottom row shows the initial inputs. Later crops apply the same
@@ -269,22 +282,6 @@ initial crop's pixels. Samples longer than eight frames use the full DOP for
 GT coverage. The default length comes from the experiment. Use `8 + n * (8 - overlap)`
 frames for n crop updates. Sliding inference uses complete windows.
 Window indices refer to the dataset built with that length.
-
-## Satellite map inference
-
-```bash
-python eval/terra3r_inference.py \
-  --images /data/frames --satellite /data/crop.png --gsd 0.2 \
-  --checkpoint /data/best.pt --out outputs --html
-```
-
-This runs incremental inference on complete eight-frame windows. It exports
-trajectory diagnostics and, with `--html`, a point-cloud HTML
-viewer and PLY. Incremental mode takes the supplied map as its first crop, then
-re-crops from the overlapping views. It uses 16 solver calls initially and
-8 on subsequent chunks by default. Streaming has its own entry point below. The separate
-packed viewer remains available through `terra3r.viewer.page.write_html` and
-`terra3r.viewer.pack`.
 
 ## Chunk-based streaming
 
@@ -307,22 +304,21 @@ zero, every valid tile with positive intersection area is included, even
 along the edges of a rotated footprint. Raising the threshold filters edge
 tiles and retains the most covered valid tile if none meet the threshold.
 The mosaic bounds follow the retained tiles, keeping their geographic IDs.
-Incremental inference without a camera prior starts with the supplied raster.
 
 Each eight-frame window advances by `8 - overlap` frames and extracts a
 fresh DOP crop. Solver calls default to 16. A trailing incomplete chunk
 is skipped. The first window uses the input prior without adding noise.
-Streaming and incremental inference both use the overlapping point clouds
+Streaming uses the overlapping point clouds
 to size and position the next crop.
 The first overlapping camera supplies the predicted orientation and XY prior in the new crop.
 Each overlapping view starts from its new input tokens plus its previous
 `z - x0` residual. All eight views are solved together. Tiled models reuse
 cached DINO features and add projected history for previously seen tile IDs.
 The latest estimates replace earlier results for overlapping frames.
-Streaming and incremental inference add no synthetic prior noise.
 
 Outputs are `trajectory.csv`, `windows.jsonl` and per-frame geometry archives.
-Graph runs store `z_from_start_m` relative to the first camera of the sequence
+Use `--animate` to also export `trajectory.gif`.
+Streaming stores `z_from_start_m` relative to the first camera of the sequence
 in both the CSV and point clouds. Geometry also includes `z_relative_m`
 relative to the first camera of each window.
 A wholly off-map crop stops the run; old crops are not reused. Fixed/adaptive

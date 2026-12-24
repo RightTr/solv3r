@@ -1,4 +1,4 @@
-"""Compare correct, wrong and shuffled satellite inputs across Terra3R inference modes."""
+"""Compare correct, wrong and shuffled satellite inputs in Terra3R streaming inference."""
 import argparse
 import json
 import sys
@@ -9,17 +9,14 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dataloader import TerraDataset
-from eval.incremental import Terra3rIncremental
 from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
 from eval.streaming import Terra3rStreaming, add_overlap_argument, chunk_indices, load_inference_model, window_tracks
 from terra3r.streaming import WINDOW_SIZE
 from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
-MODES = ('incremental', 'streaming')
 
-
-def sliding(model, sample, manager, prior, dataset, index, mode, name, options, calls, updates, tile_history=True):
+def sliding(model, sample, manager, prior, dataset, index, name, options, calls, tile_history=True):
     """Project every window into the first crop's pixels. Newer overlap predictions win."""
     first = sample['satellite_crop']
 
@@ -34,12 +31,8 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
             window.update(satellite_ablation_inputs(dataset, window, model.patch_size, index)[name])
         return predict(model, window, steps, overlap=runner.overlap)
 
-    kwargs = dict(initial_crop=first, canonical_options=options, infer=infer, bootstrap_calls=calls,
-                  tile_history=tile_history)
-    if mode == 'incremental':
-        runner = Terra3rIncremental(model, manager, prior, incremental_calls=updates, **kwargs)
-    else:
-        runner = Terra3rStreaming(model, manager, prior, calls=calls, **kwargs)
+    runner = Terra3rStreaming(model, manager, prior, initial_crop=first, calls=calls,
+                              canonical_options=options, infer=infer, tile_history=tile_history)
     cameras = torch.full_like(sample['satellite_camera_pixels'], float('nan'), dtype=torch.float64)
     points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
@@ -52,11 +45,11 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
         if result['previous'] is not None:
             start = ids[0] - runner.step
             node = result['previous']
-            cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:runner.step]).to(cameras)
-            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points)).to(points)
+            cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:runner.step, :2]).to(cameras)
+            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points)[..., :2]).to(points)
         node = result['current']
-        cameras[frames] = first.global_to_pixels(node.xyz).to(cameras)
-        points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])).to(points)
+        cameras[frames] = first.global_to_pixels(node.xyz[:, :2]).to(cameras)
+        points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])[..., :2]).to(points)
         previous_points = result['canonical']['points'][:runner.step]
     return cameras, points, records
 
@@ -80,27 +73,26 @@ def plot_ablation(dop, bounds, title, gt, rgb, images, results, out, animate=Fal
     scale = min(1., 2000 / max(dop.shape[-2:]))
     background = torch.nn.functional.interpolate(dop[None], scale_factor=scale, mode='area')[0]
     background = background.movedim(0, -1).cpu().numpy()
-    limits = track_limits(gt, *(v['track'] for group in results.values() for v in group.values()))
+    limits = track_limits(gt, *(v['track'] for v in results.values()))
     rgb = vivid_rgb(rgb.float().cpu().numpy())
-    for mode, variants in results.items():
-        fig, axes = plt.subplots(3, len(variants), figsize=(15, 12), squeeze=False,
-                                 height_ratios=[1, .8, .6], layout='constrained')
-        for (name, result), (overview, zoom, tile) in zip(variants.items(), axes.T):
-            if animate and result['chunks']:
-                animate_tracks(background, window_tracks(result['chunks']), bounds,
-                               out / f'{mode}_{name}.gif', gt=gt, label=f'{mode} / {name}')
-            for ax, size in ((overview, 2), (zoom, 5)):
-                plot_map(ax, background, result['track'], bounds=bounds, gt=gt, cloud=result['cloud'],
-                         colors=rgb, color=colors[name], label=name, size=size)
-                ax.set_axis_off()
-            zoom.set(**limits)
-            zoom.legend(fontsize=8, loc='upper right')
-            error = result['metrics']['camera_xy_rmse_m']
-            overview.set_title(name.title() + (f' · {error:.2f} m' if error is not None else ''), color=colors[name])
-            tile.imshow(images[name].movedim(0, -1).clamp(0, 1).cpu().numpy())
-            tile.set_axis_off()
-        fig.suptitle(f'{mode.title()}   ·   {title}', weight='bold')
-        save_figure(fig, out / f'{mode}.png')
+    fig, axes = plt.subplots(3, len(results), figsize=(15, 12), squeeze=False,
+                             height_ratios=[1, .8, .6], layout='constrained')
+    for (name, result), (overview, zoom, tile) in zip(results.items(), axes.T):
+        if animate and result['chunks']:
+            animate_tracks(background, window_tracks(result['chunks']), bounds,
+                           out / f'streaming_{name}.gif', gt=gt, label=f'Streaming / {name}')
+        for ax, size in ((overview, 2), (zoom, 5)):
+            plot_map(ax, background, result['track'], bounds=bounds, gt=gt, cloud=result['cloud'],
+                     colors=rgb, color=colors[name], label=name, size=size)
+            ax.set_axis_off()
+        zoom.set(**limits)
+        zoom.legend(fontsize=8, loc='upper right')
+        error = result['metrics']['camera_xy_rmse_m']
+        overview.set_title(name.title() + (f' · {error:.2f} m' if error is not None else ''), color=colors[name])
+        tile.imshow(images[name].movedim(0, -1).clamp(0, 1).cpu().numpy())
+        tile.set_axis_off()
+    fig.suptitle(f'Streaming   ·   {title}', weight='bold')
+    save_figure(fig, out / 'streaming.png')
 
 
 @torch.inference_mode()
@@ -115,13 +107,10 @@ def render(model, dataset, index, config, args, out):
     ids = ids[torch.randperm(len(ids), generator=torch.Generator().manual_seed(index))[:args.max_points]]
     rgb = sample['rgb'].movedim(1, -1).reshape(-1, 3)[ids]
     results = {}
-    for mode in args.mode:
-        results[mode] = {}
-        for name, data in variants.items():
-            variant = {**sample, **data}
-            cameras, points, records = sliding(model, variant, manager, prior, dataset, index, mode, name,
-                                               options, calls, args.incremental_calls, not args.no_tile_history)
-            results[mode][name] = evaluate(sample, cameras, points, ids, records)
+    for name, data in variants.items():
+        cameras, points, records = sliding(model, {**sample, **data}, manager, prior, dataset, index,
+                                           name, options, calls, not args.no_tile_history)
+        results[name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()
     title = f"{sample['scene']}/{Path(sample['sequence']).name}   ·   Frames {frames[0]}–{frames[-1]}"
@@ -131,11 +120,10 @@ def render(model, dataset, index, config, args, out):
     directory.mkdir(parents=True, exist_ok=True)
     plot_ablation(manager.image, sample['satellite_dop_bounds'].tolist(), title, gt.numpy(), rgb, images, results, directory, args.animate)
     print(directory, flush=True)
-    return dict(dataset_index=index, sequence=sample['sequence'], frame_ids=frames,
-                modes={mode: dict(figure=f'{directory.name}/{mode}.png',
-                                  variants={name: item['metrics'] for name, item in variants.items()},
-                                  chunks={name: item['chunks'] for name, item in variants.items() if item['chunks']})
-                       for mode, variants in results.items()})
+    streaming = dict(figure=f'{directory.name}/streaming.png',
+                     variants={name: item['metrics'] for name, item in results.items()},
+                     chunks={name: item['chunks'] for name, item in results.items()})
+    return dict(dataset_index=index, sequence=sample['sequence'], frame_ids=frames, modes={'streaming': streaming})
 
 
 def main():
@@ -146,18 +134,14 @@ def main():
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--indices', nargs='+', type=int, default=[0])
     parser.add_argument('--max-points', type=int, default=30000)
-    parser.add_argument('--mode', nargs='+', choices=MODES, default=MODES)
-    parser.add_argument('--frames', type=int, help='Frames per sample. Each extra chunk needs 8 minus overlap new frames')
-    parser.add_argument('--animate', action='store_true', help='Save per-window GIFs for streaming and incremental')
-    parser.add_argument('--incremental-calls', type=int, default=8)
+    parser.add_argument('--frames', type=int, default=WINDOW_SIZE, help='Frames per sample. Each extra chunk needs 8 minus overlap new frames')
+    parser.add_argument('--animate', action='store_true', help='Save streaming trajectory GIFs')
     parser.add_argument('--no-tile-history', action='store_true')
     add_overlap_argument(parser)
     args = parser.parse_args()
     resolved = json.loads((args.experiment / 'resolved_config.json').read_text())
     config = resolved['args']
     paths = json.loads((ROOT / config['split']).read_text())['val']
-    if args.frames is None:
-        args.frames = config['frames']
     if args.frames < WINDOW_SIZE:
         parser.error(f'Each sample requires at least {WINDOW_SIZE} frames')
     crop = config.get('satellite_crop', resolved.get('satellite_crop', {}))
