@@ -117,19 +117,6 @@ def _sample_offsets(points, centers, grid_size):
     return points[:, rows[:, None], cols].float() - centers[:, None, None].float()
 
 
-def camera_ranges(points, centers, grid_size=64, min_scale=1e-4):
-    """Median Euclidean range per camera on the window canonical sampling grid.
-
-    Return zero for missing or degenerate views, so GT losses can mask them.
-    The inputs may also be camera-local GT points with zero centers.
-    """
-    samples = _sample_offsets(points, centers, grid_size)
-    valid = torch.isfinite(samples).all(-1)
-    ranges = torch.where(valid[..., None], samples, 0.).norm(dim=-1)
-    median = ranges.masked_fill(~valid, torch.nan).flatten(1).nanmedian(dim=1).values
-    return torch.where(torch.isfinite(median) & (median >= min_scale), median, 0.)
-
-
 def canonicalize_geometry(world_points, pose_enc, grid_size=64, min_scale=1e-4):
     """Normalize around the first camera. Accept C2W centers or pose encodings."""
     points = world_points.float()

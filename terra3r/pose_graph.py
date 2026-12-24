@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .streaming import WINDOW_SIZE, window_step
+from .streaming import DEFAULT_OVERLAP, window_step
 
 
 CONF_KEYS = ('xy_conf', 'scale_conf', 'yaw_conf', 'gravity_conf')
@@ -44,52 +44,35 @@ class PoseConfidence(nn.Module):
             # Equal-weight mixture of frame predictions. Tilt has two degrees of freedom.
             frame_var = self.gravity_scale(geometry.float()).clamp(-14, 12).exp()
             frame_var = (frame_var + disagreement.float()).clamp_max(math.exp(12))
-            frame_gravity, frame_scale = frame_var.reciprocal().unbind(-1)
-            if view.ndim == 1:
-                gravity, scale = frame_var.mean(0).reciprocal().unbind()
-            else:
-                gravity, scale = frame_gravity, frame_scale
-        result = dict(zip(CONF_KEYS, (xy, scale, yaw, gravity)))
-        result['frame_gravity_conf'], result['frame_scale_conf'] = frame_gravity, frame_scale
-        return result
+            gravity, scale = frame_var.mean(0).reciprocal().unbind()
+        return dict(zip(CONF_KEYS, (xy, scale, yaw, gravity)))
 
 
 @dataclass
 class Window:
-    """N cameras with either one shared Sim(3) or N per-camera transforms."""
+    """One shared Sim(3) for all cameras in a chunk."""
     translation: torch.Tensor
     rotation: torch.Tensor
     log_scale: torch.Tensor
     centers: torch.Tensor
     orientations: torch.Tensor
-    log_ranges: torch.Tensor
+    log_ranges: torch.Tensor | None
     conf: torch.Tensor | None
 
     def detach(self):
         return replace(self, **{key: (value.detach() if value is not None else None) for key, value in vars(self).items()})
 
     def with_z(self, z):
-        return replace(self, translation=torch.cat((self.translation[:, :2], z.expand_as(self.log_scale)[:, None]), -1))
+        return replace(self, translation=torch.cat((self.translation[:, :2], z.reshape(1, 1)), -1))
 
-    def transform(self, points, frames=slice(None)):
-        """Apply the selected frame transforms to centers or dense point maps."""
-        # Broadcast only at readout. A chunk has one set of optimizable parameters.
-        n = len(self.centers)
-        rotation = self.rotation.expand(n, -1, -1)[frames]
-        translation = self.translation.expand(n, -1)[frames]
-        scale = self.log_scale.expand(n)[frames].exp()
-        shape = points.shape
-        rotated = points.to(rotation).reshape(*rotation.shape[:-2], -1, 3) @ rotation.mT
-        return (translation[..., None, :] + scale[..., None, None] * rotated).reshape(shape)
+    def transform(self, points):
+        """Apply the chunk transform to any subset of camera centers or points."""
+        rotated = points.to(self.rotation) @ self.rotation[0].T
+        return self.translation[0] + self.log_scale[0].exp() * rotated
 
     @property
     def xyz(self):
         return self.transform(self.centers)
-
-    @property
-    def log_camera_range(self):
-        """Physical camera-to-surface range, independent of the window origin and scale."""
-        return self.log_ranges + self.log_scale
 
     @property
     def rotations(self):
@@ -102,56 +85,34 @@ def observe(output, crop, canonical, *, graph=True):
     state = output['geo_state']
     phi = state['phi']
     affine = crop.pixel_to_global[:2].to(device=phi.device, dtype=torch.double)
-    rotation = frame_rotations(output, affine[:, :2] / crop.gsd)
-    log_scale = observation_log_scale(output).double() + math.log(crop.gsd)
+    rotation = chunk_rotation(phi, affine[:, :2] / crop.gsd)
+    log_scale = phi[5:6].double() + math.log(crop.gsd)
     cameras = canonical['cameras']
-    if 'camera_range_ratio' in state:
-        # A graph node transforms the shared window. Divide the predicted metric
-        # camera range by its size in window units before applying it to centers.
-        log_ranges = state['camera_range_ratio'].double().log()
-        log_scale = log_scale - log_ranges
-    else:
-        points = canonical['points'][:, ::8, ::8]
-        offsets = points - cameras[:, None, None]
+    log_ranges = conf = None
+    if graph:
+        # Compare physical camera-to-surface distances across canonical scales.
+        offsets = canonical['points'][:, ::8, ::8] - cameras[:, None, None]
         finite = torch.isfinite(offsets).all(-1)
         distances = torch.where(finite[..., None], offsets, 0.).norm(dim=-1)
         ranges = distances.masked_fill(~finite, torch.nan).flatten(1).nanmedian(1).values
-        log_ranges = ranges.nan_to_num().clamp_min(1e-6).log().masked_fill(~(ranges > 0), torch.nan)
+        log_ranges = ranges.nan_to_num().clamp_min(1e-6).log().masked_fill(~(ranges > 0), torch.nan).double()
+        conf = observation_conf(state).double()
     orientations = pose_enc_to_extri_intri(output['pose_enc'].float())[0][:, :3, :3]
-    conf = observation_conf(state).double() if graph else None
-    if 'frame_phi' in state:
-        # The graph state maps canonical coordinates, SAH measures camera centers.
-        pixels = state['frame_phi'][:, 6:8].double()
-        xy = pixels @ affine[:, :2].T + affine[:, 2]
-        xy = xy - (rotation[:, :2] @ cameras.double()[..., None]).squeeze(-1) * log_scale.exp()[:, None]
-    else:
-        xy = affine[:, :2] @ phi[6:8].double() + affine[:, 2]
+    xy = affine[:, :2] @ phi[6:8].double() + affine[:, 2]
     return Window(F.pad(xy, (0, 1)).reshape(-1, 3), rotation, log_scale,
-                  cameras.double(), orientations.double(), log_ranges.double(), conf)
+                  cameras.double(), orientations.double(), log_ranges, conf)
 
 
 def observation_conf(state):
     """One precision vector per graph node, including pooled tilt and scale for chunks."""
-    return torch.stack([state[key] for key in CONF_KEYS], -1).reshape(-1, 4)
+    return torch.stack([state[key] for key in CONF_KEYS], -1).reshape(1, 4)
 
 
-def observation_log_scale(output):
-    state = output['geo_state']
-    if 'frame_phi' in state:
-        return state['frame_phi'][:, 5]
-    return state['phi'][5:6]
-
-
-def frame_rotations(output, raster_to_map):
-    """Map the canonical frame axes into the physical map basis."""
-    from .network.sah import camera_axes
-    state = output['geo_state']
-    if 'frame_axes' in state:
-        axes = state['frame_axes'].to(raster_to_map)
-    else:
-        phi = state['phi'].to(raster_to_map)
-        axes = camera_axes(phi[None])
-    return torch.cat((raster_to_map @ axes[:, :2], axes[:, 2:]), 1)
+def chunk_rotation(phi, raster_to_map):
+    """Map the chunk's reconstruction basis into the physical map basis."""
+    from .network.sah import chunk_axes
+    axes = chunk_axes(phi.to(raster_to_map))
+    return torch.cat((raster_to_map @ axes[:2], axes[2:]))[None]
 
 
 def _skew(v):
@@ -173,44 +134,30 @@ def _rotation_error(r):
     return torch.cat((yaw[:, None], tilt), 1), jac
 
 
-def _features(node, eye, *, camera):
-    """Per-frame value and local Jacobian for XYZ, rotation axes and log scale."""
+def _features(node, eye=None):
+    """Shared camera values and, during optimization, their Sim(3) Jacobian."""
     n = len(node.centers)
-    if camera:
-        # Shared frames must agree in physical coordinates across different window gauges.
-        xyz, rotation = node.xyz, node.rotations
-        scale = node.log_camera_range
-        arm = xyz - node.translation
-        position_jac = torch.cat((eye[:3, :3].expand(n, 3, 3), -_skew(arm), arm[..., None]), -1)
-    else:
-        # Within a window, neighboring frames estimate the same canonical-to-map transform.
-        xyz, rotation, scale = node.translation, node.rotation, node.log_scale
-        position_jac = eye[:3].expand(n, 3, 7)
-    axes = rotation.mT
-    rotation_jac = F.pad(-_skew(axes).reshape(n, 9, 3), (3, 1))
+    # Shared frames must agree in physical coordinates across different window gauges.
+    xyz, axes = node.xyz, node.rotations.mT
+    scale = node.log_ranges + node.log_scale
     value = torch.cat((xyz, axes.flatten(1), scale[:, None]), 1)
+    if eye is None:
+        return value
+    arm = xyz - node.translation
+    position_jac = torch.cat((eye[:3, :3].expand(n, 3, 3), -_skew(arm), arm[..., None]), -1)
+    rotation_jac = F.pad(-_skew(axes).reshape(n, 9, 3), (3, 1))
     jac = torch.cat((position_jac, rotation_jac, eye[6:].expand(n, 1, 7)), 1)
     return value, jac
 
 
-def _anchors(node, target, eye, per_camera=False):
-    n = len(node.translation)
-    xy, scale, yaw, gravity = target.conf.sqrt().unbind(-1)
-    weights = torch.stack((xy, xy, yaw), 1)
-    if per_camera:
-        delta = node.xyz[:, :2] - target.xyz[:, :2]
-        _, camera_jac = _features(node, eye, camera=True)
-        jac_xy = camera_jac[:, :2]
-    else:
-        # Exactly one observation of the window origin and orientation.
-        delta = node.translation[:, :2] - target.translation[:, :2]
-        jac_xy = eye[:2].expand(n, 2, 7)
-    weights = torch.cat((weights, gravity[:, None].expand(n, 3), scale[:, None]), 1)
+def _anchors(node, target, eye):
+    xy, scale, yaw, gravity = target.conf[0].sqrt().unbind()
+    weights = torch.stack((xy, xy, yaw, gravity, gravity, gravity, scale))
+    delta = node.translation[0, :2] - target.translation[0, :2]
     rot, jr = _rotation_error(node.rotation @ target.rotation.mT)
-    error = torch.cat((delta, rot,
-                       (node.log_scale - target.log_scale)[:, None]), 1)
-    jac = torch.cat((jac_xy, F.pad(jr, (3, 1)), eye[6:].expand(n, 1, 7)), 1)
-    return error * weights, jac * weights[..., None]
+    error = torch.cat((delta, rot[0], node.log_scale - target.log_scale))
+    jac = torch.cat((eye[:2], F.pad(jr[0], (3, 1)), eye[6:]))
+    return error * weights, jac * weights[:, None]
 
 
 def _update(node, delta):
@@ -234,54 +181,41 @@ def _solve_graph_increment(jacobian, residual):
 
 
 class Sim3Graph:
-    """Fixed-lag graph with one Sim(3) per chunk or one per camera."""
-    def __init__(self, frame_alignment=False):
-        self.per_camera = frame_alignment
-        self.overlap = WINDOW_SIZE - window_step(frame_alignment)
+    """Optimize up to two chunk transforms using all shared camera observations."""
+    def __init__(self, overlap=DEFAULT_OVERLAP):
+        window_step(overlap)
+        self.overlap = overlap
         self.pending = self.boundary = None
 
     def push(self, node):
+        if len(node.translation) != 1 or len(node.rotation) != 1 or node.log_scale.numel() != 1:
+            raise ValueError('Expected one Sim(3) per chunk')
         k = self.overlap
         if self.pending is None:
-            raw = [node]
-        else:
-            raw = [self.pending, node.with_z(self.pending.xyz[-k, 2])]
+            # The first chunk already satisfies its only anchor.
+            self.pending = node.detach()
+            return None, node
+        target = node.with_z(self.pending.xyz[-k, 2])
+        previous, current = self.pending, target
         eye = torch.eye(7, device=node.rotation.device, dtype=node.rotation.dtype)
         weights = eye.new_tensor([10.] * 3 + [1 / (math.sqrt(2) * .01)] * 9 + [50.])
-        sizes = [len(w.translation) for w in raw]
-        width = 7 * sum(sizes)
-        windows = raw
         for _ in range(4):
-            errors, blocks = zip(*[_anchors(w, t, eye, self.per_camera) for w, t in zip(windows, raw)])
-            residuals = [torch.cat(errors).flatten()]
-            jacobians = [torch.block_diag(*torch.cat(blocks).unbind())]
+            e0, j0 = _anchors(previous, self.pending, eye)
+            e1, j1 = _anchors(current, target, eye)
+            residuals = [e0, e1]
+            jacobians = [torch.block_diag(j0, j1)]
 
-            def edge(error, left, start, right=None, end=None):
-                def place(jac, index):
-                    # All overlapping cameras in a chunk differentiate with
-                    # respect to the same seven columns.
-                    block = torch.block_diag(*jac.unbind()) if self.per_camera else jac.flatten(0, 1)
-                    return F.pad(block, (7 * index, width - 7 * index - block.size(1)))
-                jac = place(left, start)
-                if right is not None:
-                    jac = jac - place(right, end)
+            def edge(error, jac):
+                # Each shared camera constrains the same pair of Sim(3) nodes.
                 weight = (weights * torch.isfinite(error)).flatten()
                 residuals.append(error.nan_to_num().flatten() * weight)
-                jacobians.append(jac * weight[:, None])
+                jacobians.append(jac.flatten(0, 1) * weight[:, None])
 
-            if self.per_camera:
-                offset = 0
-                for w in windows:
-                    value, jac = _features(w, eye, camera=False)
-                    edge(value[:-1] - value[1:], jac[:-1], offset, jac[1:], offset + 1)
-                    offset += len(w.centers)
-            left, jl = _features(windows[0], eye, camera=True)
+            left, jl = _features(previous, eye)
+            right, jr = _features(current, eye)
             if self.boundary is not None:
-                edge(left[:k] - self.boundary, jl[:k], 0)
-            if len(windows) == 2:
-                right, jr = _features(windows[1], eye, camera=True)
-                start = sizes[0] - k if self.per_camera else 0
-                edge(left[-k:] - right[:k], jl[-k:], start, jr[:k], sizes[0])
+                edge(left[:k] - self.boundary, F.pad(jl[:k], (0, 7)))
+            edge(left[-k:] - right[:k], torch.cat((jl[-k:], -jr[:k]), -1))
             j, r = torch.cat(jacobians), torch.cat(residuals)
             if self.boundary is None:
                 # Fix only the first frame's Z. All other heights remain observable via edges.
@@ -289,13 +223,12 @@ class Sim3Graph:
             step = _solve_graph_increment(j, r)
             if self.boundary is None:
                 step = torch.cat((step[:2], step.new_zeros(1), step[2:]))
-            windows = [_update(w, d) for w, d in zip(windows, step.reshape(-1, 7).split(sizes))]
-        if len(windows) == 2:
-            self.boundary = _features(windows[0], eye, camera=True)[0][-k:].detach()
-        current = windows[-1]
+            previous = _update(previous, step[None, :7])
+            current = _update(current, step[None, 7:])
+        self.boundary = _features(previous.detach())[-k:]
         # Detach only the state carried to the next optimizer step.
         self.pending = node.with_z(current.translation[:, 2]).detach()
-        return (windows[0] if len(windows) == 2 else None), current
+        return previous, current
 
 
 def confidence_nll(conf, delta_xy_m, log_scale, gt_scale_m, rotation_error):
@@ -312,7 +245,7 @@ def confidence_nll(conf, delta_xy_m, log_scale, gt_scale_m, rotation_error):
     return (xy_loss + yaw_loss + gravity_loss + torch.where(valid, scale_loss, 0.)).mean()
 
 
-def graph_loss(solved, gt, gt_scale, clip_origin_z, *, camera_canonical):
+def graph_loss(solved, gt, gt_scale, clip_origin_z):
     """Supervise the current window after the fixed-lag graph update."""
     xyz = solved.xyz
     # Use the graph's vertical gauge throughout the clip, including overlapping frames.
@@ -321,15 +254,13 @@ def graph_loss(solved, gt, gt_scale, clip_origin_z, *, camera_canonical):
     translation = xyz - target
     step = translation.diff(dim=0)
     rot = solved.rotations - gt[:, :3, :3]
-    solved_scale = solved.log_camera_range if camera_canonical else solved.log_scale
     valid_scale = torch.isfinite(gt_scale) & (gt_scale > 0)
-    scale = solved_scale - torch.where(valid_scale, gt_scale, 1.).log()
+    scale = solved.log_scale - torch.where(valid_scale, gt_scale, 1.).log()
 
     def huber(error, beta):
         return F.smooth_l1_loss(error, torch.zeros_like(error), beta=beta)
 
-    scale_error = F.smooth_l1_loss(scale, torch.zeros_like(scale), beta=.05, reduction='none')
-    scale_loss = torch.where(valid_scale, scale_error, 0.).sum() / valid_scale.expand_as(scale).sum().clamp_min(1)
+    scale_loss = torch.where(valid_scale, huber(scale, .05), 0.)
     return dict(graph_translation=huber(translation, 1.), graph_step=huber(step, .1), graph_rotation=huber(rot, .02),
                 graph_scale=scale_loss,
                 graph_xy_m=translation[:, :2].detach().norm(dim=-1).mean(),

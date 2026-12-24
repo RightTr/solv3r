@@ -193,24 +193,19 @@ class SatelliteCropManager:
         extent = (high - low) * self.expansion_ratio + 2 * (self.padding_m + extra_padding_m)
         return self.crop(((low + high) * .5) @ rotation.T, heading_rad, extent.tolist())
 
-    @staticmethod
-    def ground_corners(pose, intrinsics, image_hw, ground_z):
-        """Intersect the four image corners with the ground for one or more cameras."""
+    def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, extra_padding_m=0.):
+        """Intersect the reference camera's four image corners with the ground."""
+        pose, intrinsics = (torch.as_tensor(x, device=self.image.device, dtype=torch.float64) for x in (c2w, intrinsics))
         h, w = map(int, image_hw)
         corners = pose.new_tensor(((0., 0., 1.), (w - 1., 0., 1.), (w - 1., h - 1., 1.), (0., h - 1., 1.)))
-        rays = (pose[..., :3, :3] @ torch.linalg.solve(intrinsics, corners.T)).transpose(-1, -2)
-        camera = pose[..., None, :3, 3]
-        distance = (float(ground_z) - camera[..., 2]) / rays[..., 2]
-        valid = torch.isfinite(distance) & (distance > 0) & torch.isfinite(rays).all(-1)
-        return camera[..., :2] + distance[..., None] * rays[..., :2], valid
-
-    def crop_from_pose(self, c2w, intrinsics, image_hw, ground_z=0., *, heading_rad=None, extra_padding_m=0.):
-        pose, intrinsics = (torch.as_tensor(x, device=self.image.device, dtype=torch.float64) for x in (c2w, intrinsics))
-        corners, valid = self.ground_corners(pose, intrinsics, image_hw, ground_z)
-        if valid.sum() < 4:
+        rays = (pose[:3, :3] @ torch.linalg.solve(intrinsics, corners.T)).T
+        camera = pose[:3, 3]
+        distance = (float(ground_z) - camera[2]) / rays[:, 2]
+        if not (torch.isfinite(distance) & (distance > 0) & torch.isfinite(rays).all(-1)).all():
             return None
+        footprint = camera[:2] + distance[:, None] * rays[:, :2]
         heading = float(torch.atan2(pose[1, 0], pose[0, 0])) if heading_rad is None else heading_rad
-        return self.crop_from_footprint(corners[valid], heading, extra_padding_m=extra_padding_m)
+        return self.crop_from_footprint(footprint, heading, extra_padding_m=extra_padding_m)
 
     def crop_from_points(self, points_xy, heading_rad, *, center_xy=None):
         """Include the overlap camera in the predicted footprint."""

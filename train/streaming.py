@@ -2,18 +2,19 @@
 import json
 import math
 from pathlib import Path
+from random import Random
 
 import torch
 from torch.utils.data import DataLoader, DistributedSampler
 
 from dataloader import TerraDataset
 from eval.streaming import CropOutsideMap, Terra3rStreaming
-from terra3r.streaming import WINDOW_SIZE, chunk_indices, frame_history, next_window_state, window_step
+from terra3r.streaming import WINDOW_SIZE, chunk_indices, next_window_state, window_step
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.pose_graph import Sim3Graph
 
 
-def alignment_prior(node, crop, step=6):
+def alignment_prior(node, crop, step):
     """Next reference pose in the new, discretely selected raster."""
     rotation = node.rotations[step]
     up = rotation[2]
@@ -28,22 +29,20 @@ def alignment_prior(node, crop, step=6):
 
 class StreamClip:
     """Carry observations across windows, truncating gradients at every update."""
-    def __init__(self, manager, crop, prior, frame_alignment=False, pose_graph=True):
+    def __init__(self, manager, crop, prior, overlap, pose_graph=True):
         self.manager, self.crop, self.prior = manager, crop, prior
-        self.step = window_step(frame_alignment)
-        self.overlap = WINDOW_SIZE - self.step
-        self.graph = Sim3Graph(frame_alignment) if pose_graph else None
-        self.views = self.feature_tail = None
+        self.step = window_step(overlap)
+        self.overlap = overlap
+        self.graph = Sim3Graph(overlap) if pose_graph else None
+        self.feature_tail = None
         self.memory = TileMemory(device='cuda')
         self.offset = self.current = None
         self.index = 0
 
     @torch.no_grad()
-    def advance(self, current, canonical, z, x0, info, views=None):
+    def advance(self, current, canonical, z, x0, info):
         # Keep the live window intact for its loss and only detach the next window's inputs.
         self.current = current.detach()
-        if views is not None:
-            self.views = views.detach()
         self.offset = z[self.step:] - x0[self.step:]
         self.prior, self.footprint = next_window_state(current, canonical, self.prior, self.step)
         xy = current.xyz[:, :2]
@@ -65,38 +64,39 @@ class StreamClip:
             TerraDataset.supervise_crop(sample, self.manager, self.crop, self.prior)
             if self.current is not None:
                 sample['alignment_init'] = alignment_prior(self.current, self.crop, self.step)
-                if self.views is not None:
-                    sample['frame_history'] = frame_history(self.current, self.views, self.crop)
             sample.update(stream=self, tile_memory=self.memory, clip_origin_z=clip['absolute_poses'][0, 2, 3])
             yield sample
 
 
 def stream_batches(args, paths, start, options):
-    per_camera = args.model['frame_alignment']
-    step = window_step(per_camera)
-    dataset = TerraDataset(paths, frames=WINDOW_SIZE + step * (args.stream_windows - 1), stride=args.stride,
+    lengths = {k: WINDOW_SIZE + window_step(k) * (args.stream_windows - 1) for k in args.stream_overlaps}
+    # Index starts that support every overlap, then decode only the selected length.
+    dataset = TerraDataset(paths, frames=max(lengths.values()), stride=args.stride,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,
                            crop_seed=args.seed, **args.satellite_crop)
     sampler = DistributedSampler(dataset.dataset, seed=args.seed)
-    indices = []
-    loader = DataLoader(dataset.dataset, sampler=indices, batch_size=None,
+    requests = []
+    loader = DataLoader(dataset.dataset, sampler=requests, batch_size=None,
                         persistent_workers=args.num_workers > 0, **options)
     epoch, skip = divmod(start // args.stream_windows, len(sampler))
     while True:
         sampler.set_epoch(epoch)
-        # Skip already consumed clips before decoding the video.
-        indices[:] = list(sampler)[skip:]
-        for i, clip in enumerate(loader):
-            seed = args.seed + epoch * len(dataset) + indices[i]
+        # Sampling by epoch and clip keeps worker prefetch and skipped indices independent.
+        epoch_seed = args.seed + epoch * len(dataset)
+        indices = list(sampler)[skip:]
+        overlaps = [Random(epoch_seed + i).choice(args.stream_overlaps) for i in indices]
+        requests[:] = [(i, lengths[k]) for i, k in zip(indices, overlaps)]
+        for i, overlap, clip in zip(indices, overlaps, loader):
+            seed = epoch_seed + i
             manager, crop, prior = dataset.initial_crop(clip, seed)
             if crop is not None:
-                stream = StreamClip(manager, crop, prior, per_camera, args.model['pose_graph'])
+                stream = StreamClip(manager, crop, prior, overlap, args.model['pose_graph'])
                 yield from stream.windows(clip)
         epoch += 1
         skip = 0
 
 
-def _seam_rmse(error, stride=6):
+def _seam_rmse(error, stride):
     # Newer windows replace all shared frames.
     jumps = error.diff(dim=0)[stride - 1:-(WINDOW_SIZE - stride):stride]
     return float(jumps.square().sum(-1).mean().sqrt()) if len(jumps) else None
@@ -108,7 +108,7 @@ def validate_stream(model, args, step, output, write_log):
     for path in json.loads(Path(args.split).read_text())['val']:
         paths.setdefault(Path(path).parent.name, path)
     lengths = args.stream_val_windows
-    stride = window_step(model.frame_alignment)
+    stride = window_step(model.overlap)
     longest = WINDOW_SIZE + stride * (max(lengths.values()) - 1)
     dataset = TerraDataset(list(paths.values()), frames=longest, stride=longest,
                            image_size=args.image_size, crop_max_side=args.crop_max_side,

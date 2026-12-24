@@ -22,10 +22,10 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates=None, pos=None, mask=None, context=None, value_bias=None, views=1):
+    def forward(self, x, gates=None, pos=None, mask=None, context=None, value_bias=None):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         norm = self.norm1(x)
-        attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias, views=views,
+        attention = self.attn(norm, pos=pos, mask=mask, value_bias=value_bias,
                               context=self.norm1(context) if context is not None else None)
         h = self.ls1(attention)
         if gates is None:
@@ -58,10 +58,8 @@ class SolverBlock(nn.Module):
 
     def _rescale(self, y):
         rms = y.float().pow(2).mean((1, 2), keepdim=True).clamp_min(1e-12).sqrt()
-        return self._rescale_with_rms(y, rms)
-
-    def _rescale_with_rms(self, y, rms):
         return y * (self.target_rms[3] / rms).to(y.dtype)
+
 
 class SatelliteCrossBlock(nn.Module):
     """Update satellite from UAV features, then write satellite context to UAV."""
@@ -86,7 +84,7 @@ class SatelliteCrossBlock(nn.Module):
         self.satellite_global.load_state_dict(block.global_attn.state_dict())
         self.global_gates.copy_(block.g_global)
 
-    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None, views=1):
+    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None):
         """Update the recurrent satellite state after frame attention."""
         dim = uav_frame.shape[-1]
         batch = sat_input.shape[0]
@@ -105,7 +103,7 @@ class SatelliteCrossBlock(nn.Module):
         if metrics is not None:
             metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
         uav = uav + uav_update
-        sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask, views=views)
+        sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask)
         if satellite_mask is None:
             sat = block._rescale(sat)
         else:

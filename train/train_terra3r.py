@@ -64,7 +64,6 @@ def make_loaders(args, start, rank, world_size):
         options.update(prefetch_factor=1, multiprocessing_context='spawn')
     if streaming_stage(args, start):
         return stream_batches(args, split['train'], start - args.noise_steps, options), None
-    data['window_tiles'] = args.model['frame_alignment']
     train = TerraDataset(split['train'], stride=args.stride,
                          tile_expand_prob=args.tile_expand_prob, **data)
     sampler = DistributedSampler(train, shuffle=True, seed=args.seed)
@@ -230,8 +229,7 @@ def main():
             speed = processed * world_size / (now - last_time)
             last_time, processed = now, 0
             metrics = training_metrics(pred, losses, sample, args, optimizer, events)
-            stream_stage = 'stream_frame' if model.frame_alignment else 'stream_sim3'
-            write_log(dict(split='train', step=number, stage=stream_stage if streaming else 'noisy_prior',
+            write_log(dict(split='train', step=number, stage='stream_sim3' if streaming else 'noisy_prior',
                            windows_per_second=speed, data_time_ms=data_ms,
                            solver_calls=args.solver_calls, grad_norm=float(grad_norm),
                            cross_grad_norm=float(cross_norm), sat_height_grad_norm=float(height_norm),

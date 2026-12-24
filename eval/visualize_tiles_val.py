@@ -78,12 +78,8 @@ def plot_tiles(sample, geo, canonical, pred_cameras, pred_pixels, gt_point_pixel
     save_figure(fig, out_dir / 'trajectory_pointcloud_on_dop.png', dpi=180)
 
     # Export the metric-scale 3D cloud in the same SAH/DOP coordinate system.
-    if 'frame_axes' in geo:
-        up = geo['frame_axes'][:, 2]
-        scale = geo.get('window_log_scale', geo['frame_phi'][:, 5:6]).exp()
-    else:
-        up = satellite_axes(phi)[1].expand(len(gt_cameras), -1)
-        scale = phi[5].exp()
+    up = satellite_axes(phi)[1].expand(len(gt_cameras), -1)
+    scale = phi[5].exp()
     vertical = up * scale * gsd
     all_ids, all_colors = point_colours(sample['rgb'].float(), point_mask, max_points * 8,
                                         seed=1701 + int(sample['frame_ids'][0]))
@@ -158,7 +154,7 @@ def main():
     split = json.loads(split_file.read_text())
     dataset = TerraDataset(split['val'], frames=train_args['frames'], stride=train_args['val_stride'],
                            image_size=tuple(train_args['image_size']), crop_max_side=train_args['crop_max_side'],
-                           crop_seed=train_args['seed'], window_tiles=resolved['model'].get('frame_alignment', False),
+                           crop_seed=train_args['seed'],
                            **train_args['satellite_crop'])
     checkpoint_path = Path(args.checkpoint or (exp / 'latest.pt'))
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False, mmap=True)

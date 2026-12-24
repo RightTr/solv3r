@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import random
 import shutil
@@ -10,10 +11,11 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
+from terra3r.network import Terra3RNetwork
 from terra3r.network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
 from terra3r.network.layers import ActivationCache
-from terra3r.streaming import WINDOW_SIZE, window_features
-from terra3r.pose_graph import (CONF_KEYS, confidence_nll, frame_rotations, graph_loss, observe,
+from terra3r.streaming import DEFAULT_OVERLAP, WINDOW_SIZE, window_features, window_step
+from terra3r.pose_graph import (CONF_KEYS, chunk_rotation, confidence_nll, graph_loss, observe,
                                observation_conf)
 
 
@@ -43,6 +45,20 @@ def keep_frozen_eval(model):
     model.satellite_encoder.backbone.eval()
 
 
+def checkpoint_model_config(config):
+    """Accept retired disabled flags, reject unsupported active model options."""
+    options = inspect.signature(Terra3RNetwork).parameters
+    config = dict(config)
+    config.pop('sah_iterations', None)
+    for key in config.keys() - options.keys():
+        if config[key] is not False:
+            raise ValueError(f'Unsupported checkpoint model option: {key}')
+        del config[key]
+    # Older chunk checkpoints always used two shared frames.
+    config.setdefault('overlap', 2)
+    return config
+
+
 def load_base(model, path):
     if Path(path).suffix == '.pt':
         saved = torch.load(path, map_location='cpu', weights_only=False)
@@ -50,8 +66,8 @@ def load_base(model, path):
             raise ValueError('Expected a Terra3R pixel_v1 checkpoint')
         state = saved['model']
         # Legacy XY confidence heads predict different quantities. Reuse all other weights.
-        saved_frame = saved.get('args', {}).get('model', {}).get('frame_alignment', False)
-        if (model.confidence is None or saved_frame != model.frame_alignment or
+        checkpoint_model_config(saved.get('args', {}).get('model', {}))
+        if (model.confidence is None or
                 any(k.startswith(('confidence.uav.', 'confidence.satellite.')) for k in state)):
             state = {k: v for k, v in state.items() if not k.startswith('confidence.')}
         if model.confidence is not None and not any(k.startswith('confidence.') for k in state):
@@ -76,7 +92,7 @@ def uav_inputs(model, sample):
     h, w = images.shape[-2:]
     features = sample.get('uav_features')
     if features is None:
-        stream = sample.get('stream') if model.frame_alignment else None
+        stream = sample.get('stream')
         features = window_features(model, images, stream.feature_tail if stream else None)
         if stream:
             stream.feature_tail = features[stream.step:].clone()
@@ -89,21 +105,25 @@ def satellite_inputs(model, sample):
     ids = tuple(map(tuple, sample.get('tile_ids', ())))
     sat = model.encode_satellite(sample['satellite'][None], features=sample.get('satellite_features'),
                                  context=sample.get('satellite_context'), ids=ids, slots=sample.get('tile_slots'), memory=sample.get('tile_memory'))
-    sat['history'] = sample.get('frame_history')
     return sat, model.satellite_encoder.tile_mask(sat, sample.get('satellite_patch_mask'))
+
+
+def warm_start(x0, offset):
+    """Transfer residuals onto the new window's reference and camera tokens."""
+    if offset is None:
+        return x0
+    z = x0.clone()
+    z[:len(offset)] += offset
+    return z
 
 
 def predict(model, sample, steps=16, *, overlap=0):
     """Run UAV geometry and predict satellite alignment."""
     x0, pos, h, w = uav_inputs(model, sample)
     sat, mask = satellite_inputs(model, sample)
-    initial_z = None
-    if overlap and sample.get('overlap_offset') is not None:
-        # The first overlapping view now has the reference token. Transfer its residual.
-        initial_z = x0.clone()
-        initial_z[:overlap] += sample['overlap_offset']
+    initial_z = warm_start(x0, sample.get('overlap_offset')) if overlap else x0
     z, output = model.solve(x0, pos, sat, (h, w), calls=steps, initial_z=initial_z,
-                            satellite_mask=mask, alignment_init=sample.get('alignment_init'), frame_history=sat['history'])
+                            satellite_mask=mask, alignment_init=sample.get('alignment_init'))
     if overlap:
         output['overlap_offset'] = (z[-overlap:] - x0[-overlap:]).detach()
     return output
@@ -147,13 +167,10 @@ class TrainingStep(torch.nn.Module):
             mask = None
         base, coords = model.satellite_tokens(encoded)
 
-        z = x0
-        sat, base, solver_coords, solver_mask = model.solver_tokens(encoded, base, coords, mask, len(x0))
+        sat = model.satellite_encoder.restore(encoded, base)
+        z = warm_start(x0, stream.offset if stream else None)
         if stream is not None:
-            if stream.offset is not None:
-                z = x0.clone()
-                z[:stream.overlap] += stream.offset
-            self.rollout_info.update(stream_window=stream.index,
+            self.rollout_info.update(stream_window=stream.index, stream_overlap=stream.overlap,
                                      inherited_tiles=sum(k in stream.memory.hidden for k in encoded['ids']))
         cache = None
         if model.training and torch.is_grad_enabled():
@@ -161,13 +178,13 @@ class TrainingStep(torch.nn.Module):
             target = self.target_gib - self.margin_gib if self.target_gib else None
             cache = ActivationCache(x0.device, state_bytes, calls, self.cache_gib, target)
 
-        z, sat = model.solve_iterations(x0, pos, sat, solver_coords, solver_mask, calls=calls,
+        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=calls,
                                         initial_z=z, satellite0=base, cache=cache)
-        sat = model.unpack_views(sat, encoded, len(z))
         keep_depth = stream is None and cache is not None and cache.keep_depth(len(z) * h * w)
         pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat, cache_depth=keep_depth)
         canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
-        losses, gt_scale = self.criterion(pred, sample, canonical=canonical, return_scale_target=True)
+        losses = self.criterion(pred, sample, canonical=canonical)
+        gt_scale = losses['geo_gt_scale_m']
         side = model.satellite_encoder.side
         if cache is not None:
             rows, cols = ((n + side - 1) // side for n in encoded['grid_size'])
@@ -179,16 +196,15 @@ class TrainingStep(torch.nn.Module):
         if model.confidence is not None:
             # Both stages calibrate raw observations in metres, before any graph update.
             state = pred['geo_state']
-            observations = state.get('frame_phi', state['phi'][None])
-            n = len(observations)
+            phi = state['phi']
             gsd = sample['satellite_gsd'].float()
-            delta = (observations[:, 6:8] - sample['satellite_camera_pixels'][:n]) * gsd
+            delta = (phi[6:8] - sample['satellite_camera_pixels'][:1]) * gsd
             with torch.autocast(device_type=z.device.type, enabled=False):
-                rotation = frame_rotations(pred, sample['satellite_axes_xy'].float().T)
-                pose = pose_enc_to_extri_intri(pred['pose_enc'][:n].float())[0]
-                error = rotation @ pose[:, :3, :3] @ sample['absolute_poses'][:n, :3, :3].float().mT
-                nll = confidence_nll(observation_conf(state), delta, observations[:, 5] + gsd.log(), gt_scale, error)
-            losses.update({k: state[k].detach().mean() for k in CONF_KEYS})
+                rotation = chunk_rotation(phi, sample['satellite_axes_xy'].float().T)
+                pose = pose_enc_to_extri_intri(pred['pose_enc'][:1].float())[0]
+                error = rotation @ pose[:, :3, :3] @ sample['absolute_poses'][:1, :3, :3].float().mT
+                nll = confidence_nll(observation_conf(state), delta, phi[5:6] + gsd.log(), gt_scale, error)
+            losses.update({k: state[k].detach() for k in CONF_KEYS})
             losses['confidence_nll'] = nll
             losses['total'] = losses['total'] + self.args.confidence_weight * nll
 
@@ -200,10 +216,10 @@ class TrainingStep(torch.nn.Module):
                 if graph is not None:
                     _, current = graph.push(current)
                     losses.update(graph_loss(current, sample['absolute_poses'].double(), gt_scale.double(),
-                                             sample['clip_origin_z'].double(), camera_canonical=model.camera_canonical))
+                                             sample['clip_origin_z'].double()))
                     for key in ('graph_translation', 'graph_step', 'graph_rotation', 'graph_scale'):
                         losses['total'] = losses['total'] + getattr(self.args, key + '_weight') * losses[key]
-            stream.advance(current, canonical, z, x0, self.rollout_info, pred['geo_state'].get('views'))
+            stream.advance(current, canonical, z, x0, self.rollout_info)
             return {}, losses
         return pred, losses
 
@@ -256,8 +272,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
     old = state['args']
-    if (state['sah_parameterization'] != 'pixel_v1' or old['canonical_options'] != args.canonical_options
-            or old['model'].get('camera_canonical', False) != model.camera_canonical):
+    checkpoint_model_config(old['model'])
+    if state['sah_parameterization'] != 'pixel_v1' or old['canonical_options'] != args.canonical_options:
         raise ValueError('Coordinate conventions changed. Initialize with --checkpoint instead of --resume.')
     model.load_state_dict(state['model'])
     criterion.load_state_dict(state['criterion'])
@@ -295,7 +311,7 @@ def load_config(path):
 
 def make_args():
     seed_parser = argparse.ArgumentParser(add_help=False)
-    seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'frame_alignment.json'))
+    seed_parser.add_argument('--config', default=str(Path(__file__).parent / 'config' / 'tiles.json'))
     seed, _ = seed_parser.parse_known_args()
     config = load_config(seed.config)
     defaults = {**config['paths'], **config['train'], **config['validation']}
@@ -322,12 +338,18 @@ def make_args():
     parser.set_defaults(**defaults)
     args = parser.parse_args()
     args.model = config['model']
-    args.model.setdefault('frame_alignment', False)
+    args.model.setdefault('overlap', DEFAULT_OVERLAP)
+    args.stream_overlaps = getattr(args, 'stream_overlaps', [args.model['overlap']])
+    if not isinstance(args.stream_overlaps, list) or not args.stream_overlaps:
+        parser.error('train.stream_overlaps must be a nonempty list')
+    try:
+        for overlap in [args.model['overlap'], *args.stream_overlaps]:
+            window_step(overlap)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.model.setdefault('pose_graph', False)
     args.canonical_options = config['canonical']
     args.satellite_crop = dict(config['satellite_crop'], tile_size=args.model['tile_size'])
-    if args.model['frame_alignment']:
-        args.model.update(camera_canonical=True, canonical_options=args.canonical_options)
     if args.tile_angle_deg is not None:
         args.satellite_crop['tile_angle_deg'] = args.tile_angle_deg
     if not 2 <= args.min_frames <= WINDOW_SIZE or args.noise_steps < 0 or args.stream_windows < 1:

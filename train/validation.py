@@ -6,7 +6,7 @@ from itertools import zip_longest
 import torch
 import torch.nn.functional as F
 
-from terra3r.network.sah import frame_projection, project_window, project_to_satellite
+from terra3r.network.sah import project_window, project_to_satellite
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
 from tqdm.auto import tqdm
 
@@ -110,8 +110,7 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     }
     state = pred['geo_state']
     initial = state['alignment_init']
-    initial_pixels = (state['frame_priors'][:, 6:8] if 'frame_priors' in state
-                      else project_to_satellite(canonical['cameras'], initial))
+    initial_pixels = project_to_satellite(canonical['cameras'], initial)
     initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
     initial_metrics = first_camera_metrics(sample, initial_pixels[0], predicted[0])
     if initial_mask.any():
@@ -135,8 +134,7 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
         (ray_centers - canonical['cameras']).norm(dim=-1).mean())
-    ray_xy = (frame_projection(state, canonical['cameras'], ray_centers)[:, :2]
-              if 'frame_phi' in state else project_to_satellite(ray_centers, phi))
+    ray_xy = project_to_satellite(ray_centers, phi)
     result['camera_ray_center_gap_px'] = float((ray_xy - predicted).norm(dim=-1).mean())
     result.update(canonical_scale=float(canonical['scale']),
                   raw_uav_scale=float(canonical['raw_scale']),
@@ -145,9 +143,6 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
                   canonical_sampled_points=canonical['sampled_points'],
                   sah_log_scale=float(phi[5]), sah_scale=float(phi[5].exp()),
                   pixel_scale=float(phi[5].exp() / canonical['scale']))
-    if 'camera_range_ratio' in state:
-        result.update(camera_range_ratio_by_frame=state['camera_range_ratio'].detach().tolist(),
-                      camera_range_m_by_frame=(state['frame_phi'][:, 5].exp() * sample['satellite_gsd']).tolist())
     if mask_points.any():
         p, t = predicted_points[mask_points], truth_points[mask_points]
         result['point_pixel_error_px'] = float((p - t).norm(dim=-1).mean())
@@ -300,15 +295,14 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
     encoded, mask = satellite_inputs(model, sample)
     base, coords = model.satellite_tokens(encoded)
     z = x0
-    sat, base, solver_coords, solver_mask = model.solver_tokens(encoded, base, coords, mask, len(x0))
+    sat = model.satellite_encoder.restore(encoded, base)
     for call in range(1, max(calls) + 1):
         cross = [] if call in calls and call in (1, 4, 8, 12, 16) else None
-        z, sat = model.solve_iterations(x0, pos, sat, solver_coords, solver_mask, calls=1, initial_z=z,
+        z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=1, initial_z=z,
                                         satellite0=base, cross_metrics=cross)
         if call not in calls:
             continue
-        decoded = model.unpack_views(sat, encoded, len(z))
-        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, decoded)
+        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
         metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
         metrics.update(geometry_metrics(pred, sample))
         metrics.update(trajectory_metrics(pred, sample, canonical))

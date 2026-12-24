@@ -10,7 +10,7 @@ import torch
 
 
 class Terra3rIncremental(Terra3rStreaming):
-    """Bootstrap with eight views, then append one or six frames."""
+    """Bootstrap with eight views, then append the configured number of new frames."""
 
     def __init__(self, model, manager, prior, *, bootstrap_calls=16, incremental_calls=8, **kwargs):
         super().__init__(model, manager, prior, bootstrap_calls=bootstrap_calls, calls=incremental_calls, **kwargs)

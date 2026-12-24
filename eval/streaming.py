@@ -1,4 +1,4 @@
-"""Eight-frame streaming with one or six new frames per update."""
+"""Eight-frame streaming with configurable overlap."""
 from __future__ import annotations
 
 import argparse
@@ -17,20 +17,24 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
-from terra3r.streaming import WINDOW_SIZE, chunk_indices, frame_history, next_window_state, window_features, window_step
+from terra3r.streaming import WINDOW_SIZE, chunk_indices, next_window_state, window_features, window_step
 from terra3r.pose_graph import CONF_KEYS, Sim3Graph, observe
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
 from terra3r.satellite.geotiff import GeoTIFFCropManager
-from train.terra3r_utils import predict
+from train.terra3r_utils import checkpoint_model_config, predict
 
 
-def load_inference_model(weights, config):
-    config = dict(config)
-    config.pop('sah_iterations', None)  # Legacy checkpoints now use a single readout.
-    # Before camera-local scales were introduced, all heads predicted the first view's unit.
-    config.setdefault('camera_canonical', False)
+def add_overlap_argument(parser):
+    parser.add_argument('--overlap', type=int, choices=range(1, WINDOW_SIZE),
+                        help='Override the checkpoint overlap for sliding windows')
+
+
+def load_inference_model(weights, config, *, overlap=None):
+    config = checkpoint_model_config(config)
+    if overlap is not None:
+        config['overlap'] = overlap
     model = Terra3RNetwork(**config)
     state = dict(weights)
     if 'refiner.satellite_gates' in state:
@@ -83,15 +87,14 @@ class Terra3rStreaming:
         self.overlap_offset = None
         self.options = canonical_options or {}
         self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
-        self.per_camera = model.frame_alignment
-        self.step = window_step(self.per_camera)
-        self.overlap = WINDOW_SIZE - self.step
+        self.overlap = model.overlap
+        self.step = window_step(self.overlap)
         self.infer = infer or partial(predict, overlap=self.overlap)
         if pose_graph is None:
             pose_graph = model.pose_graph
         if pose_graph and model.confidence is None:
             raise ValueError('Use a checkpoint trained with pose_graph=true or pass --no-pose-graph')
-        self.graph = Sim3Graph(self.per_camera) if pose_graph else None
+        self.graph = Sim3Graph(self.overlap) if pose_graph else None
         self.feature_tail = None
         self.pending_ids = []
         self.raw_trajectory = {}
@@ -107,11 +110,10 @@ class Terra3rStreaming:
     def process(self, images, frame_ids, *, features=None):
         frame_ids = list(frame_ids)
         k = self.overlap
-        if self.per_camera:
-            if len(frame_ids) != WINDOW_SIZE or len(images) != WINDOW_SIZE or (self.windows and frame_ids[:k] != self.overlap_ids):
-                raise ValueError('Expected eight frames with seven shared frame IDs')
-            if features is None:
-                features = window_features(self.model, images, self.feature_tail)
+        if len(frame_ids) != WINDOW_SIZE or len(images) != WINDOW_SIZE or (self.windows and frame_ids[:k] != self.overlap_ids):
+            raise ValueError(f'Expected {WINDOW_SIZE} frames with {k} shared frame IDs')
+        if features is None:
+            features = window_features(self.model, images, self.feature_tail)
         candidate, prior = self.initial_crop, self.prior
         if self.windows:
             candidate = self.manager.crop_from_points(self.footprint, prior.heading, center_xy=prior.xy)
@@ -121,8 +123,6 @@ class Terra3rStreaming:
             raise CropOutsideMap('chunk crop is entirely outside the DOP')
         sample = crop_sample(images, candidate, prior, self.model.patch_size)
         sample.update(overlap_offset=self.overlap_offset, uav_features=features, tile_memory=self.tile_memory)
-        if self.per_camera and self.windows:
-            sample['frame_history'] = frame_history(self.current, self.views, candidate)
         reused = [key for key in candidate.tile_ids if key in self.tile_memory.hidden]
         calls = self.calls if self.windows else self.bootstrap_calls
         output = self.infer(self.model, sample, calls)
@@ -131,9 +131,7 @@ class Terra3rStreaming:
         xy = raw.xyz[:, :2].cpu()
         previous, current = self.graph.push(raw) if self.graph else (None, raw)
         next_prior, self.footprint = next_window_state(current, canonical, prior, self.step)
-        if self.per_camera:
-            self.current, self.views = current, output['geo_state']['views']
-            self.feature_tail = features[-k:].clone()
+        self.feature_tail = features[-k:].clone()
         ids = self.pending_ids + frame_ids
 
         def joined(field):
@@ -150,7 +148,7 @@ class Terra3rStreaming:
         self.overlap_ids = frame_ids[-k:]
         self.windows += 1
         state = output['geo_state']
-        record = {'window': self.windows - 1, 'frame_ids': frame_ids, 'calls': calls,
+        record = {'window': self.windows - 1, 'overlap': k, 'frame_ids': frame_ids, 'calls': calls,
                   'warm_start_ids': frame_ids[:k] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
                   'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl,
@@ -163,24 +161,15 @@ class Terra3rStreaming:
                   'next_prior': {'frame_id': frame_ids[self.step], 'xy': next_prior.xy.tolist(),
                                  'heading_rad': next_prior.heading, 'agl_m': next_prior.agl,
                                  'roll_rad': next_prior.roll, 'pitch_rad': next_prior.pitch}}
-        if self.per_camera:
-            record.update(frame_phi=state['frame_phi'].tolist(), frame_priors=state['frame_priors'].tolist())
         if self.graph:
             self.pending_ids = frame_ids[:-k]
             rotations = joined(lambda node: node.rotations)
-            scales = joined(lambda node: node.log_camera_range if self.model.camera_canonical
-                            else node.log_scale.expand(len(node.centers)))
+            scales = joined(lambda node: node.log_scale.expand(len(node.centers)))
             record.update(graph_frame_ids=ids, graph_xy_m=updated[:, :2].tolist(), graph_xyz_m=updated.tolist(),
                           graph_z_reference='first_camera', graph_rotations=rotations.tolist(),
                           graph_scales_m=scales.exp().tolist(),
-                          graph_scale_basis='camera' if self.model.camera_canonical else 'window')
-            if self.per_camera:
-                record.update({f'frame_{key}': raw.conf[:, i].tolist() for i, key in enumerate(CONF_KEYS)})
-            else:
-                # Diagnostics only. The graph receives the four pooled values below.
-                record.update(frame_gravity_conf=state['frame_gravity_conf'].tolist(),
-                              frame_scale_conf=state['frame_scale_conf'].tolist())
-            record.update({key: float(state[key].mean()) for key in CONF_KEYS})
+                          graph_scale_basis='window')
+            record.update({key: float(state[key]) for key in CONF_KEYS})
         record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                       encoded_tiles=self.tile_memory.encoded_last,
                       cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
@@ -240,6 +229,7 @@ def main():
     parser.add_argument('--no-tile-history', action='store_true', help='Reuse DINO only, without recurrent tile states')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--pose-graph', action=argparse.BooleanOptionalAction, default=None)
+    add_overlap_argument(parser)
     args = parser.parse_args()
     paths = list_images(args.images, stride=args.stride)
     data = json.loads(Path(args.prior).read_text())
@@ -252,7 +242,7 @@ def main():
                              float(data['agl']), K)
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     config = checkpoint.get('args', {})
-    model = load_inference_model(checkpoint['model'], config.get('model', {}))
+    model = load_inference_model(checkpoint['model'], config.get('model', {}), overlap=args.overlap)
     del checkpoint
     model = model.to(args.device).eval()
     out = Path(args.out)
@@ -288,15 +278,15 @@ def main():
                 log.write(json.dumps(result['record'], allow_nan=False) + '\n'); log.flush()
                 crop, canonical = result['crop'], result['canonical']
                 for i, frame in enumerate(ids):
-                    pending[frame] = (canonical['points'][i], images[i].permute(1, 2, 0).cpu(), runner.windows - 1, i)
+                    pending[frame] = (canonical['points'][i], images[i].permute(1, 2, 0).cpu(), runner.windows - 1)
                 # Write each cloud once its camera is final, including the last eight at EOF.
                 cutoff = ids[0] if runner.graph else ids[runner.step]
                 for frame in list(pending):
                     if frame >= cutoff and ids != indices[-1]:
                         continue
-                    cloud, rgb, window, index = pending.pop(frame)
+                    cloud, rgb, window = pending.pop(frame)
                     node = result['current'] if window == runner.windows - 1 else result['previous']
-                    world = node.transform(cloud, index).cpu()
+                    world = node.transform(cloud).cpu()
                     np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
                         xy_m=world[..., :2].numpy(),
                         **({'z_from_start_m': world[..., 2].numpy()} if runner.graph else {}),

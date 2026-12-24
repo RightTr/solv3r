@@ -1,5 +1,4 @@
-"""Image loading with the preprocessing used in training and in the streaming evaluation (the offline benchmark uses the
-loaders of DVLT)."""
+"""Image loading for training and sliding-window inference."""
 import glob
 import os
 import atexit

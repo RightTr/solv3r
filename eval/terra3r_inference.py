@@ -1,6 +1,6 @@
-"""Compare Terra3R offline and incremental alignment on one satellite map.
+"""Run Terra3R incremental alignment on one satellite map.
 
-Example: python eval/terra3r_inference.py --mode incremental --images frames/
+Example: python eval/terra3r_inference.py --images frames/
     --satellite crop.png --gsd 0.2 --checkpoint best.pt --out output/
 The 2D trajectory plot is always saved; --html also exports a 3D viewer.
 GSD is the original crop's metres per pixel; an optional origin gives absolute coordinates.
@@ -11,6 +11,7 @@ import csv
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,11 +24,10 @@ from terra3r.images import list_images, load_images  # noqa: E402
 from terra3r.export import write_html, write_ply  # noqa: E402
 from eval.incremental import Terra3rIncremental, animate_history
 from eval.plot_utils import plot_map, plt, save_figure  # noqa: E402
-from terra3r.network.cameras import pose_enc_to_extri_intri  # noqa: E402
-from terra3r.network.sah import frame_projection, project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
-from eval.offline import Terra3rOffline, Terra3rOfflineState
-from eval.streaming import chunk_indices, load_inference_model
+from terra3r.network.sah import project_to_satellite, satellite_axes, pixels_to_world_xy, resize_gsd  # noqa: E402
+from eval.streaming import add_overlap_argument, chunk_indices, load_inference_model
 from terra3r.satellite import InitialPosePrior, SatelliteCropManager
+from terra3r.streaming import WINDOW_SIZE, window_step
 
 
 def satellite_image(path, patch_size):
@@ -50,34 +50,15 @@ def archive_frame(directory, frame_id, xyz, image, pose):
                         pose=pose.cpu().numpy())
 
 
-def archive_window(directory, ids, output, images, state):
-    """Write offline points in the shared canonical frame."""
-    poses = pose_enc_to_extri_intri(output['pose_enc'].float())[0]
-    origin, scale = state.canonical_origin, state.canonical_scale
-    geo = output['geo_state']
-    centers = (poses[:, :3, 3] - origin) / scale
-    if 'frame_phi' in geo:
-        # The archive exporter applies phi once. Express every corrected frame
-        # in that reference system first, including its camera orientation.
-        with torch.autocast(device_type=poses.device.type, enabled=False):
-            points = (output['world_points'].float() - origin) / scale
-            raster = frame_projection(geo, centers, points)
-            cameras = frame_projection(geo, centers, centers)
-            ref_axes = geo['frame_axes'][0]
-            offset = F.pad(geo['phi'][6:8], (0, 1))
-            unit = geo['phi'][5].exp()
-            centers = (cameras - offset) @ ref_axes / unit
-            rotations = ref_axes.T @ geo['frame_axes'] @ poses[:, :3, :3]
-    for i, frame_id in enumerate(ids):
-        pose = poses[i].clone()
-        pose[:3, 3] = centers[i]
-        if 'frame_phi' in geo:
-            with torch.autocast(device_type=poses.device.type, enabled=False):
-                xyz = (raster[i] - offset) @ ref_axes / unit
-                pose[:3, :3] = rotations[i]
-        else:
-            xyz = (output['world_points'][i].float() - origin) / scale
-        archive_frame(directory, frame_id, xyz, images[i], pose)
+@dataclass
+class ExportState:
+    """Reference chunk and map coordinates for the incremental archive."""
+    canonical_origin: torch.Tensor
+    canonical_scale: torch.Tensor
+    global_phi: torch.Tensor
+    satellite_gsd: torch.Tensor
+    satellite_origin_xy: torch.Tensor
+    satellite_hw: tuple
 
 
 def add_map_overlay(out, satellite, bounds, c2w):
@@ -153,7 +134,6 @@ def export_result(out, satellite, state, names, title, html=False):
     return result
 
 
-
 def run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history):
     """Bootstrap at the supplied raster center and project every chunk into its frame."""
     h, w = satellite.shape[-2:]
@@ -177,7 +157,7 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
         rotations = base_rotation.T @ node.rotations
         centers = (node.xyz - base_center) @ base_rotation / base_scale
         for i in range(count):
-            world = node.transform(points[i], i)
+            world = node.transform(points[i])
             xyz = (world - base_center) @ base_rotation / base_scale
             pose = torch.cat((rotations[i], centers[i, :, None]), 1)
             archive_frame(archive, frame_ids[i], xyz.float(), rgb[i], pose.float())
@@ -196,8 +176,8 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
             raster_phi = phi.clone()
             raster_phi[5] += float(np.log(crop.gsd))
             raster_phi[6:8] = base_center[:2] * phi.new_tensor([1., -1.])
-            base = Terra3rOfflineState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
-                                      torch.tensor(origin, dtype=torch.float64), (h, w))
+            base = ExportState(geo['origin'], geo['scale'], raster_phi, torch.tensor(gsd),
+                               torch.tensor(origin, dtype=torch.float64), (h, w))
         if pending is not None:
             write_frames(result['previous'], pending, solver.step)
         data = ids, geo['points'], images
@@ -215,73 +195,60 @@ def run_incremental(model, satellite, paths, size, gsd, origin, options, args, a
     return base
 
 
-def run_mode(mode, model, satellite, paths, size, gsd, origin, config, args, out, device):
+def run_condition(model, satellite, paths, size, gsd, origin, config, args, out, device):
     archive = out / 'geometry'
     archive.mkdir(parents=True, exist_ok=True)
     if any(archive.glob('*.npz')):
         raise ValueError(f'{archive} is not empty; choose a new output directory')
-    options = config.get('canonical_options', config.get('canonical', model.canonical_options))
+    options = config.get('canonical_options', config.get('canonical', {}))
     history = []
-    if mode == 'offline':
-        images = load_images(paths, size).to(device)
-        solver = Terra3rOffline(model, satellite.to(device), gsd, origin, args.bootstrap_calls, options)
-        output = solver.predict(images)['output']
-        archive_window(archive, range(len(paths)), output, images, solver.state)
-        state = solver.state
-    elif mode == 'incremental':
-        state = run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history)
+    state = run_incremental(model, satellite, paths, size, gsd, origin, options, args, archive, device, history)
     names = [os.path.basename(path) for path in paths]
-    exported = export_result(out, satellite, state, names, f'Terra3R {mode}', args.html)
+    exported = export_result(out, satellite, state, names, 'Terra3R incremental', args.html)
     if history:
         (out / 'history.json').write_text(json.dumps(history) + '\n')
         exported['history'] = history
     return exported
 
 
-
 def plot_results(results, satellite, bounds, ground_truth, output):
-    modes = list(dict.fromkeys(mode for mode, _ in results))
-    conditions = list(dict.fromkeys(condition for _, condition in results))
-    fig, axes = plt.subplots(len(modes), len(conditions), figsize=(7 * len(conditions), 7 * len(modes)),
+    fig, axes = plt.subplots(1, len(results), figsize=(7 * len(results), 7),
                              squeeze=False, constrained_layout=True)
     image = satellite.permute(1, 2, 0).numpy()
-    summary = {}
-    for row, mode in enumerate(modes):
-        for col, condition in enumerate(conditions):
-            ax = axes[row, col]
-            result = results[(mode, condition)]
-            pred = result['cameras']
-            plot_map(ax, image, pred, bounds=bounds, gt=ground_truth, cloud=result['points'][:, :2],
-                     colors=result['colors'] / 255., size=.8, alpha=.72)
-            metrics = {'sah_scale': float(np.exp(result['phi'][5])), 'canonical_scale': result['canonical_scale'],
-                       'pixel_scale': result['pixel_scale'], 'metric_scale_xy': result['metric_scale_xy'],
-                       'effective_gsd': result['effective_gsd']}
-            finite_step = np.isfinite(pred[1:]).all(axis=1) & np.isfinite(pred[:-1]).all(axis=1)
-            if finite_step.any():
-                steps = np.linalg.norm(np.diff(pred, axis=0)[finite_step], axis=1)
-                metrics.update(trajectory_step_mean_m=float(steps.mean()), trajectory_step_max_m=float(steps.max()))
-            title = f'{mode} / {condition}'
-            if ground_truth is not None:
-                mask = np.isfinite(pred).all(axis=1) & np.isfinite(ground_truth).all(axis=1)
-                if mask.any():
-                    error = np.linalg.norm(pred[mask] - ground_truth[mask], axis=1)
-                    metrics.update(xy_mean_m=float(error.mean()), xy_rmse_m=float(np.sqrt(np.mean(error ** 2))),
-                                   valid_frames=int(mask.sum()))
-                    pairs = mask[1:] & mask[:-1]
-                    if pairs.any():
-                        rel = np.diff(pred, axis=0)[pairs] - np.diff(ground_truth, axis=0)[pairs]
-                        metrics['rpe_translation_xy_rmse_m'] = float(np.sqrt(np.mean(np.square(rel).sum(axis=1))))
-                    title += f" | XY mean {metrics['xy_mean_m']:.1f} m"
-            summary.setdefault(mode, {})[condition] = metrics
-            ax.set(xlabel='Easting (m)', ylabel='Northing (m)', title=title, aspect='equal')
-            ax.legend(loc='best', fontsize=8)
+    summary = {'incremental': {}}
+    for ax, (condition, result) in zip(axes[0], results.items()):
+        pred = result['cameras']
+        plot_map(ax, image, pred, bounds=bounds, gt=ground_truth, cloud=result['points'][:, :2],
+                 colors=result['colors'] / 255., size=.8, alpha=.72)
+        metrics = {'sah_scale': float(np.exp(result['phi'][5])), 'canonical_scale': result['canonical_scale'],
+                   'pixel_scale': result['pixel_scale'], 'metric_scale_xy': result['metric_scale_xy'],
+                   'effective_gsd': result['effective_gsd']}
+        finite_step = np.isfinite(pred[1:]).all(axis=1) & np.isfinite(pred[:-1]).all(axis=1)
+        if finite_step.any():
+            steps = np.linalg.norm(np.diff(pred, axis=0)[finite_step], axis=1)
+            metrics.update(trajectory_step_mean_m=float(steps.mean()), trajectory_step_max_m=float(steps.max()))
+        title = f'incremental / {condition}'
+        if ground_truth is not None:
+            mask = np.isfinite(pred).all(axis=1) & np.isfinite(ground_truth).all(axis=1)
+            if mask.any():
+                error = np.linalg.norm(pred[mask] - ground_truth[mask], axis=1)
+                metrics.update(xy_mean_m=float(error.mean()), xy_rmse_m=float(np.sqrt(np.mean(error ** 2))),
+                               valid_frames=int(mask.sum()))
+                pairs = mask[1:] & mask[:-1]
+                if pairs.any():
+                    rel = np.diff(pred, axis=0)[pairs] - np.diff(ground_truth, axis=0)[pairs]
+                    metrics['rpe_translation_xy_rmse_m'] = float(np.sqrt(np.mean(np.square(rel).sum(axis=1))))
+                title += f" | XY mean {metrics['xy_mean_m']:.1f} m"
+        summary['incremental'][condition] = metrics
+        ax.set(xlabel='Easting (m)', ylabel='Northing (m)', title=title, aspect='equal')
+        ax.legend(loc='best', fontsize=8)
     save_figure(fig, output / 'trajectory_comparison.png')
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', nargs='+', choices=('offline', 'incremental'), default=['offline'])
+    parser.add_argument('--mode', choices=('incremental',), help=argparse.SUPPRESS)
     parser.add_argument('--images', required=True, help='UAV image directory or video')
     parser.add_argument('--satellite', required=True, help='correct fixed satellite crop image')
     parser.add_argument('--wrong-dop', help='optional wrong satellite crop for ablation')
@@ -302,6 +269,7 @@ def main():
     parser.add_argument('--max-frames', type=int)
     parser.add_argument('--bootstrap-calls', type=int, default=16)
     parser.add_argument('--calls', type=int, default=8)
+    add_overlap_argument(parser)
     args = parser.parse_args()
     if args.gt_stride is None:
         args.gt_stride = args.stride
@@ -317,7 +285,7 @@ def main():
     args.tile_min_coverage = grid.get('tile_min_coverage', 0.)
     args.crop_expansion_ratio = grid.get('crop_expansion_ratio', 1.3)
     args.crop_padding_m = grid.get('crop_padding_m', 10.)
-    model = load_inference_model(checkpoint['model'], saved.get('model', {})).to(device).eval()
+    model = load_inference_model(checkpoint['model'], saved.get('model', {}), overlap=args.overlap).to(device).eval()
     del checkpoint
     with Image.open(args.satellite) as source:
         original_width, original_height = source.size
@@ -342,6 +310,12 @@ def main():
         perm = torch.randperm(len(patches), generator=torch.Generator().manual_seed(42))
         conditions['shuffled'] = patches[perm].reshape(rows, cols, 3, patch, patch).permute(2, 0, 3, 1, 4).reshape_as(correct)
     paths = list_images(args.images, args.stride, args.max_frames)
+    if len(paths) < WINDOW_SIZE:
+        parser.error(f'Incremental inference requires at least {WINDOW_SIZE} frames')
+    trailing = (len(paths) - WINDOW_SIZE) % window_step(model.overlap)
+    if trailing:
+        print(f'Skipping {trailing} trailing frames outside complete windows')
+        paths = paths[:-trailing]
     ground_truth = None
     if args.gt_csv:
         with open(args.gt_csv, newline='') as file:
@@ -357,18 +331,17 @@ def main():
     results = {}
     with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                                                 enabled=device.type == 'cuda'):
-        for mode in dict.fromkeys(args.mode):
-            for condition, satellite in conditions.items():
-                print(f'Running {mode} / {condition}', flush=True)
-                results[(mode, condition)] = run_mode(mode, model, satellite, paths, size, gsd, origin,
-                                                      saved, args, out / mode / condition, device)
+        for condition, satellite in conditions.items():
+            print(f'Running incremental / {condition}', flush=True)
+            results[condition] = run_condition(model, satellite, paths, size, gsd, origin, saved, args,
+                                               out / 'incremental' / condition, device)
     plot_results(results, correct, bounds, ground_truth, out)
     if args.animate:
         image = Image.fromarray((correct.permute(1, 2, 0).numpy() * 255).astype(np.uint8))
-        for (mode, condition), result in results.items():
+        for condition, result in results.items():
             if 'history' in result:
-                animate_history(result['history'], image, bounds, out / mode / condition / 'trajectory.gif',
-                                ground_truth, f'{mode} / {condition}', args.gt_stride, args.gt_start)
+                animate_history(result['history'], image, bounds, out / 'incremental' / condition / 'trajectory.gif',
+                                ground_truth, f'incremental / {condition}', args.gt_stride, args.gt_start)
     print(f'Wrote {out / "trajectory_comparison.png"} and {out / "summary.json"}')
 
 

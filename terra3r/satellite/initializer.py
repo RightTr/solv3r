@@ -63,7 +63,7 @@ class PriorAssistedInitializer:
             raise ValueError('Prior noise limits must be finite and non-negative')
         self.initial_padding_m = self.xy_noise_max_m if initial_padding_m is None else initial_padding_m
 
-    def initialize(self, prior: InitialPosePrior, image_hw, *, relative_poses=None, intrinsics=None) -> tuple[SatelliteCrop | None, InitialPosePrior]:
+    def initialize(self, prior: InitialPosePrior, image_hw) -> tuple[SatelliteCrop | None, InitialPosePrior]:
         xy = torch.as_tensor(prior.xy, device=self.manager.image.device, dtype=torch.float64)
         # Uniform area density within a disk around the first camera.
         u, v, yaw_noise, roll_noise, pitch_noise, height_noise = torch.rand(
@@ -86,14 +86,6 @@ class PriorAssistedInitializer:
             (-sp, -cp * sr, -cp * cr),
         ))
         pose[:2, 3], pose[2, 3] = xy, self.ground_z + agl
-        if relative_poses is None:
-            crop = self.manager.crop_from_pose(pose, prior.intrinsics, image_hw, self.ground_z,
-                                               heading_rad=heading, extra_padding_m=self.initial_padding_m)
-        else:
-            # Apply one noisy reference pose to the sampled trajectory. Only tile selection
-            # sees these relative poses, never the alignment decoder or recursive rollout.
-            cameras = pose @ relative_poses.to(pose)
-            corners, valid = self.manager.ground_corners(cameras, intrinsics.to(pose), image_hw, self.ground_z)
-            footprint = torch.cat((cameras[:, :2, 3], corners[valid]))
-            crop = self.manager.crop_from_footprint(footprint, heading, extra_padding_m=self.initial_padding_m)
+        crop = self.manager.crop_from_pose(pose, prior.intrinsics, image_hw, self.ground_z,
+                                           heading_rad=heading, extra_padding_m=self.initial_padding_m)
         return crop, InitialPosePrior(xy, heading, roll, pitch, agl, prior.intrinsics)

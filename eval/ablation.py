@@ -11,13 +11,12 @@ sys.path.insert(0, str(ROOT))
 from dataloader import TerraDataset
 from eval.incremental import Terra3rIncremental
 from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
-from eval.streaming import Terra3rStreaming, chunk_indices, load_inference_model, window_tracks
-from terra3r.network.cameras import canonicalize_geometry
-from terra3r.network.sah import project_window
+from eval.streaming import Terra3rStreaming, add_overlap_argument, chunk_indices, load_inference_model, window_tracks
+from terra3r.streaming import WINDOW_SIZE
 from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
-MODES = ('offline', 'incremental', 'streaming')
+MODES = ('incremental', 'streaming')
 
 
 def sliding(model, sample, manager, prior, dataset, index, mode, name, options, calls, updates, tile_history=True):
@@ -54,7 +53,7 @@ def sliding(model, sample, manager, prior, dataset, index, mode, name, options, 
             start = ids[0] - runner.step
             node = result['previous']
             cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:runner.step]).to(cameras)
-            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points, slice(None, runner.step))).to(points)
+            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points)).to(points)
         node = result['current']
         cameras[frames] = first.global_to_pixels(node.xyz).to(cameras)
         points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])).to(points)
@@ -106,7 +105,7 @@ def plot_ablation(dop, bounds, title, gt, rgb, images, results, out, animate=Fal
 
 @torch.inference_mode()
 def render(model, dataset, index, config, args, out):
-    sample, manager, prior = dataset.window_with_prior(index, full_map=args.frames > 8)
+    sample, manager, prior = dataset.window_with_prior(index, full_map=args.frames > WINDOW_SIZE)
     sample = move(sample, args.device)
     variants = {'correct': {}, **satellite_ablation_inputs(dataset, sample, model.patch_size, index)}
     images = {name: data.get('satellite', sample['satellite']) for name, data in variants.items()}
@@ -120,14 +119,8 @@ def render(model, dataset, index, config, args, out):
         results[mode] = {}
         for name, data in variants.items():
             variant = {**sample, **data}
-            if mode == 'offline':
-                pred = predict(model, variant, steps=calls)
-                geo = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **options)
-                cameras, points = project_window(pred['geo_state'], geo['cameras'], geo['points'])
-                records = []
-            else:
-                cameras, points, records = sliding(model, variant, manager, prior, dataset, index, mode, name,
-                                                   options, calls, args.incremental_calls, not args.no_tile_history)
+            cameras, points, records = sliding(model, variant, manager, prior, dataset, index, mode, name,
+                                               options, calls, args.incremental_calls, not args.no_tile_history)
             results[mode][name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()
@@ -154,21 +147,25 @@ def main():
     parser.add_argument('--indices', nargs='+', type=int, default=[0])
     parser.add_argument('--max-points', type=int, default=30000)
     parser.add_argument('--mode', nargs='+', choices=MODES, default=MODES)
-    parser.add_argument('--frames', type=int, help='Frames per sample. Use 14 or 20 to run two or three chunks')
+    parser.add_argument('--frames', type=int, help='Frames per sample. Each extra chunk needs 8 minus overlap new frames')
     parser.add_argument('--animate', action='store_true', help='Save per-window GIFs for streaming and incremental')
     parser.add_argument('--incremental-calls', type=int, default=8)
     parser.add_argument('--no-tile-history', action='store_true')
+    add_overlap_argument(parser)
     args = parser.parse_args()
     resolved = json.loads((args.experiment / 'resolved_config.json').read_text())
     config = resolved['args']
     paths = json.loads((ROOT / config['split']).read_text())['val']
-    args.frames = args.frames or config['frames']
+    if args.frames is None:
+        args.frames = config['frames']
+    if args.frames < WINDOW_SIZE:
+        parser.error(f'Each sample requires at least {WINDOW_SIZE} frames')
     crop = config.get('satellite_crop', resolved.get('satellite_crop', {}))
     dataset = TerraDataset(paths, frames=args.frames, stride=config['val_stride'], image_size=config['image_size'],
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
                            **crop)
     state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
-    model = load_inference_model(state['model'], resolved.get('model', {}))
+    model = load_inference_model(state['model'], resolved.get('model', {}), overlap=args.overlap)
     step = state.get('step', 0)
     del state
     model.to(args.device).eval()

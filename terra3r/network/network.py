@@ -10,14 +10,15 @@ import torch.nn.functional as F
 from torch import nn
 
 from .block import SolverBlock, SatelliteCrossBlock
-from .cameras import camera_ranges, pose_enc_to_extri_intri
+from .cameras import pose_enc_to_extri_intri
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead, alignment_mlp
 from .layers import recompute
 from .matching import SatelliteMatchingHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import SatelliteAlignmentHead, camera_heading, camera_priors, camera_transforms
+from .sah import SatelliteAlignmentHead
+from ..streaming import DEFAULT_OVERLAP, window_step
 from ..pose_graph import PoseConfidence
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
@@ -25,7 +26,7 @@ _RESNET_STD = [0.229, 0.224, 0.225]
 
 
 class Terra3RNetwork(nn.Module):
-    """UAV views use camera, register and patch tokens; the satellite uses view tokens and patches.
+    """UAV views use camera, register and patch tokens; the satellite uses one view token and patches.
 
     encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
     block        the UAV Solv3R block
@@ -37,12 +38,10 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False,
-                 pose_graph=False, sah_key_rope=True, frame_alignment=False,
-                 camera_canonical=None, canonical_options=None):
+                 pose_graph=False, sah_key_rope=True, overlap=DEFAULT_OVERLAP):
         super().__init__()
-        self.frame_alignment = frame_alignment
-        self.camera_canonical = frame_alignment and camera_canonical is not False
-        self.canonical_options = canonical_options or {}
+        window_step(overlap)
+        self.overlap = overlap
         self.pose_graph = pose_graph
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -111,17 +110,15 @@ class Terra3RNetwork(nn.Module):
         return descriptors
 
     def solve(self, x0, pos, satellite, image_hw, calls=16,
-              initial_z=None, satellite_mask=None, alignment_init=None, return_matches=False, frame_history=None):
+              initial_z=None, satellite_mask=None, alignment_init=None, return_matches=False):
         """Solve one window, optionally continuing a streaming tile memory."""
-        satellite['history'] = frame_history
         sat0, sat_pos = self.satellite_tokens(satellite)
         encoder = self.satellite_encoder
         if satellite_mask is None:
             satellite_mask = encoder.tile_mask(satellite, None)
-        initial, base, coords, mask = self.solver_tokens(satellite, sat0, sat_pos, satellite_mask, len(x0))
-        z, sat = self.solve_iterations(x0, pos, initial, coords, mask, calls=calls,
-                                       initial_z=initial_z, satellite0=base)
-        sat = self.unpack_views(sat, satellite, len(z))
+        initial = encoder.restore(satellite, sat0)
+        z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
+                                       initial_z=initial_z, satellite0=sat0)
         encoder.remember(satellite, sat, satellite_mask)
         output = self.decode_aligned(z, pos, sat, sat_pos, satellite,
                                      satellite_mask, alignment_init, image_hw)
@@ -141,42 +138,19 @@ class Terra3RNetwork(nn.Module):
         prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
         output = self.decode(z, *image_hw, pos, cache_depth=cache_depth)
         valid = mask[:, 1:] if mask is not None else None
-        views = encoded.get('views', sat[:, :1])
-        if self.camera_canonical:
-            # One local unit spans the median distance from this camera to its surface.
-            ranges = camera_ranges(output['world_points'], output['pose_enc'][:, :3], **self.canonical_options)
-            window_unit = ranges[0].clamp_min(self.canonical_options.get('min_scale', 1e-4))
-            ranges = torch.where(ranges > 0, ranges, window_unit)
-            ratio = ranges / window_unit
-            output['camera_ranges'] = ranges
-            window_log_scale = output['frame_log_scale'] - ratio[:, None].log()
-            output['log_scale'] = window_log_scale.mean(0)
-        priors = camera_priors(output, prior, encoded.get('history')) if self.frame_alignment else prior
-        xy, yaw, view = self.alignment_head(views, sat[:, 1:].expand(len(views), -1, -1),
-                                             coords[:, 1:], valid, priors)
+        xy, yaw, view = self.alignment_head(sat[:, :1], sat[:, 1:], coords[:, 1:], valid, prior)
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         state = output['geo_state'] = dict(alignment_init=prior, satellite_height=height[0])
-        if self.frame_alignment:
-            frame_phi = torch.cat((output['frame_gravity_camera'], yaw, output['frame_log_scale'], xy), -1)
-            with torch.autocast(device_type=z.device.type, enabled=False):
-                axes = camera_transforms(frame_phi, output['pose_enc'])
-            # Export uses the reference camera's transform in window coordinates.
-            phi = torch.cat((axes[0, 2], camera_heading(axes[:1])[0], frame_phi[0, 5:]))
-            state.update(phi=phi, frame_phi=frame_phi, frame_axes=axes, frame_priors=priors, views=view[:, 0])
-            if self.camera_canonical:
-                state.update(camera_range_ratio=ratio, window_log_scale=window_log_scale)
-        else:
-            state['phi'] = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
+        state['phi'] = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
         if self.confidence is not None:
             geometry = output.pop('geometry_conf_inputs')
             with torch.no_grad():
-                scales = state.get('window_log_scale', output['frame_log_scale'])
+                scales = output['frame_log_scale']
                 tilt = (output['frame_gravity'] - output['gravity']).square().sum(-1, keepdim=True) / 2
                 disagreement = torch.cat((tilt, (scales - output['log_scale']).square()), -1)
             if detach_confidence_inputs:
                 geometry, view = geometry.detach(), view.detach()
-            query = view[:, 0] if self.frame_alignment else view[0, 0]
-            state.update(self.confidence(geometry, query, disagreement))
+            state.update(self.confidence(geometry, view[0, 0], disagreement))
         return output
 
     def decode_satellite_height(self, satellite, satellite_pos, encoded, mask=None):
@@ -201,47 +175,13 @@ class Terra3RNetwork(nn.Module):
         frame = frame.reshape(batch, views, patches, dim)
         if satellite is not None:
             state = satellite + sat_inj
-            if self.frame_alignment:
-                # Bind each recurrent query to its own camera before joint attention.
-                camera_tokens = frame[:, :, 0]  # [batch, cameras, channels]
-                view_tokens = state[:, :views] + camera_tokens
-                state = torch.cat((view_tokens, state[:, views:]), dim=1)
-            satellite, frame = self.refiner(block, frame, state, satellite_pos, satellite_mask, metrics,
-                                             views=views if self.frame_alignment else 1)
+            satellite, frame = self.refiner(block, frame, state, satellite_pos, satellite_mask, metrics)
         uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
         return block._rescale(uav).reshape(batch, views, patches, dim), satellite
 
-    def solver_tokens(self, encoded, base, coords, mask, count):
-        """Prepare the recurrent state once per window. Each tile appears only once."""
-        initial = self.satellite_encoder.restore(encoded, base)
-        if not self.frame_alignment:
-            return initial, base, coords, mask
-
-        def expand_prefix(tensor):
-            prefix = tensor[:, :1].expand(-1, count, *tensor.shape[2:])
-            return torch.cat((prefix, tensor[:, 1:]), dim=1)
-
-        base = expand_prefix(base)
-        history = encoded.get('history')
-        if history is None:
-            views = base[:, :count]
-        else:
-            last = history['views'].detach().to(base)
-            # Retain cameras 1..S-1 and initialize the incoming camera from S-1.
-            views = torch.cat((last[1:], last[-1:]), dim=0)[None]
-        initial = torch.cat((views, initial[:, 1:]), dim=1)
-        return initial, base, expand_prefix(coords), expand_prefix(mask) if mask is not None else None
-
-    def unpack_views(self, sat, encoded, count):
-        # Tile memory and dense heads keep the original one-prefix layout.
-        if self.frame_alignment:
-            encoded['views'] = sat[0, :count, None]
-            return sat[:, count-1:]
-        return sat
-
     def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
                          initial_z=None, satellite0=None, cross_metrics=None, cache=None):
-        z = x0.clone() if initial_z is None else initial_z.clone()
+        z = x0 if initial_z is None else initial_z
         single = z.ndim == 3
         if single:
             z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
@@ -279,7 +219,7 @@ class Terra3RNetwork(nn.Module):
         outputs = {
             "gravity": gravity, "log_scale": log_scale,
             "frame_gravity": up_world, "frame_gravity_camera": up_camera,
-            "frame_log_scale": frame_log_scale, "frame_scale": frame_log_scale.exp(),
+            "frame_log_scale": frame_log_scale,
         }
         if self.confidence is not None:
             outputs['geometry_conf_inputs'] = geometry
