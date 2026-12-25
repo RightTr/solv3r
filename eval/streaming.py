@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import csv
 import hashlib
 import json
@@ -22,7 +23,7 @@ from terra3r.network.satellite_enc import TileMemory
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
 from terra3r.satellite.geotiff import GeoTIFFCropManager
-from train.terra3r_utils import predict
+from train.terra3r_utils import load_model_weights, predict
 
 
 def add_overlap_argument(parser):
@@ -34,7 +35,7 @@ def load_inference_model(weights, config, *, overlap=None):
     if overlap is not None:
         config = dict(config, overlap=overlap)
     model = Terra3RNetwork(**config)
-    model.load_state_dict(weights, strict=True)
+    load_model_weights(model, weights)
     return model
 
 
@@ -60,7 +61,7 @@ class Terra3rStreaming:
 
     def __init__(self, model, manager, prior, *, calls=16,
                  canonical_options=None, infer=None,
-                 initial_crop=None, tile_history=True, tile_cache=None, initial_padding_m=None):
+                 initial_crop=None, tile_history=True, tile_cache=None, initial_padding_m=None, graph_windows=5):
         self.model, self.manager, self.prior = model, manager, prior
         self.calls = calls
         self.initial_crop = initial_crop
@@ -71,7 +72,7 @@ class Terra3rStreaming:
         self.overlap = model.overlap
         self.step = window_step(self.overlap)
         self.infer = infer or partial(predict, overlap=self.overlap)
-        self.graph = Sim3Graph(self.overlap)
+        self.graph = Sim3Graph(self.overlap, graph_windows)
         self.feature_tail = None
         self.pending_ids = []
         self.raw_trajectory = {}
@@ -105,16 +106,13 @@ class Terra3rStreaming:
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.options)
         raw = observe(output, candidate, canonical)
         xy = raw.xyz[:, :2].cpu()
-        previous, current = self.graph.push(raw)
+        previous, current = self.graph.push(raw, self.model.confidence.edge)
         next_prior, self.footprint = next_window_state(current, canonical, prior, self.step)
         self.feature_tail = features[-k:].clone()
-        ids = self.pending_ids + frame_ids
-
-        def joined(field):
-            values = field(current)
-            return torch.cat((field(previous)[:-k], values)) if previous else values
-
-        updated = joined(lambda node: node.xyz).cpu()
+        prefix = (len(self.graph.solved) - 1) * self.step
+        ids = self.pending_ids[len(self.pending_ids) - prefix:] + frame_ids
+        self.pending_ids = ids[:-k]
+        updated = self.graph.track(lambda node: node.xyz).cpu()
         self.xyz.update(zip(ids, updated, strict=True))
         self.overlap_offset = output.get('overlap_offset')
         errors = [(xy[i] - self.raw_trajectory[frame]).norm().item()
@@ -137,15 +135,18 @@ class Terra3rStreaming:
                   'next_prior': {'frame_id': frame_ids[self.step], 'xy': next_prior.xy.tolist(),
                                  'heading_rad': next_prior.heading, 'agl_m': next_prior.agl,
                                  'roll_rad': next_prior.roll, 'pitch_rad': next_prior.pitch}}
-        self.pending_ids = frame_ids[:-k]
-        rotations = joined(lambda node: node.rotations)
-        scales = joined(lambda node: node.log_scale.expand(len(node.centers)))
+        rotations = self.graph.track(lambda node: node.rotations)
+        scales = self.graph.track(lambda node: node.log_scale.expand(len(node.centers)))
         record.update(graph_edge_source=self.graph.edge_source,
                       graph_frame_ids=ids, graph_xy_m=updated[:, :2].tolist(), graph_xyz_m=updated.tolist(),
                       graph_z_reference='first_camera', graph_rotations=rotations.tolist(),
                       graph_scales_m=scales.exp().tolist(),
                       graph_scale_basis='window')
         record.update({key: float(state[key]) for key in CONF_KEYS})
+        if self.graph.edges:
+            edge = self.graph.edges[-1]
+            wt, wr = edge.sqrt_info[[0, 3]].tolist()
+            record.update(edge_translation_canonical_sigma=1 / wt, edge_rotation_rad_sigma=1 / wr)
         record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                       encoded_tiles=self.tile_memory.encoded_last,
                       cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
@@ -187,12 +188,15 @@ def animate_stream(source, out):
 
 
 def main():
+    from terra3r.viewer.pack import depth_edges
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--images', required=True)
     parser.add_argument('--dop', required=True)
     parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, optional roll_rad/pitch_rad, agl, K, image_hw')
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--out', required=True)
+    parser.add_argument('--visualize', action='store_true', help='Export raw/fused PLY, HTML and DOP projection')
     parser.add_argument('--animate', action='store_true', help='Save a trajectory GIF with one frame per window')
     parser.add_argument('--calls', type=int, default=16)
     parser.add_argument('--image-size', type=int, nargs=2, default=(252, 448))
@@ -235,14 +239,15 @@ def main():
                     initial_padding_m=grid.get('initial_padding_m'),
                     tile_history=not args.no_tile_history,
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
-                    calls=args.calls, canonical_options=config.get('canonical_options', {}))
+                    calls=args.calls, canonical_options=config.get('canonical_options', {}),
+                    graph_windows=config.get('stream_windows', 5))
         indices = list(chunk_indices(len(paths), runner.step))
         if not indices:
             raise ValueError('At least eight frames are needed for bootstrap')
         unused = len(paths) - indices[-1][-1] - 1
         if unused:
             print(f'Skipping {unused} trailing frames outside complete windows')
-        pending = {}
+        pending = deque()
         with (out / 'windows.jsonl').open('w') as log:
             for ids in indices:
                 fresh = ids[-runner.step:] if runner.windows else ids
@@ -251,25 +256,31 @@ def main():
                 result = runner.process(images, ids)
                 log.write(json.dumps(result['record'], allow_nan=False) + '\n'); log.flush()
                 crop, canonical = result['crop'], result['canonical']
-                for i, frame in enumerate(ids):
-                    pending[frame] = (canonical['points'][i], images[i].permute(1, 2, 0).cpu(), runner.windows - 1)
-                # Write each cloud once its camera is final, including the last eight at EOF.
-                for frame in list(pending):
-                    if frame >= ids[0] and ids != indices[-1]:
-                        continue
-                    cloud, rgb, window = pending.pop(frame)
-                    node = result['current'] if window == runner.windows - 1 else result['previous']
-                    world = node.transform(cloud).cpu()
-                    np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
-                        xy_m=world[..., :2].numpy(),
-                        z_from_start_m=world[..., 2].numpy(),
-                        z_relative_m=(world[..., 2] - float(node.translation[0, 2])).numpy(),
-                        rgb=rgb.numpy(), window=window)
+                # Same ownership as Sim3Graph.track. Future windows own the shared suffix.
+                last = ids == indices[-1]
+                owned = ids if last else ids[:runner.step]
+                edges = depth_edges(result['output']['depth'][:len(owned), ..., 0].float()).cpu()
+                points = canonical['points'][:len(owned)].clone()
+                rgb = images[:len(owned)].movedim(1, -1).cpu()
+                pending.append((runner.windows - 1, owned, points, rgb, edges))
+                # The oldest node has its final pose once the fixed-lag graph fills.
+                ready = len(pending) if last else int(len(pending) == runner.graph.windows)
+                for node in runner.graph.solved[:ready]:
+                    window, frames, points, rgb, edges = pending.popleft()
+                    world = node.transform(points).cpu().numpy()
+                    z0 = float(node.translation[0, 2])
+                    for frame, xyz, color, edge in zip(frames, world, rgb, edges, strict=True):
+                        np.savez_compressed(out / 'geometry' / f'{frame:08d}.npz',
+                            xy_m=xyz[..., :2], z_from_start_m=xyz[..., 2], z_relative_m=xyz[..., 2] - z0,
+                            rgb=color.numpy(), depth_edge=edge.numpy(), window=window)
                 print(f"chunk {runner.windows}: frames {ids[0]}–{ids[-1]}, crop={crop.crop_id}")
         with (out / 'trajectory.csv').open('w', newline='') as handle:
             writer = csv.writer(handle); writer.writerow(['frame_id', 'image', 'x_m', 'y_m', 'z_from_start_m'])
             for frame, xyz in sorted(runner.xyz.items()):
                 writer.writerow([frame, Path(paths[frame]).name, *xyz.tolist()])
+        if args.visualize:
+            from eval.visualize_stream import export_stream
+            export_stream(out, args.dop)
         if args.animate and runner.windows:
             animate_stream(manager.source, out)
 

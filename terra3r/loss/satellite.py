@@ -36,7 +36,7 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     height = targets['satellite_point_height_px'][mask].float()
     gt = torch.cat((targets['satellite_point_pixels'][mask].float(), height[:, None]), -1)
 
-    # Both training stages project the entire chunk with its shared Sim(3).
+    # Project the entire chunk with its shared Sim(3).
     cameras = canonical['cameras'][valid_camera]
     points = canonical['points'][mask]
     _, gravity, _, _ = satellite_axes(phi)

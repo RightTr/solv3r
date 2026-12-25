@@ -37,8 +37,8 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, tile_size=252, matching_head=False,
-                 sah_key_rope=True, overlap=DEFAULT_OVERLAP):
+                 head_heads=6, decode_chunk_size=8, tile_size=252,
+                 overlap=DEFAULT_OVERLAP):
         super().__init__()
         window_step(overlap)
         self.overlap = overlap
@@ -67,16 +67,15 @@ class Terra3RNetwork(nn.Module):
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
-                                                     self.block.g_frame, patch_size=patch_size,
-                                                     key_rope=sah_key_rope)
+                                                     self.block.g_frame, patch_size=patch_size)
         geometry_dim = 4 * head_dim + 2  # camera and spatial means at two layers, fx/W and fy/H
         self.scale_head = alignment_mlp(geometry_dim, 1, bias=[math.log(256.)])
         self.gravity_head = alignment_mlp(geometry_dim, 3, bias=[0., 0., -1.])
         head_kw['rope'] = None
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
-        self.matching_head = SatelliteMatchingHead(embed_dim) if matching_head else None
-        self.confidence = PoseConfidence(geometry_dim, embed_dim)
+        self.matching_head = SatelliteMatchingHead(embed_dim)
+        self.confidence = PoseConfidence(head_dim, embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -104,12 +103,11 @@ class Terra3RNetwork(nn.Module):
     def decode_matching(self, z, sat, x0, encoded, coords):
         start = self.patch_start_idx
         descriptors = self.matching_head(z[:, start:], sat[0, 1:], x0[:, start:], encoded['anchor_features'])
-        xy = coords[0, 1:].flip(-1).long() - 1
-        descriptors['xy'] = xy
+        descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
     def solve(self, x0, pos, satellite, image_hw, calls=16,
-              initial_z=None, satellite_mask=None, alignment_init=None, return_matches=False):
+              initial_z=None, satellite_mask=None, alignment_init=None):
         """Solve one window, optionally continuing a streaming tile memory."""
         sat0, sat_pos = self.satellite_tokens(satellite)
         encoder = self.satellite_encoder
@@ -121,34 +119,22 @@ class Terra3RNetwork(nn.Module):
         encoder.remember(satellite, sat, satellite_mask)
         output = self.decode_aligned(z, pos, sat, sat_pos, satellite,
                                      satellite_mask, alignment_init, image_hw)
-        if return_matches:
-            descriptors = self.decode_matching(z, sat, x0, satellite, sat_pos)
-            grid = tuple(n // self.patch_size for n in image_hw)
-            valid = satellite_mask[0, 1:]
-            output['geo_state']['matches'] = self.matching_head.matches(descriptors, grid, valid, self.patch_size)
         return z, output
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, cache_depth=False,
-                       detach_confidence_inputs=False):
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, confidence=True):
         """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
         h, w = (n * self.patch_size for n in encoded['grid_size'])
         if prior is None:
             prior = [0., 0., -1., 1., 0., math.log(256.), (w - 1) / 2, (h - 1) / 2]
         prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
-        output = self.decode(z, *image_hw, pos, cache_depth=cache_depth)
+        output = self.decode(z, *image_hw, pos)
         valid = mask[:, 1:] if mask is not None else None
         xy, yaw, view = self.alignment_head(sat[:, :1], sat[:, 1:], coords[:, 1:], valid, prior)
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         state = output['geo_state'] = dict(alignment_init=prior, satellite_height=height[0])
         state['phi'] = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
-        geometry = output.pop('geometry_conf_inputs')
-        with torch.no_grad():
-            scales = output['frame_log_scale']
-            tilt = (output['frame_gravity'] - output['gravity']).square().sum(-1, keepdim=True) / 2
-            disagreement = torch.cat((tilt, (scales - output['log_scale']).square()), -1)
-        if detach_confidence_inputs:
-            geometry, view = geometry.detach(), view.detach()
-        state.update(self.confidence(geometry, view[0, 0], disagreement))
+        if confidence:
+            state.update(self.confidence.absolute(output['camera_tokens'], view[0, 0]))
         return output
 
     def decode_satellite_height(self, satellite, satellite_pos, encoded, mask=None):
@@ -216,19 +202,19 @@ class Terra3RNetwork(nn.Module):
         return {
             "gravity": gravity, "log_scale": log_scale,
             "frame_gravity": up_world, "frame_gravity_camera": up_camera,
-            "frame_log_scale": frame_log_scale, "geometry_conf_inputs": geometry,
+            "frame_log_scale": frame_log_scale,
         }
 
-    def decode(self, z, H, W, pos, *, cache_depth=False):
+    def decode(self, z, H, W, pos):
         """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
-        world_points_conf, pose_enc (S, 9). Decode all views together when retaining depth activations."""
+        world_points_conf, pose_enc (S, 9)."""
         S = z.shape[0]
-        chunk = S if cache_depth else self.decode_chunk_size
+        chunk = self.decode_chunk_size
         rays, depth, cam_tokens, geometry = [], [], [], []
         for s in range(0, S, chunk):
             f, p = z[s:s + chunk], pos[s:s + chunk]
             ray_out, camera, pooled = self.ray_head(f, H, W, self.patch_start_idx, p, return_geometry=True)
-            depth_out, _ = recompute(self.training and not cache_depth, self.depth_head,
+            depth_out, _ = recompute(self.training, self.depth_head,
                                      f, H, W, self.patch_start_idx, p)
             rays.append(ray_out)
             depth.append(depth_out)
@@ -250,4 +236,5 @@ class Terra3RNetwork(nn.Module):
             "depth_conf": conf,
             "rays": rays,
             "pose_enc": pose_enc,
+            "camera_tokens": camera_tokens,
         }

@@ -113,6 +113,11 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     initial_pixels = project_to_satellite(canonical['cameras'], initial)
     initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
     initial_metrics = first_camera_metrics(sample, initial_pixels[0], predicted[0])
+    if 'xy_conf' in state and 'refined_first_camera_xy_error_m' in initial_metrics:
+        sigma = float(state['xy_conf'].detach().rsqrt())
+        error = initial_metrics['refined_first_camera_xy_error_m']
+        # 95th percentile of the radial error for isotropic 2D Gaussian noise.
+        initial_metrics.update(xy_sigma_m=sigma, xy_coverage95=float(error <= 2.447747 * sigma))
     if initial_mask.any():
         initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
         initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])
@@ -307,53 +312,22 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
     return metrics
 
 
-def _ablation_report(correct, variants, calls):
-    key = 'camera_trajectory_satellite_xy_rmse_m'
-    conditions = {'correct': average_metrics(correct)}
-    gaps = {}
-    for name, rows in variants.items():
-        conditions[name] = average_metrics(rows)
-        paired = [other[key] - ref[key] for other, ref in zip(rows, correct)
-                  if key in other and key in ref and math.isfinite(other[key]) and math.isfinite(ref[key])]
-        gaps[name] = dict(paired_windows=len(paired), correct_wins=sum(v > 0 for v in paired),
-                          mean_rmse_increase_m=sum(paired) / len(paired) if paired else None)
-    return dict(solver_calls=calls, windows=len(correct), conditions=conditions, paired_xy_rmse=gaps)
-
-
 @torch.no_grad()
 def run_validation(model, criterion, loader, args, step, output, write_log):
-    calls = args.solver_calls
-    records, variants = [], {}
+    records = []
     device = next(model.parameters()).device
-    dataset = loader.dataset
-    if isinstance(dataset, torch.utils.data.Subset):
-        dataset = dataset.dataset
-    for index, sample in enumerate(tqdm(loader, desc='Validation', unit='window', leave=False)):
+    for sample in tqdm(loader, desc='Validation', unit='window', leave=False):
         sample = move(sample, device)
-        images = {'correct': {}}
-        if args.satellite_ablation:
-            images.update(satellite_ablation_inputs(dataset, sample, model.patch_size, args.seed + index))
-            sample.pop('satellite_features', None)
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            uav = uav_inputs(model, sample)
-            for name, variant in images.items():
-                sample.update(variant)
-                rows = records if name == 'correct' else variants.setdefault(name, [])
-                rows.append(_evaluate_window(model, criterion, sample, uav, calls, args.canonical_options))
+            records.append(_evaluate_window(model, criterion, sample, uav_inputs(model, sample),
+                                            args.solver_calls, args.canonical_options))
 
     report = dict(step=step, results=[])
     if records:
-        metrics = dict(solver_calls=calls, **average_metrics(records))
+        metrics = dict(solver_calls=args.solver_calls, **average_metrics(records))
         report['results'].append(metrics)
         write_log(dict(split='validation', step=step, **metrics))
-        tqdm.write(f"step={step} solver_calls={calls} val={metrics['total']:.4f}")
-    if variants:
-        ablation = _ablation_report(records, variants, calls)
-        key = 'camera_trajectory_satellite_xy_rmse_m'
-        scores = '  '.join(f"{name}={row[key]:.2f} m" for name, row in ablation['conditions'].items() if key in row)
-        tqdm.write(f"step={step} satellite XY RMSE  {scores}")
-        report['satellite_ablation'] = ablation
-        write_log(dict(split='validation_satellite_ablation', step=step, **ablation))
+        tqdm.write(f"step={step} solver_calls={args.solver_calls} val={metrics['total']:.4f}")
     (output / 'val').mkdir(exist_ok=True)
     (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
     return metrics['total'] if records else None

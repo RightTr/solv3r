@@ -40,11 +40,11 @@ def recompute(enabled, fn, *args, cache_attention=False, **kwargs):
 class ActivationCache:
     """Choose how much of each differentiable solver call to retain on this GPU."""
 
-    def __init__(self, device, state_bytes, calls, gib, target_gib):
+    def __init__(self, device, state_bytes, calls, target_gib, remaining_windows):
         self.device = device
         self.cached = self.attention_calls = 0
         self.budget = 0
-        if device.type != 'cuda' or gib == 0:
+        if device.type != 'cuda':
             return
 
         # Driver-free memory excludes reusable blocks in PyTorch's allocator.
@@ -58,10 +58,8 @@ class ActivationCache:
         self.min_call_bytes = self.call_bytes // 2
         self.attention_bytes = 3 * state_bytes
         self.reserve = 4 * 2**30 + self.call_bytes
-        self.target = target
-        budget = target - self.start - self.reserve - calls * state_bytes
-        if gib is not None:
-            budget = min(budget, int(gib * 2**30))
+        # All chunks stay live until the joint graph loss is backpropagated.
+        budget = (target - self.start - self.reserve) // remaining_windows - calls * state_bytes
         self.budget = max(0, budget)
         self.before_call = None
 
@@ -84,11 +82,6 @@ class ActivationCache:
             self.attention_calls += 1
             return True, True
         return True, False
-
-    def keep_depth(self, pixels):
-        return (self.cached > 0 and pixels <= 8 * 252 * 448
-                and torch.cuda.memory_allocated(self.device) + self.reserve + 2 * 2**30 <= self.target)
-
 
 class Attention(nn.Module):
     """Multi-head self-attention with optional QK normalization and 2D RoPE."""

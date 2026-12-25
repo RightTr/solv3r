@@ -1,4 +1,4 @@
-"""Differentiable fixed-lag Sim(3) graph. All spatial observations use metres."""
+"""Differentiable fixed-lag Sim(3) graph. Map anchors are metric, edge translations use canonical units."""
 from dataclasses import dataclass, replace
 import math
 
@@ -9,32 +9,57 @@ from torch.nn import functional as F
 from .streaming import DEFAULT_OVERLAP, window_step
 
 
+SCALE_SMOOTHNESS_SIGMA = .02
 CONF_KEYS = ('xy_conf', 'scale_conf', 'yaw_conf', 'gravity_conf')
 
 
 def _conf_head(dim, std):
-    head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, 2))
+    head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, len(std)))
     nn.init.zeros_(head[-1].weight)
     with torch.no_grad():
         head[-1].bias.copy_(torch.tensor([2 * math.log(s) for s in std]))
     return head
 
 
-class PoseConfidence(nn.Module):
-    """Independent log variances from the final RoPE query and per-frame geometry."""
-    def __init__(self, geometry_dim, view_dim):
+class AbsoluteConfidence(nn.Module):
+    """Predict one XY, log-scale, yaw and tilt precision per chunk in CONF_KEYS order."""
+    def __init__(self, camera_dim, view_dim):
         super().__init__()
-        self.xy_yaw = _conf_head(view_dim, (.8, .05))
-        self.gravity_scale = _conf_head(geometry_dim, (.05, .05))
+        self.camera = nn.Sequential(nn.Linear(camera_dim, 128), nn.GELU())
+        self.view = nn.Sequential(nn.Linear(view_dim, 128), nn.GELU())
+        # Broad start for joint training. Uniform 20 m disk gives 10 m per XY axis.
+        self.head = _conf_head(256, (10., 1., .2, .2))
 
-    def forward(self, geometry, view, disagreement):
-        with torch.autocast(device_type=geometry.device.type, enabled=False):
-            xy, yaw = (-self.xy_yaw(view.float()).clamp(-14, 12)).exp().unbind(-1)
-            # Equal-weight mixture of frame predictions. Tilt has two degrees of freedom.
-            frame_var = self.gravity_scale(geometry.float()).clamp(-14, 12).exp()
-            frame_var = (frame_var + disagreement.float()).clamp_max(math.exp(12))
-            gravity, scale = frame_var.mean(0).reciprocal().unbind()
-        return dict(zip(CONF_KEYS, (xy, scale, yaw, gravity)))
+    def forward(self, cameras, view):
+        with torch.autocast(device_type=view.device.type, enabled=False):
+            pooled = self.camera(cameras.float()).mean(0)
+            satellite = self.view(view.float())
+            log_var = self.head(torch.cat((pooled, satellite))).clamp(-14, 12)
+            return dict(zip(CONF_KEYS, (-log_var).exp().unbind()))
+
+
+class EdgeConfidence(nn.Module):
+    """Pair shared camera tokens and predict separate translation and rotation precisions."""
+    def __init__(self, camera_dim):
+        super().__init__()
+        self.project = nn.Sequential(nn.LayerNorm(camera_dim), nn.Linear(camera_dim, 64), nn.GELU())
+        self.pair = nn.Sequential(nn.Linear(2 * 64 + 3, 128), nn.GELU(), nn.Linear(128, 64))
+        self.head = _conf_head(64, (.001, .01))
+
+    def forward(self, left, right, agreement):
+        with torch.autocast(device_type=left.device.type, enabled=False):
+            a, b = self.project(left.float()), self.project(right.float())
+            pairs = self.pair(torch.cat((a, b, agreement.float()), -1))
+            # Return inverse standard deviations in canonical units and radians.
+            log_var = self.head(pairs.mean(0)).clamp(-24, 12)
+            return (-.5 * log_var).exp().double()
+
+
+class PoseConfidence(nn.Module):
+    def __init__(self, camera_dim, view_dim):
+        super().__init__()
+        self.absolute = AbsoluteConfidence(camera_dim, view_dim)
+        self.edge = EdgeConfidence(camera_dim)
 
 
 @dataclass
@@ -45,12 +70,11 @@ class Window:
     log_scale: torch.Tensor
     centers: torch.Tensor
     orientations: torch.Tensor
-    log_ranges: torch.Tensor
     conf: torch.Tensor
-    samples: torch.Tensor | None = None  # [frames, sampled pixels, XYZ + confidence]
+    camera_tokens: torch.Tensor
 
     def detach(self):
-        return replace(self, **{key: (value.detach() if value is not None else None) for key, value in vars(self).items()})
+        return replace(self, **{key: value.detach() for key, value in vars(self).items()})
 
     def with_z(self, z):
         return replace(self, translation=torch.cat((self.translation[:, :2], z.reshape(1, 1)), -1))
@@ -78,30 +102,11 @@ def observe(output, crop, canonical):
     rotation = chunk_rotation(phi, affine[:, :2] / crop.gsd)
     log_scale = phi[5:6].double() + math.log(crop.gsd)
     cameras = canonical['cameras']
-    # Identical image pixels in both chunks give direct 3D correspondences.
-    points = canonical['points']
-    h, w = points.shape[1:3]
-    rows = torch.linspace(0, h - 1, min(h, 32), device=points.device).long()
-    cols = torch.linspace(0, w - 1, min(w, 32), device=points.device).long()
-    xyz = points[:, rows[:, None], cols].flatten(1, 2)
-    weights = output['world_points_conf'].detach()[:, rows[:, None], cols].flatten(1)
-    samples = torch.cat((xyz, weights[..., None]), -1)
-    # The camera edge estimates relative scale from shared camera-to-surface ranges.
-    offsets = xyz - cameras[:, None]
-    finite = torch.isfinite(offsets).all(-1)
-    distances = torch.where(finite[..., None], offsets, 0.).norm(dim=-1)
-    ranges = distances.masked_fill(~finite, torch.nan).flatten(1).nanmedian(1).values
-    log_ranges = ranges.nan_to_num().clamp_min(1e-6).log().masked_fill(~(ranges > 0), torch.nan).double()
-    conf = observation_conf(state).double()
+    conf = torch.stack([state[key] for key in CONF_KEYS]).reshape(1, 4).double()
     orientations = pose_enc_to_extri_intri(output['pose_enc'].float())[0][:, :3, :3]
     xy = affine[:, :2] @ phi[6:8].double() + affine[:, 2]
     return Window(F.pad(xy, (0, 1)).reshape(-1, 3), rotation, log_scale,
-                  cameras.double(), orientations.double(), log_ranges, conf, samples)
-
-
-def observation_conf(state):
-    """One precision vector per graph node, including pooled tilt and scale for chunks."""
-    return torch.stack([state[key] for key in CONF_KEYS], -1).reshape(1, 4)
+                  cameras.double(), orientations.double(), conf, output["camera_tokens"])
 
 
 def chunk_rotation(phi, raster_to_map):
@@ -149,143 +154,31 @@ def _so3_log(rotation):
 
 @dataclass
 class Sim3Edge:
-    """One measurement Z = T_left^-1 T_right, mapping right canonical points to left."""
+    """Rigid camera measurement between two Sim(3) nodes, with six learned weights."""
     translation: torch.Tensor
     rotation: torch.Tensor
-    log_scale: torch.Tensor
     sqrt_info: torch.Tensor
-    source: str = "camera"
 
     def detach(self):
         return replace(self, translation=self.translation.detach(), rotation=self.rotation.detach(),
-                       log_scale=self.log_scale.detach(), sqrt_info=self.sqrt_info.detach())
+                       sqrt_info=self.sqrt_info.detach())
 
 
-def _umeyama(a, b, weights):
-    """Weighted proper similarity mapping b to a. Inputs are finite and in canonical units."""
-    w = weights / weights.sum(-1, keepdim=True).clamp_min(1e-15)
-    ca = (w[..., None] * a).sum(-2, keepdim=True)
-    cb = (w[..., None] * b).sum(-2, keepdim=True)
-    x, y = a - ca, b - cb
-    cov = (x * w[..., None]).mT @ y
-    with torch.no_grad():
-        u, singular, vt = torch.linalg.svd(cov)
-        sign = torch.linalg.det(u @ vt).sign()
-        u[..., -1] *= sign[..., None]
-        rotation = u @ vt
-        # The two smaller signed singular values determine the weakest rotation.
-        support = singular[..., 1] + sign * singular[..., 2]
-        stable = support > 1e-4 * singular[..., 0].clamp_min(1e-12)
-    if cov.requires_grad:
-        # Differentiate the condition cov R^T = symmetric. Unlike SVD backward,
-        # this stays finite for repeated singular values (e.g. a square plane).
-        sym = cov.detach() @ rotation.T
-        eye = torch.eye(3, device=a.device, dtype=a.dtype)
-        hessian = torch.where(stable, sym.trace() * eye - sym, eye)
-        perturb = (cov - cov.detach()) @ rotation.T
-        skew = perturb - perturb.T
-        rhs = torch.stack((skew[2, 1], skew[0, 2], skew[1, 0]))
-        omega = torch.linalg.solve(hessian, rhs)
-        rotation = rotation + _skew(omega) @ rotation
-    variance = (w * y.square().sum(-1)).sum(-1)
-    scale = (cov * rotation).sum((-2, -1)) / variance.clamp_min(1e-15)
-    translation = (ca - scale[..., None, None] * (cb @ rotation.mT)).squeeze(-2)
-    return translation, rotation, scale, stable, support
-
-
-@torch.no_grad()
-def _ransac(a, b, confidence):
-    """Score three-point hypotheses jointly over all shared frames."""
-    # Local seed keeps checkpoint recomputation and streaming reproducible.
-    rng = torch.Generator(device=a.device).manual_seed(42)
-    ids = torch.randint(len(a), (128, 3), generator=rng, device=a.device)
-    t, r, scale, stable, _ = _umeyama(a[ids], b[ids], torch.ones_like(confidence[ids]))
-    # Require agreement in both canonical frames to reject collapsed similarities.
-    def radius(points):
-        return (points - points.median(0).values).norm(dim=-1).median()
-
-    threshold = .05 * torch.minimum(radius(a), scale * radius(b))
-    predicted = scale[:, None, None] * (b @ r.mT) + t[:, None]
-    error = (a - predicted).norm(dim=-1)
-    inliers = stable[:, None] & (error < threshold[:, None])
-    count = inliers.sum(1)
-    minimum = max(6, math.ceil(.2 * len(a)))
-    score = (inliers * confidence).sum(1)
-    best = score.masked_fill(count < minimum, -1).argmax()
-    if count[best] < minimum:
-        return None
-    return confidence * inliers[best]
-
-
-def _point_edge(left, right, k):
-    if left.samples is None or right.samples is None or left.samples.shape[1:] != right.samples.shape[1:]:
-        return None
-    a, b = left.samples[-k:].flatten(0, 1), right.samples[:k].flatten(0, 1)
-    valid = torch.isfinite(a).all(1) & torch.isfinite(b).all(1) & (a[:, 3] > 0) & (b[:, 3] > 0)
-    a, b = a[valid].double(), b[valid].double()
-    if len(a) < 6:
-        return None
-    with torch.no_grad():
-        confidence = (a[:, 3] * b[:, 3]).sqrt()
-        weights = _ransac(a[:, :3], b[:, :3], confidence.clamp_max(4 * confidence.median()))
-    if weights is None:
-        return None
-    a, b = a[:, :3], b[:, :3]
-    t, r, scale, stable, support = _umeyama(a, b, weights)
-    with torch.no_grad():
-        residual = a - (scale * (b @ r.T) + t)
-        mse = (weights @ residual.square().sum(1)) / weights.sum()
-        spread = (scale * support).clamp_min(1e-15)
-        # Reject collinear, ambiguous and poorly matched clouds. Planes are valid.
-        if not (stable & (scale > 0) & (mse < spread)):
-            return None
-        metres = left.log_scale[0].exp()
-        variance = mse / 3
-        # A small consensus should not outweigh consistent camera observations.
-        inlier_fraction = (weights > 0).to(weights).mean()
-        wt = metres * scale / (.1**2 + metres.square() * variance).sqrt()
-        wr = (.01**2 + variance / spread).rsqrt()
-        ws = (.02**2 + variance / spread).rsqrt()
-        sqrt_info = torch.cat((wt.expand(3), wr.expand(3), ws[None]))
-    return Sim3Edge(t, r, scale.log(), sqrt_info * inlier_fraction.sqrt(), 'point_cloud')
-
-
-def measure_overlap(left, right, k):
-    """Aggregate all shared frames into a camera factor and an optional cloud factor."""
-    camera = _camera_edge(left, right, k)
-    cloud = _point_edge(left, right, k)
-    return (camera, cloud) if cloud is not None else (camera,)
-
-
-def _camera_edge(left, right, k):
+def _camera_edge(left, right, k, edge_head):
     """Fuse shared cameras once, independently of the graph's current pose estimates."""
     a, b = left.centers[-k:], right.centers[:k]
     rotations = left.orientations[-k:] @ right.orientations[:k].mT
     # Average in the tangent space of the first shared camera, avoiding SVD gradients.
     angles = _so3_log(rotations @ rotations[0].T)
     rotation = torch.matrix_exp(_skew(angles.mean(0))) @ rotations[0]
-    ratios = left.log_ranges[-k:] - right.log_ranges[:k]
-    valid = torch.isfinite(ratios)
-    count = valid.sum().clamp_min(1)
-    mean = torch.where(valid, ratios, 0.).sum() / count
-    # If no ranges survive, the camera baselines can still determine scale.
-    span_a, span_b = (a - a.mean(0)).norm(), (b - b.mean(0)).norm()
-    baseline = (span_a > 1e-8) & (span_b > 1e-8)
-    fallback = span_a.clamp_min(1e-8).log() - span_b.clamp_min(1e-8).log()
-    log_scale = torch.where(valid.any(), mean, torch.where(baseline, fallback, 0.))
-    offsets = a - log_scale.exp() * (b @ rotation.T)
+    # Shared cameras are already canonicalized. Use a unit scale ratio.
+    offsets = a - b @ rotation.T
     translation = offsets.mean(0)
-    # One noise floor per edge. Agreement affects precision, duplicating data does not.
-    with torch.no_grad():
-        metres = left.log_scale[0].exp()
-        pos_var = ((offsets - translation) * metres).square().mean()
-        rot_var = (angles - angles.mean(0)).square().mean()
-        scale_var = torch.where(valid, ratios - mean, 0.).square().sum() / count
-        wt = (metres * log_scale.exp()) / (.1**2 + pos_var).sqrt()
-        wr = (.01**2 + rot_var).rsqrt()
-        ws = (valid.any() | baseline) * (.02**2 + scale_var).rsqrt()
-        sqrt_info = torch.cat((wt.expand(3), wr.expand(3), ws[None]))
-    return Sim3Edge(translation, rotation, log_scale, sqrt_info)
+    dt = (offsets - translation).norm(dim=-1)
+    dr = (angles - angles.mean(0)).norm(dim=-1)
+    agreement = torch.stack((torch.log1p(dt / .001), torch.log1p(dr / .01), dt.new_full((k,), k / 8.)), -1)
+    wt, wr = edge_head(left.camera_tokens[-k:], right.camera_tokens[:k], agreement.detach()).unbind()
+    return Sim3Edge(translation, rotation, torch.cat((wt.expand(3), wr.expand(3))))
 
 
 def _exp_integral(a):
@@ -303,13 +196,13 @@ def _exp_integral(a):
     return j
 
 
-def _edge_residual(left, right, edge, eye):
-    """Weighted Log((T_left Z)^-1 T_right) and Jacobians for the two node updates."""
+def _edge_log(left, right, edge, eye):
+    """Unweighted Sim(3) error shared by the solver and GT supervision."""
     # P = T_left Z. Express the discrepancy in P's local coordinates.
     arm = left.log_scale[0].exp() * (left.rotation[0] @ edge.translation)
     delta = right.translation[0] - left.translation[0] - arm
     inverse_rotation = (left.rotation[0] @ edge.rotation).T
-    log_s = left.log_scale[0] + edge.log_scale
+    log_s = left.log_scale[0]
     inverse = (-log_s).exp() * inverse_rotation
     omega = _so3_log(inverse_rotation @ right.rotation[0])
     sigma = right.log_scale[0] - log_s
@@ -318,6 +211,12 @@ def _edge_residual(left, right, edge, eye):
     rho = torch.linalg.solve(_exp_integral(generator), inverse @ delta)
     residual = torch.cat((rho, omega, sigma[None]))
 
+    return residual, generator, inverse, inverse_rotation, arm, delta
+
+
+def _edge_residual(left, right, edge, eye):
+    residual, generator, inverse, inverse_rotation, arm, delta = _edge_log(left, right, edge, eye)
+    rho, skew = residual[:3], _skew(residual[3:6])
     # d Log(E) = J_l(Log(E))^-1 dE E^-1, with J_l = integral exp(t ad_Log(E)).
     ad = torch.cat((torch.cat((generator, _skew(rho), -rho[:, None]), 1),
                     F.pad(skew, (3, 1)), eye[6:] * 0))
@@ -326,18 +225,18 @@ def _edge_residual(left, right, edge, eye):
         return torch.cat((top, F.pad(inverse_rotation, (3, 1)), eye[6:]))
     d_error = torch.cat((-local_jacobian(-arm), local_jacobian(delta)), 1)
     jac = torch.linalg.solve(_exp_integral(ad), d_error)
-    return residual * edge.sqrt_info, jac * edge.sqrt_info[:, None]
+    # The seventh row penalizes log(s_j) - log(s_i) with a fixed weight.
+    weights = torch.cat((edge.sqrt_info, residual.new_tensor([1. / SCALE_SMOOTHNESS_SIGMA])))
+    return residual * weights, jac * weights[:, None]
 
 
-def _overlap_residual(left, right, edges, eye):
-    """Stack independently weighted Sim(3) residuals for one chunk pair."""
-    residuals, jacobians = zip(*(_edge_residual(left, right, edge, eye) for edge in edges))
-    return torch.cat(residuals), torch.cat(jacobians)
+def _anchor_weights(conf):
+    xy, scale, yaw, gravity = conf.sqrt().unbind(-1)
+    return torch.stack((xy, xy, yaw, gravity, gravity, gravity, scale), -1)
 
 
 def _anchors(node, target, eye):
-    xy, scale, yaw, gravity = target.conf[0].sqrt().unbind()
-    weights = torch.stack((xy, xy, yaw, gravity, gravity, gravity, scale))
+    weights = _anchor_weights(target.conf[0])
     delta = node.translation[0, :2] - target.translation[0, :2]
     rot, jr = _rotation_error(node.rotation @ target.rotation.mT)
     error = torch.cat((delta, rot[0], node.log_scale - target.log_scale))
@@ -366,86 +265,152 @@ def _solve_graph_increment(jacobian, residual):
 
 
 class Sim3Graph:
-    """Optimize two active chunks with shared camera and point-cloud constraints."""
-    def __init__(self, overlap=DEFAULT_OVERLAP):
-        window_step(overlap)
+    """Jointly solve a clip, retaining a fixed left boundary for long online runs."""
+    def __init__(self, overlap=DEFAULT_OVERLAP, windows=5):
+        self.step = window_step(overlap)
         self.overlap = overlap
-        self.pending = self.boundary = None
+        self.windows = windows
+        self.nodes, self.edges, self.solved = [], [], []
+        self.boundary = None
 
     @property
     def edge_source(self):
-        return '+'.join(edge.source for edge in self.boundary[1]) if self.boundary else None
+        return "camera" if self.edges else None
 
-    def push(self, node):
-        if len(node.translation) != 1 or len(node.rotation) != 1 or node.log_scale.numel() != 1:
-            raise ValueError('Expected one Sim(3) per chunk')
-        k = self.overlap
-        if self.pending is None:
-            # The first chunk already satisfies its only anchor.
-            self.pending = node.detach()
-            return None, node
-        edges = measure_overlap(self.pending, node, k)
-        # Initialize height from the camera measurement, then optimize both factors.
-        target = node.with_z(self.pending.transform(edges[0].translation)[2])
-        previous, current = self.pending, target
-        eye = torch.eye(7, device=node.rotation.device, dtype=node.rotation.dtype)
-        for _ in range(4):
-            e0, j0 = _anchors(previous, self.pending, eye)
-            e1, j1 = _anchors(current, target, eye)
-            error, jac = _overlap_residual(previous, current, edges, eye)
-            residuals = [e0, e1, error]
-            jacobians = [torch.block_diag(j0, j1), jac]
-            if self.boundary is not None:
-                fixed, prior_edges = self.boundary
-                error, jac = _overlap_residual(fixed, previous, prior_edges, eye)
+    def record(self, node, edge_head):
+        """Collect raw measurements for a clip without optimizing poses."""
+        if self.nodes:
+            self.edges.append(_camera_edge(self.nodes[-1], node, self.overlap, edge_head))
+        self.nodes.append(node)
+
+    def push(self, node, edge_head):
+        if len(self.nodes) == self.windows:
+            self.boundary = self.solved[0].detach(), self.edges.pop(0).detach()
+            self.nodes.pop(0)
+        self.record(node, edge_head)
+        if self.edges:
+            self.nodes[-1] = node.with_z(self.solved[-1].transform(self.edges[-1].translation)[2])
+        self.solved = self.solve()
+        return self.solved[-2] if self.edges else None, self.solved[-1]
+
+    def solve(self):
+        n = len(self.nodes)
+        if n == 1:
+            return self.nodes.copy()
+        active = self.nodes
+        eye = torch.eye(7, device=active[0].rotation.device, dtype=active[0].rotation.dtype)
+        for _ in range(2):
+            anchors = [_anchors(node, target, eye) for node, target in zip(active, self.nodes)]
+            residuals, blocks = zip(*anchors)
+            residuals, jacobians = list(residuals), [torch.block_diag(*blocks)]
+            for i, edge in enumerate(self.edges):
+                error, jac = _edge_residual(active[i], active[i + 1], edge, eye)
                 residuals.append(error)
-                jacobians.append(F.pad(jac[:, 7:], (0, 7)))
-            j, r = torch.cat(jacobians), torch.cat(residuals)
+                jacobians.append(F.pad(jac, (7 * i, 7 * (n - i - 2))))
+            if self.boundary is not None:
+                fixed, edge = self.boundary
+                error, jac = _edge_residual(fixed, active[0], edge, eye)
+                residuals.append(error)
+                jacobians.append(F.pad(jac[:, 7:], (0, 7 * (n - 1))))
+            j = torch.cat(jacobians)
             if self.boundary is None:
-                # Fix only the first frame's Z. All other heights remain observable via edges.
                 j = torch.cat((j[:, :2], j[:, 3:]), 1)
-            step = _solve_graph_increment(j, r)
+            delta = _solve_graph_increment(j, torch.cat(residuals))
             if self.boundary is None:
-                step = torch.cat((step[:2], step.new_zeros(1), step[2:]))
-            previous = _update(previous, step[None, :7])
-            current = _update(current, step[None, 7:])
-        self.boundary = replace(previous.detach(), samples=None), tuple(edge.detach() for edge in edges)
-        # Detach only the state carried to the next optimizer step.
-        self.pending = node.with_z(current.translation[:, 2]).detach()
-        return previous, current
+                delta = torch.cat((delta[:2], delta.new_zeros(1), delta[2:]))
+            active = [_update(node, d[None]) for node, d in zip(active, delta.view(n, 7))]
+        return active
+
+    def track(self, field):
+        """Newest window owns shared frames, exactly as in the streaming export."""
+        return torch.cat([field(node)[:self.step] for node in self.solved[:-1]] + [field(self.solved[-1])])
 
 
-def confidence_nll(conf, delta_xy_m, log_scale, gt_scale_m, rotation_error):
-    """Calibrate one residual per observation."""
-    xy, scale, yaw, gravity = conf.unbind(-1)
-    rot, _ = _rotation_error(rotation_error.detach())
-    yaw_loss = .5 * (yaw * rot[:, 0].square() - yaw.log())
-    gravity_loss = .5 * gravity * rot[:, 1:].square().sum(-1) - gravity.log()
-    xy_loss = .5 * xy * delta_xy_m.detach().square().sum(-1) - xy.log()
-    valid = torch.isfinite(gt_scale_m) & (gt_scale_m > 0)
-    target = torch.where(valid, gt_scale_m, torch.ones_like(gt_scale_m)).log()
-    residual = (log_scale - target).detach()
-    scale_loss = .5 * (scale * residual.square() - scale.log())
-    return (xy_loss + yaw_loss + gravity_loss + torch.where(valid, scale_loss, 0.)).mean()
+def _weighted_l1(error, weight, valid):
+    """R³-style loss on the same residual multipliers used by the solver."""
+    loss = weight * error.abs() - .2 * weight.log()
+    return loss.masked_fill(~valid, 0.).sum() / valid.sum().clamp_min(1)
 
 
-def graph_loss(solved, gt, gt_scale, clip_origin_z):
-    """Supervise the current window after the fixed-lag graph update."""
-    xyz = solved.xyz
+def _anchor_loss(graph, gt, scales, valid):
+    nodes = graph.nodes
+    poses = gt[::graph.step][:len(nodes)]
+    xy = torch.cat([n.translation[:, :2] for n in nodes]) - poses[:, :2, 3]
+    rotation = torch.cat([n.rotations[:1] for n in nodes])
+    rot, _ = _rotation_error(rotation @ poses[:, :3, :3].mT)
+    scale = torch.cat([n.log_scale for n in nodes]) - scales
+    weight = _anchor_weights(torch.cat([n.conf for n in nodes]))
+    error = torch.cat((xy, rot, scale[:, None]), dim=1)
+    mask = torch.ones_like(error, dtype=torch.bool)
+    mask[:, -1] = valid
+    return _weighted_l1(error, weight, mask)
+
+
+def _edge_terms(graph, gt, scales, valid, *, supervise):
+    """Measure raw errors at GT transforms and optionally learn edge weights directly."""
+    if not graph.edges:
+        return {'r3_edge': gt.new_zeros(())} if supervise else {}
+    # Each canonical frame has its own arbitrary orientation and first-camera origin.
+    # Map that camera to GT. One canonical unit is its median GT surface range in metres.
+    targets = []
+    for i, node in enumerate(graph.nodes):
+        pose = gt[i * graph.step]
+        targets.append(replace(node, translation=pose[None, :3, 3],
+                               rotation=pose[None, :3, :3] @ node.orientations[:1].mT,
+                               log_scale=scales[i:i+1]))
+    eye = torch.eye(7, device=gt.device, dtype=gt.dtype)
+    residual = torch.stack([_edge_log(targets[i], targets[i+1], edge, eye)[0][:6]
+                            for i, edge in enumerate(graph.edges)])
+    weight = torch.stack([edge.sqrt_info for edge in graph.edges])
+    # Rotations remain observable even when a GT range is missing.
+    pair_valid = valid[:-1] & valid[1:]
+    mask = pair_valid[:, None].expand_as(weight).clone()
+    mask[:, 3:6] = True
+    result = {'r3_edge': _weighted_l1(residual, weight, mask)} if supervise else {}
+    residual = residual.detach()
+    for name, group in [('translation_canonical', slice(0, 3)), ('rotation_rad', slice(3, 6))]:
+        keep = mask[:, group]
+        count = keep.sum().clamp_min(1)
+        rms = (residual[:, group].square().masked_fill(~keep, 0.).sum() / count).sqrt()
+        sigma = weight[:, group].detach().clamp_min(1e-12).reciprocal()
+        result['edge_' + name + '_rmse'] = rms
+        result['edge_' + name + '_sigma'] = sigma.masked_fill(~keep, 0.).sum() / count
+    return result
+
+
+def _trajectory_loss(graph, gt, scales, valid):
+    """Score every emitted frame once, including displacements across chunk boundaries."""
+    xyz = graph.track(lambda node: node.xyz)
     # Use the graph's vertical gauge throughout the clip, including overlapping frames.
     target = gt[:, :3, 3].clone()
-    target[:, 2] -= clip_origin_z
+    target[:, 2] -= gt[0, 2, 3]
     translation = xyz - target
     step = translation.diff(dim=0)
-    rot = solved.rotations - gt[:, :3, :3]
-    valid_scale = torch.isfinite(gt_scale) & (gt_scale > 0)
-    scale = solved.log_scale - torch.where(valid_scale, gt_scale, 1.).log()
+    rot = graph.track(lambda node: node.rotations) - gt[:, :3, :3]
+    scale = torch.cat([node.log_scale for node in graph.solved]) - scales
 
     def huber(error, beta):
         return F.smooth_l1_loss(error, torch.zeros_like(error), beta=beta)
 
-    scale_loss = torch.where(valid_scale, huber(scale, .05), 0.)
+    scale_loss = F.smooth_l1_loss(scale, torch.zeros_like(scale), beta=.05, reduction="none")
+    scale_loss = (scale_loss * valid).sum() / valid.sum().clamp_min(1)
     return dict(graph_translation=huber(translation, 1.), graph_step=huber(step, .1), graph_rotation=huber(rot, .02),
                 graph_scale=scale_loss,
                 graph_xy_m=translation[:, :2].detach().norm(dim=-1).mean(),
                 graph_z_m=translation[:, 2].detach().abs().mean(), graph_dz_m=step[:, 2].detach().abs().mean())
+
+
+def clip_loss(graph, gt, gt_scale, mode):
+    """Return the Stage 2 objective and its individual metrics."""
+    valid = torch.isfinite(gt_scale) & (gt_scale > 0)
+    scales = torch.where(valid, gt_scale, 1.).log()
+    if mode == 'r3':
+        terms = _edge_terms(graph, gt, scales, valid, supervise=True)
+        terms['r3_anchor'] = _anchor_loss(graph, gt, scales, valid)
+        return .01 * (terms['r3_anchor'] + terms['r3_edge']), terms
+
+    terms = _trajectory_loss(graph, gt, scales, valid)
+    with torch.no_grad():
+        terms.update(_edge_terms(graph, gt, scales, valid, supervise=False))
+    loss = .1 * terms['graph_translation'] + terms['graph_step'] + terms['graph_rotation'] + terms['graph_scale']
+    return loss, terms

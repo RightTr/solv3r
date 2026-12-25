@@ -4,97 +4,25 @@ import math
 import os
 import random
 import time
-from datetime import datetime
 from functools import partial
-from itertools import islice
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, DistributedSampler, Subset
 from tqdm.auto import tqdm
 
-from dataloader import TerraDataset
 from terra3r.loss import Terra3RLoss
 from terra3r.network import Terra3RNetwork
-from terra3r.streaming import WINDOW_SIZE
 from .terra3r_utils import (TrainingStep, build_optimizer, configure_trainable,
                             keep_frozen_eval, load_base, load_training_state, make_args,
-                            move, save_state, window_batch)
-from .streaming import stream_batches, validate_stream
-from .validation import alignment_metrics, geometry_metrics, run_validation, se3_xy_trajectory_error
+                            save_state)
+from .streaming import training_clips, validation_windows, validate_stream
+from .validation import run_validation
 
 
-class WindowSampler(DistributedSampler):
-    """Pass the epoch to persistent workers and skip windows already processed."""
-    skip = 0
-
-    def __iter__(self):
-        for index in islice(super().__iter__(), self.skip, None):
-            yield index, WINDOW_SIZE, self.epoch
-
-
-def training_batches(loader, sampler, start, seed, window):
-    """Pair batches of similar tile counts across ranks, including after resume."""
-    epoch, offset = divmod(start, len(loader))
-    while True:
-        sampler.set_epoch(epoch)
-        rng = random.Random(seed + epoch)
-        # Skip complete groups before image decoding, preserving the group's shuffle sequence.
-        skip = offset - offset % window
-        sampler.skip = skip
-        for _ in range(skip // window):
-            rng.shuffle(list(range(window)))
-        offset -= skip
-        batches = iter(loader)
-        while group := list(islice(batches, window)):
-            if window > 1:
-                group.sort(key=lambda sample: len(sample['tile_slots']))
-                rng.shuffle(group)  # Same permutation on every rank.
-            while group:
-                batch = group.pop()
-                if offset:
-                    offset -= 1
-                else:
-                    yield batch
-        epoch += 1
-
-
-def streaming_stage(args, completed):
-    return completed >= args.noise_steps
-
-
-def make_loaders(args, start, rank, world_size):
-    split = json.loads(Path(args.split).read_text())
-    data = dict(frames=WINDOW_SIZE, image_size=args.image_size, crop_max_side=args.crop_max_side,
-                crop_seed=args.seed, **args.satellite_crop)
-    options = dict(num_workers=args.num_workers, pin_memory=True)
-    if args.num_workers:
-        options.update(prefetch_factor=1, multiprocessing_context='spawn')
-    if streaming_stage(args, start):
-        return stream_batches(args, split['train'], start - args.noise_steps, options), None
-    train = TerraDataset(split['train'], stride=args.stride,
-                         tile_expand_prob=args.tile_expand_prob, **data)
-    sampler = WindowSampler(train, shuffle=True, seed=args.seed)
-    loader = DataLoader(train, sampler=sampler, batch_size=1, collate_fn=window_batch,
-                        persistent_workers=args.num_workers > 0, **options)
-    window = args.tile_balance_window if world_size > 1 else 1
-    windows = training_batches(loader, sampler, start, args.seed, max(1, window))
-    val_loader = None
-    if args.satellite_ablation and len({Path(p).parent.name for p in split['val']}) < 2:
-        raise ValueError('Wrong-satellite validation requires at least two validation scenes')
-    if rank == 0:
-        val = TerraDataset(split['val'], stride=args.val_stride, **data)
-        if args.val_max_windows is not None:
-            count = min(len(val), args.val_max_windows)
-            val = Subset(val, torch.linspace(0, len(val) - 1, steps=count).round().long().tolist())
-        val_loader = DataLoader(val, batch_size=None, **options)
-    return windows, val_loader
-
-
-def module_grad_norm(*modules):
-    norms = [p.grad.detach().float().norm() for m in modules for p in m.parameters() if p.grad is not None]
+def module_grad_norm(module):
+    norms = [p.grad.detach().float().norm() for p in module.parameters() if p.grad is not None]
     return torch.stack(norms).norm() if norms else 0.
 
 
@@ -110,16 +38,10 @@ def peak_memory(device, world_size):
 
 
 @torch.no_grad()
-def training_metrics(pred, losses, sample, args, optimizer, events):
+def training_metrics(losses, optimizer, events):
     times = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
     rates = {group['name']: group['lr'] for group in optimizer.param_groups}
-    if 'stream' in sample:
-        metrics = dict(frames=len(sample['frame_ids']))
-    else:
-        metrics = dict(frames=len(sample['frame_ids']), **geometry_metrics(pred, sample),
-                       **alignment_metrics(pred, sample, args.canonical_options),
-                       **se3_xy_trajectory_error(pred, sample))
-    return {**{k: float(v) for k, v in losses.items()}, **metrics,
+    return {**{k: float(v) for k, v in losses.items()},
             'forward_time_ms': times[0], 'backward_time_ms': times[1], 'optimizer_time_ms': times[2],
             'batch_size_per_gpu': 1,
             'learning_rates': rates, 'lr': optimizer.param_groups[0]['lr']}
@@ -134,17 +56,8 @@ def main():
     torch.cuda.set_device(device)
     dist.init_process_group(backend='nccl')
     rank, world_size = dist.get_rank(), dist.get_world_size()
-    deadline = datetime.fromisoformat(args.stop_at).timestamp() if args.stop_at else None
-    if deadline and world_size != 1:
-        raise ValueError('Wall-clock stop requires single-GPU training')
     random.seed(args.seed + rank)
     torch.manual_seed(args.seed + rank)
-    if rank == 0:
-        output.mkdir(parents=True, exist_ok=True)
-        resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
-                        trainable='frozen_solver_trainable_satellite_and_geometry_heads')
-        (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
-
     def write_log(record):
         with (output / 'train.log').open('a', encoding='utf-8') as handle:
             handle.write(json.dumps(record) + '\n')
@@ -161,68 +74,65 @@ def main():
 
     def schedule(step):
         warmup = min((step + 1) / max(args.warmup, 1), 1.)
-        return args.lr_factor * warmup * .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
+        return warmup * .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     start, best_score = 0, float('inf')
     if args.resume:
         start, best_score = load_training_state(args.resume, model, criterion, optimizer, scheduler, args, rank)
-        if streaming_stage(args, start):
-            for group, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
-                group['lr'] = base_lr * schedule(start)
+        for group, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
+            group['lr'] = base_lr * schedule(start)
         # A new output directory tracks its own best score when the objective changes.
         if Path(args.resume).resolve().parent != output.resolve():
             best_score = float('inf')
 
+    if rank == 0:
+        output.mkdir(parents=True, exist_ok=True)
+        resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
+                        trainable=f'regression_matching_then_{args.stage2}')
+        (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
+
     module = TrainingStep(model, criterion, args)
     train = module
     if world_size > 1:
-        train = DistributedDataParallel(module, device_ids=[device.index], broadcast_buffers=False,
+        # Crop labels are built on CPU. TrainingStep transfers each window after cropping.
+        train = DistributedDataParallel(module, device_ids=None, broadcast_buffers=False,
                                         gradient_as_bucket_view=True, find_unused_parameters=True)
-    streaming = streaming_stage(args, start)
-    windows, val_loader = make_loaders(args, start, rank, world_size)
-    if streaming:
-        if rank == 0 and not (output / 'stream_val' / f'step_{start:06d}.json').exists():
-            model.eval()
-            validate_stream(model, args, start, output, write_log)
-            model.train()
-            keep_frozen_eval(model)
-        dist.barrier()
     progress = tqdm(range(start, args.steps), initial=start, total=args.steps, desc='Terra3R', disable=rank != 0)
     last_time = time.monotonic()
     processed = 0
     for step in progress:
         number = step + 1
-        stopping = deadline is not None and time.time() >= deadline
-        switching = not streaming and streaming_stage(args, number)
-        validate = switching or number % args.validate_every == 0 or number == args.steps or stopping
+        streaming = step >= args.noise_steps
+        if step == start or step == args.noise_steps:
+            clips = training_clips(args, step)
+        if step == args.noise_steps:
+            best_score = float('inf')
+        validate = number % args.validate_every == 0 or number in (args.noise_steps, args.steps)
         log_step = number % args.log_every == 0 or validate
         measure = rank == 0 and log_step
         if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
             torch.cuda.reset_peak_memory_stats(device)
         optimizer.zero_grad(set_to_none=True)
         data_start = time.monotonic()
-        sample = next(windows)
+        sample = next(clips)
         data_ms = (time.monotonic() - data_start) * 1000
-        sample = move(sample, device)
         if measure:
             events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
             events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            pred, losses = train(sample)
-        processed += 1
+            losses = train(sample)
+        processed += module.rollout_info.get('graph_windows', 1)
         if measure:
             events[1].record()
         losses['total'].backward()
         if measure:
             events[2].record()
-            module.rollout_info.update(gravity_grad_norm=float(module_grad_norm(model.gravity_head)),
-                                       scale_grad_norm=float(module_grad_norm(model.scale_head)))
             if streaming:
-                module.rollout_info['history_grad_norm'] = float(module_grad_norm(model.satellite_encoder.history_proj))
-            module.rollout_info['conf_grad_norm'] = float(module_grad_norm(model.confidence))
-            cross_norm = module_grad_norm(model.refiner.uav_cross, model.refiner.satellite_cross)
-            height_norm = module_grad_norm(model.satellite_height_head)
+                edge = float(module_grad_norm(model.confidence.edge))
+                absolute = float(module_grad_norm(model.confidence.absolute))
+                module.rollout_info.update(edge_grad_norm=edge, absolute_grad_norm=absolute,
+                                           conf_grad_norm=math.hypot(edge, absolute))
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -236,23 +146,16 @@ def main():
             now = time.monotonic()
             speed = processed * world_size / (now - last_time)
             last_time, processed = now, 0
-            metrics = training_metrics(pred, losses, sample, args, optimizer, events)
-            write_log(dict(split='train', step=number, stage='stream_sim3' if streaming else 'noisy_prior',
+            metrics = training_metrics(losses, optimizer, events)
+            write_log(dict(split='train', step=number, stage=f'stage2_{args.stage2}' if streaming else 'stage1_regression_matching',
                            windows_per_second=speed, data_time_ms=data_ms,
                            solver_calls=args.solver_calls, grad_norm=float(grad_norm),
-                           cross_grad_norm=float(cross_norm), sat_height_grad_norm=float(height_norm),
                            **metrics, **module.rollout_info, **peaks))
             progress.set_postfix(loss=f"{metrics['total']:.4f}", windows_s=f"{speed:.2f}")
-        del pred, losses, sample
+        del losses, sample
         if not validate:
             continue
 
-        if switching:
-            # The completed noise checkpoint starts the stream sampler at clip zero.
-            streaming = True
-            best_score = float('inf')
-            del windows, val_loader
-            windows, val_loader = make_loaders(args, number, rank, world_size)
         optimizer.zero_grad(set_to_none=True)
         rank_rng = [None] * world_size
         dist.all_gather_object(rank_rng, dict(torch=torch.get_rng_state(), python=random.getstate(),
@@ -261,20 +164,20 @@ def main():
             save = partial(save_state, output, model, criterion, optimizer, scheduler, number, args, rank_rng)
             save(best_score=best_score)
             model.eval()
-            criterion.eval()
             if streaming:
                 score = validate_stream(model, args, number, output, write_log)
             else:
-                score = run_validation(model, criterion, val_loader, args, number, output, write_log)
-            criterion.train()
+                score = run_validation(model, criterion, validation_windows(args), args, number, output, write_log)
             model.train()
             keep_frozen_eval(model)
             if score is not None and math.isfinite(score) and score < best_score:
                 best_score = score
                 save(best_score=score, best=True)
+            if number == args.noise_steps:
+                boundary = output / f'stage1_step_{number:06d}.pt'
+                boundary.unlink(missing_ok=True)
+                boundary.hardlink_to(output / 'latest.pt')
         dist.barrier()
-        if stopping or (deadline is not None and time.time() >= deadline):
-            break
         last_time = time.monotonic()
     dist.destroy_process_group()
 

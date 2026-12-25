@@ -16,7 +16,7 @@ from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
 
-def sliding(model, sample, manager, prior, dataset, index, name, options, calls, tile_history=True):
+def sliding(model, sample, manager, prior, dataset, index, name, options, calls, tile_history=True, graph_windows=5):
     """Project every window into the first crop's pixels. Newer overlap predictions win."""
     first = sample['satellite_crop']
 
@@ -32,25 +32,28 @@ def sliding(model, sample, manager, prior, dataset, index, name, options, calls,
         return predict(model, window, steps, overlap=runner.overlap)
 
     runner = Terra3rStreaming(model, manager, prior, initial_crop=first, calls=calls,
-                              canonical_options=options, infer=infer, tile_history=tile_history)
+                              canonical_options=options, infer=infer, tile_history=tile_history, graph_windows=graph_windows)
     cameras = torch.full_like(sample['satellite_camera_pixels'], float('nan'), dtype=torch.float64)
     points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
-    previous_points = None
+    clouds = []
     for ids in chunk_indices(len(cameras), runner.step):
         frames = slice(ids[0], ids[-1] + 1)
         result = runner.process(sample['rgb'][frames], sample['frame_ids'][frames].tolist(),
                                 features=sample['uav_features'][frames])
         records.append(result['record'])
-        if result['previous'] is not None:
-            start = ids[0] - runner.step
-            node = result['previous']
-            cameras[start:ids[0]] = first.global_to_pixels(node.xyz[:runner.step, :2]).to(cameras)
-            points[start:ids[0]] = first.global_to_pixels(node.transform(previous_points)[..., :2]).to(points)
+        clouds.append(result['canonical']['points'][:runner.step].clone())
+        if len(clouds) > runner.graph.windows:
+            clouds.pop(0)
+        start = ids[0] - (len(clouds) - 1) * runner.step
+        for node, cloud in zip(runner.graph.solved[:-1], clouds[:-1]):
+            part = slice(start, start + runner.step)
+            cameras[part] = first.global_to_pixels(node.xyz[:runner.step, :2]).to(cameras)
+            points[part] = first.global_to_pixels(node.transform(cloud)[..., :2]).to(points)
+            start += runner.step
         node = result['current']
         cameras[frames] = first.global_to_pixels(node.xyz[:, :2]).to(cameras)
         points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])[..., :2]).to(points)
-        previous_points = result['canonical']['points'][:runner.step]
     return cameras, points, records
 
 
@@ -109,7 +112,7 @@ def render(model, dataset, index, config, args, out):
     results = {}
     for name, data in variants.items():
         cameras, points, records = sliding(model, {**sample, **data}, manager, prior, dataset, index,
-                                           name, options, calls, not args.no_tile_history)
+                                           name, options, calls, not args.no_tile_history, config.get('stream_windows', 5))
         results[name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()

@@ -23,7 +23,7 @@ def matching_labels(targets, patch_size):
     variance = (values.square().sum(1) / count - mean.square()).clamp_min(0)
     eligible = (mask.sum(1) >= .5 * patch_size ** 2) & (variance.sqrt() <= .25 * mean)
     # Even-sized patches are centred between four pixels (6.5 for p=14).
-    # Bilinear sampling uses exactly those centres, matching output keypoints.
+    # Bilinear sampling uses the same patch centres.
     grid = (depth.shape[-2] // patch_size, depth.shape[-1] // patch_size)
     uv = F.interpolate(torch.where(valid[..., None], uv, 0.).movedim(-1, 1),
                        size=grid, mode='bilinear', align_corners=False).flatten(2).transpose(1, 2)

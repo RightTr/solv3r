@@ -26,14 +26,11 @@ def rotate_xy(xy, yaw, inverse=False):
 
 class SatelliteAlignmentHead(nn.Module):
     """Read translation and rotation residuals in the prior heading frame."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size, key_rope=True):
+    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
         super().__init__()
         self.patch_size = patch_size
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
-        if key_rope:
-            self.final_frame.attn.rope.sparse = True
-        else:
-            self.final_frame.attn.rope = None
+        self.final_frame.attn.rope.sparse = True
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.relative_xy_proj = nn.Linear(2, embed_dim, bias=False)
         nn.init.zeros_(self.relative_xy_proj.weight)
