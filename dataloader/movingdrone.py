@@ -10,7 +10,15 @@ import rasterio
 import torch
 from scipy.spatial.transform import Rotation
 
+from terra3r.network.cameras import pixel_grid
 from .base import BaseSequenceDataset
+
+
+def _depth_png(path, size):
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise FileNotFoundError(path)
+    return cv2.resize(raw, size[::-1], interpolation=cv2.INTER_NEAREST_EXACT).astype(np.float32)
 
 
 class MovingDroneDataset(BaseSequenceDataset):
@@ -32,36 +40,30 @@ class MovingDroneDataset(BaseSequenceDataset):
     def load_poses(self, sequence):
         cache = self.scene_cache.setdefault(sequence, {})
         if "poses" not in cache:
-            with (sequence / "poses.csv").open(newline="") as file:
-                rows = list(csv.DictReader(file))
             poses = {}
-            for row in rows:
-                # Preserve centimetre motion before subtracting global origins.
-                pose = np.eye(4, dtype=np.float64)
-                pose[:3, :3] = Rotation.from_quat(
-                    [float(row[k]) for k in ("qx", "qy", "qz", "qw")]
-                ).as_matrix()
-                pose[:3, 3] = [float(row[k]) for k in ("x", "y", "z")]
-                quaternion = np.array([float(row[k]) for k in ("qw", "qx", "qy", "qz")], np.float32)
-                poses[int(row["frame_id"])] = (pose, quaternion)
+            with (sequence / "poses.csv").open(newline="") as file:
+                for row in csv.DictReader(file):
+                    # Preserve centimetre motion before subtracting global origins.
+                    pose = np.eye(4, dtype=np.float64)
+                    quat = np.array([row[k] for k in ("qx", "qy", "qz", "qw")], np.float64)
+                    pose[:3, :3] = Rotation.from_quat(quat).as_matrix()
+                    pose[:3, 3] = [row[k] for k in "xyz"]
+                    poses[int(row["frame_id"])] = pose, np.roll(quat, 1).astype(np.float32)
             cache["poses"] = poses
         return cache["poses"]
 
     def load_depths(self, sequence, frame_id):
         path = sequence / "depth" / f"depth_{frame_id:04d}.png"
-        raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-        if raw is None:
-            raise FileNotFoundError(f"Depth requested but frame is missing: {path}")
-        raw = raw.astype(np.float32)
+        # Nearest-neighbour sampling commutes with per-pixel depth conversion.
+        try:
+            raw = _depth_png(path, self.image_size)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Depth requested but frame is missing: {path}") from None
         sidecar = json.loads(path.with_suffix(".json").read_text())
         d_min = float(sidecar.get("depth_min_m", 0.0))
         ray = d_min + raw * ((float(sidecar["depth_max_m"]) - d_min) / 65535.0)
         mask = (raw > 0) & np.isfinite(ray)
         ray[~mask] = 0
-        out_h, out_w = self.image_size
-        ray = cv2.resize(ray, (out_w, out_h), interpolation=cv2.INTER_NEAREST_EXACT)
-        mask = cv2.resize(mask.astype(np.uint8), (out_w, out_h),
-                          interpolation=cv2.INTER_NEAREST_EXACT).astype(bool)
         return torch.from_numpy(ray), torch.from_numpy(mask)
 
     def load_images(self, sequence, frame_ids):
@@ -98,56 +100,31 @@ class MovingDroneDataset(BaseSequenceDataset):
         if self.output == "rgb":
             return {}
         poses = self.load_poses(sequence)
-        pose_mats = torch.from_numpy(np.stack([poses[i][0] for i in frame_ids]))
+        matrices, quaternions = zip(*(poses[i] for i in frame_ids))
+        pose_mats = torch.from_numpy(np.stack(matrices))
+        if self.output != "training":
+            values = dict(pose_c2w=pose_mats, position_xyz=pose_mats[:, :3, 3],
+                          quaternion_wxyz=torch.from_numpy(np.stack(quaternions)))
+            if self.output == "pose":
+                return {k: v[0] for k, v in values.items()} if self.mode == "frame" else values
+
+        relative_poses = (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float()
+        K = self.scaled_intrinsics(sequence)
+        intrinsics = K.expand(len(frame_ids), -1, -1).clone()
         if self.output == "training":
-            K = self.scaled_intrinsics(sequence)
             directory = sequence / 'depth'
             cache = self.scene_cache[sequence]
             if 'depth_scale' not in cache:
                 cache['depth_scale'] = float(json.loads((directory / 'metadata.json').read_text())['scale_m_per_unit'])
-            depths = []
-            for frame_id in frame_ids:
-                path = directory / f'depth_{frame_id:06d}.png'
-                raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-                if raw is None:
-                    raise FileNotFoundError(path)
-                resized = cv2.resize(raw, self.image_size[::-1], interpolation=cv2.INTER_NEAREST_EXACT)
-                depths.append(torch.from_numpy(resized.astype(np.float32)))
-            depths = torch.stack(depths) * cache['depth_scale']
-            dop = self.load_dop(sequence)
-            return {
-                "poses": (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float(),
-                "absolute_poses": pose_mats,
-                "depth": depths,
-                "K": K.expand(len(frame_ids), -1, -1).clone(),
-                "satellite_dop_path": dop["dop_path"],
-                "satellite_dop_year": dop["dop_year"],
-                "satellite_dop_bounds": dop["dop_bounds"],
-                "satellite_dop_size_hw": dop["dop_size_hw"],
-            }
-
-        values = {
-            "pose_c2w": pose_mats,
-            "position_xyz": pose_mats[:, :3, 3],
-            "quaternion_wxyz": torch.from_numpy(np.stack([poses[i][1] for i in frame_ids])),
-        }
-        if self.output == "pose":
-            if self.mode == "frame":
-                values = {key: value[0] for key, value in values.items()}
-            return values
+            depths = np.stack([_depth_png(directory / f'depth_{i:06d}.png', self.image_size) for i in frame_ids])
+            return dict(poses=relative_poses, absolute_poses=pose_mats, depth=torch.from_numpy(depths) * cache['depth_scale'],
+                        K=intrinsics, **{f'satellite_{k}': v for k, v in self.load_dop(sequence).items()})
 
         ray_depths, masks = zip(*(self.load_depths(sequence, frame_id) for frame_id in frame_ids))
         ray_depths, masks = torch.stack(ray_depths), torch.stack(masks)
-        K = self.scaled_intrinsics(sequence)
-
-        h, w = self.image_size
-        yy, xx = torch.meshgrid(torch.arange(h, dtype=torch.float32),
-                                torch.arange(w, dtype=torch.float32), indexing="ij")
-        pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
-        rays = pixels @ torch.linalg.inv(K).T
+        rays = pixel_grid(ray_depths) @ torch.linalg.inv(K).T
         z_depths = (ray_depths / rays.norm(dim=-1)).masked_fill(~masks, 0.)
         local_points = z_depths[..., None] * rays
-        relative_poses = (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float()
         global_points = (torch.einsum('nij,nhwj->nhwi', relative_poses[:, :3, :3], local_points)
                          + relative_poses[:, None, None, :3, 3])
         norm_factor = torch.linalg.vector_norm(global_points[masks], dim=-1).mean()
@@ -163,42 +140,23 @@ class MovingDroneDataset(BaseSequenceDataset):
         sx, sy = dop_w / (xmax - xmin), dop_h / (ymax - ymin)
         world_to_dop = torch.tensor([[sx, 0, -xmin * sx - .5],
                                      [0, -sy, ymax * sy - .5], [0, 0, 1]], dtype=torch.float64)
-        values.update(
-            depth_ray_m=ray_depths,
-            depth_z_m=z_depths,
-            K=K.expand(len(frame_ids), -1, -1).clone(),
-            valid_mask=masks,
-            local_points=local_points,
-            global_points=global_points,
-            poses=relative_poses,
-            gt_norm_factor=norm_factor,
-            dop_size_hw=dop["dop_size_hw"],
-            world_to_dop=world_to_dop,
-        )
+        values.update(depth_ray_m=ray_depths, depth_z_m=z_depths, K=intrinsics, valid_mask=masks,
+                      local_points=local_points, global_points=global_points, poses=relative_poses)
         if self.mode == "frame":
-            values = {
-                key: value if key in ("gt_norm_factor", "dop_size_hw", "world_to_dop") else value[0]
-                for key, value in values.items()
-            }
-        return values
+            values = {key: value[0] for key, value in values.items()}
+        return dict(values, gt_norm_factor=norm_factor, dop_size_hw=dop["dop_size_hw"], world_to_dop=world_to_dop)
 
     def load_dop(self, sequence):
         cache = self.scene_cache.setdefault(sequence, {})
         if "dop" not in cache:
-            meta = json.loads((sequence / "meta.json").read_text())
-            dops = meta["dops"]
-            dop_key = (f"dop_{self.dop_year}" if self.dop_year is not None
-                       else sorted(dops)[-1])
+            dops = json.loads((sequence / "meta.json").read_text())["dops"]
+            dop_key = f"dop_{self.dop_year}" if self.dop_year is not None else max(dops)
             dop = dops[dop_key]
             path = sequence / dop["file"]
             with rasterio.open(path) as image:
                 size = torch.tensor([image.height, image.width], dtype=torch.long)
-            cache["dop"] = {
-                "dop_path": str(path),
-                "dop_year": dop_key.removeprefix("dop_"),
-                "dop_bounds": torch.tensor(dop["bounds"], dtype=torch.float64),
-                "dop_size_hw": size,
-            }
+            cache["dop"] = dict(dop_path=str(path), dop_year=dop_key.removeprefix("dop_"),
+                                dop_bounds=torch.tensor(dop["bounds"], dtype=torch.float64), dop_size_hw=size)
         return cache["dop"]
 
     def load_intrinsics(self, sequence):

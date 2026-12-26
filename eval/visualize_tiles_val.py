@@ -11,10 +11,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from dataloader import TerraDataset
 from eval.plot_utils import plot_map, plt, save_figure, track_limits, vivid_rgb
-from eval.streaming import load_inference_model
-from terra3r.streaming import WINDOW_SIZE
+from eval.streaming import load_validation
 from train.terra3r_utils import move, predict
 from train.validation import alignment_projection, projected_metrics
 
@@ -45,7 +43,6 @@ def plot_tiles(sample, geo, canonical, pred_cameras, pred_pixels, gt_point_pixel
     from terra3r.network.sah import satellite_axes
     phi = geo['phi'].float()
     gsd = sample['satellite_gsd'].float()
-    device = sample['rgb'].device
     gt_cameras = sample['satellite_camera_pixels'].float()
     camera_mask = torch.isfinite(gt_cameras).all(-1)
     point_ids, colors = point_colours(sample['rgb'].float(), point_mask, max_points,
@@ -79,39 +76,29 @@ def plot_tiles(sample, geo, canonical, pred_cameras, pred_pixels, gt_point_pixel
     save_figure(fig, out_dir / 'trajectory_pointcloud_on_dop.png', dpi=180)
 
     # Export the metric-scale 3D cloud in the same SAH/DOP coordinate system.
-    up = satellite_axes(phi)[1].expand(len(gt_cameras), -1)
-    scale = phi[5].exp()
-    vertical = up * scale * gsd
-    all_ids, all_colors = point_colours(sample['rgb'].float(), point_mask, max_points * 8,
-                                        seed=1701 + int(sample['frame_ids'][0]))
-    canon_flat = canonical['points'].reshape(-1, 3)[all_ids].float()
-    px_flat = pred_pixels.reshape(-1, 2)[all_ids].float()
-    def world(pixels):
-        return sample['satellite_crop'].pixels_to_global(pixels.cpu()).to(device)
-    xy_m = world(px_flat)
-    frames = all_ids // (point_mask.shape[1] * point_mask.shape[2])
-    z_m = (canon_flat * vertical[frames]).sum(-1)
-    xyz_pred = torch.cat((xy_m, z_m[:, None]), -1).cpu().numpy()
-    rgb_pred = (vivid_rgb(all_colors.cpu().numpy()) * 255).astype(np.uint8)
-    gt_xy_m = world(gt_point_pixels.reshape(-1, 2)[all_ids].float())
-    gt_height = sample['satellite_point_height_px'].reshape(-1)[all_ids].float() * gsd
-    xyz_gt = torch.cat((gt_xy_m, gt_height[:, None]), -1).cpu().numpy()
-    pred_cam_xy = world(pred_cameras.float())
-    gt_cam_xy = world(gt_cameras.float())
-    cams_pred = np.tile(np.eye(4, dtype=np.float32), (len(pred_cam_xy), 1, 1))
-    cams_gt = cams_pred.copy()
-    cams_pred[:, :2, 3] = pred_cam_xy.cpu().numpy()
-    cams_gt[:, :2, 3] = gt_cam_xy.cpu().numpy()
-    cams_pred[:, 2, 3] = (canonical['cameras'] * vertical).sum(-1).cpu().numpy()
-    absolute = sample['absolute_poses'].float()
-    cams_gt[:, 2, 3] = (absolute[:, 2, 3] - absolute[0, 2, 3]).cpu().numpy()
-    write_ply(out_dir / 'predicted_coloured_cloud.ply', xyz_pred, rgb_pred)
-    write_ply(out_dir / 'gt_coloured_cloud.ply', xyz_gt, rgb_pred)
-    write_html(out_dir / 'predicted_cloud_and_cameras.html', xyz_pred, rgb_pred, cams_pred,
-               max_points=300000, title=f"{sample['sequence']} Terra3R step {step}")
-    write_html(out_dir / 'gt_cloud_and_cameras.html', xyz_gt, rgb_pred, cams_gt,
-               max_points=300000, title=f"{sample['sequence']} GT")
+    vertical = satellite_axes(phi)[1] * phi[5].exp() * gsd
+    ids, colors = point_colours(sample['rgb'].float(), point_mask, max_points * 8,
+                                seed=1701 + int(sample['frame_ids'][0]))
+    rgb = (vivid_rgb(colors.cpu().numpy()) * 255).astype(np.uint8)
 
+    def world(pixels, height):
+        xy = sample['satellite_crop'].pixels_to_global(pixels.float().cpu())
+        return torch.cat((xy, height.cpu()[:, None]), -1).numpy()
+
+    def export(name, pixels, heights, cameras, altitude, title):
+        xyz = world(pixels.reshape(-1, 2)[ids], heights)
+        poses = np.tile(np.eye(4, dtype=np.float32), (len(cameras), 1, 1))
+        poses[:, :3, 3] = world(cameras, altitude)
+        write_ply(out_dir / f'{name}_coloured_cloud.ply', xyz, rgb)
+        write_html(out_dir / f'{name}_cloud_and_cameras.html', xyz, rgb, poses,
+                   max_points=300000, title=f"{sample['sequence']} {title}")
+
+    z = (canonical['points'].reshape(-1, 3)[ids].float() * vertical).sum(-1)
+    export('predicted', pred_pixels, z, pred_cameras, (canonical['cameras'] * vertical).sum(-1),
+           f'Terra3R step {step}')
+    altitude = sample['absolute_poses'][:, 2, 3].float()
+    export('gt', gt_point_pixels, sample['satellite_point_height_px'].reshape(-1)[ids].float() * gsd,
+           gt_cameras, altitude - altitude[0], 'GT')
 
 
 @torch.inference_mode()
@@ -149,20 +136,7 @@ def main():
     ap.add_argument('--indices', type=int, nargs='+', default=[310, 869, 1489, 1676, 1986])
     args = ap.parse_args()
     exp = Path(args.experiment)
-    resolved = json.loads((exp / 'resolved_config.json').read_text())
-    train_args = resolved['args']
-    split_file = Path(args.split or train_args['split'])
-    split = json.loads(split_file.read_text())
-    dataset = TerraDataset(split['val'], frames=WINDOW_SIZE, stride=train_args['val_stride'],
-                           image_size=tuple(train_args['image_size']), crop_max_side=train_args['crop_max_side'],
-                           crop_seed=train_args['seed'],
-                           **train_args['satellite_crop'])
-    checkpoint_path = Path(args.checkpoint or (exp / 'latest.pt'))
-    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False, mmap=True)
-    model = load_inference_model(checkpoint['model'], resolved.get('model', {}))
-    step = int(checkpoint.get('step', 0))
-    del checkpoint
-    model.to(args.device).eval()
+    model, dataset, resolved, step = load_validation(args)
     out_root = Path(args.out or (exp / f'visual_val_step{step}'))
     rows = []
     for index in args.indices:

@@ -33,6 +33,23 @@ def load_inference_model(weights, config):
     return model
 
 
+def load_validation(args, split_root=Path('.')):
+    """Load the experiment, validation windows and checkpoint for rendering."""
+    from dataloader import TerraDataset
+
+    exp = Path(args.experiment)
+    resolved = json.loads((exp / 'resolved_config.json').read_text())
+    cfg = resolved['args']
+    split = split_root / (getattr(args, 'split', None) or cfg['split'])
+    paths = json.loads(split.read_text())['val']
+    dataset = TerraDataset(paths, frames=getattr(args, 'frames', WINDOW_SIZE), stride=cfg['val_stride'],
+                           image_size=tuple(cfg['image_size']), crop_max_side=cfg['crop_max_side'],
+                           crop_seed=cfg['seed'], **cfg.get('satellite_crop', resolved.get('satellite_crop', {})))
+    state = torch.load(args.checkpoint or exp / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
+    model = load_inference_model(state['model'], resolved.get('model', {}))
+    return model.to(args.device).eval(), dataset, resolved, int(state.get('step', 0))
+
+
 def tile_cache_directory(root, manager, dop, checkpoint):
     """Namespace frozen features by DOP, encoder checkpoint and sampling grid."""
     if root is None:
@@ -114,19 +131,19 @@ class Terra3rStreaming:
         self.overlap_ids = frame_ids[-k:]
         self.windows += 1
         state = output['geo_state']
+        def pose_fields(p):
+            return dict(xy=p.xy.tolist(), heading_rad=p.heading, agl_m=p.agl, roll_rad=p.roll, pitch_rad=p.pitch)
+
         record = {'window': self.windows - 1, 'overlap': k, 'frame_ids': frame_ids, 'calls': self.calls,
                   'warm_start_ids': frame_ids[:k] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
-                  'prior': {'xy': prior.xy.tolist(), 'heading_rad': prior.heading, 'agl_m': prior.agl,
-                            'roll_rad': prior.roll, 'pitch_rad': prior.pitch},
+                  'prior': pose_fields(prior),
                   'crop_id': candidate.crop_id, 'crop_hw': list(candidate.hw),
                   'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
                   'alignment_init': sample['alignment_init'].cpu().tolist(),
                   'phi': state['phi'].tolist(), 'camera_xy_m': xy.tolist(),
                   'overlap_error_m': errors,
-                  'next_prior': {'frame_id': frame_ids[WINDOW_STEP], 'xy': next_prior.xy.tolist(),
-                                 'heading_rad': next_prior.heading, 'agl_m': next_prior.agl,
-                                 'roll_rad': next_prior.roll, 'pitch_rad': next_prior.pitch}}
+                  'next_prior': dict(frame_id=frame_ids[WINDOW_STEP], **pose_fields(next_prior))}
         rotations = self.graph.track(lambda node: node.rotations)
         scales = self.graph.track(lambda node: node.log_scale.expand(len(node.centers)))
         record.update(graph_edge_source=self.graph.edge_source,

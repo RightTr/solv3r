@@ -6,6 +6,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from terra3r.network.cameras import pixel_grid
 from .movingdrone import MovingDroneDataset
 from terra3r.satellite import SatelliteCropManager
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample, roll_pitch_from_up
@@ -19,10 +20,7 @@ def target_points(targets):
             valid = valid & targets['point_mask'].bool()
         return points, valid
     depth, intr, pose = targets['depth'].double(), targets['K'].double(), targets['absolute_poses'].double()
-    _, h, w = depth.shape
-    yy, xx = torch.meshgrid(torch.arange(h, device=depth.device, dtype=torch.float64),
-                            torch.arange(w, device=depth.device, dtype=torch.float64), indexing='ij')
-    pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
+    pixels = pixel_grid(depth)
     rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(intr), pixels)
     valid = torch.isfinite(depth) & (depth > 0)
     if 'depth_mask' in targets:

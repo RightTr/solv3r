@@ -124,6 +124,18 @@ def _views(K, HW, labels, first):
 
 
 # ---------------------------------------------------------------------- solve: snapshots
+def _point_sizes(foot):
+    lf = np.log(np.maximum(foot, 1e-6))
+    low, high = np.quantile(lf, [.01, .99])
+    size = np.clip(np.round((lf - low) / max(high - low, 1e-6) * 255), 0, 255).astype(np.uint8)
+    return size, dict(f0=round(float(low), 5), f1=round(float(high), 5))
+
+
+def _write_attributes(raw, rgb, ids, size, cameras, confidence):
+    for array in (rgb.astype(np.uint8), ids.astype(np.uint16), size, *cameras, confidence):
+        raw.write(array.tobytes())
+
+
 def pack_solve(path, P, vid, rgb, foot, conf, c2w, calls, first, K, HW, thumbs, labels, motion=None, n_pts=600000,
                boost=1.0, title="", frame=None, seed=0, far=2.5):
     """P (S, N, 3) world points of the candidate pixels at every snapshot; vid (N,) their view; rgb (N, 3) uint8;
@@ -177,19 +189,9 @@ def pack_solve(path, P, vid, rgb, foot, conf, c2w, calls, first, K, HW, thumbs, 
             out[:len(q_prev)] = q[:len(q_prev)] - q_prev
         _planes(out, raw)
         q_prev = q
-    lf = np.log(np.maximum(foot[pts], 1e-6))
-    f0, f1 = np.quantile(lf, 0.01), np.quantile(lf, 0.99)
-    size = np.clip(np.round((lf - f0) / max(f1 - f0, 1e-6) * 255), 0, 255).astype(np.uint8)
-    cams = np.zeros((S, V, 12), np.float32)
-    for k in range(S):
-        for v in range(V):
-            cams[k, vrank[v], :9] = Rc[k, v].reshape(-1)
-            cams[k, vrank[v], 9:] = tc[k, v]
-    raw.write(rgb[pts].astype(np.uint8).tobytes())
-    raw.write(vrank[vid[pts]].astype(np.uint16).tobytes())
-    raw.write(size.tobytes())
-    raw.write(cams.tobytes())
-    raw.write(cq.tobytes())                           # 255 = the most confident shown point of the scene
+    size, size_meta = _point_sizes(foot[pts])
+    cams = np.concatenate((Rc.reshape(S, V, 9), tc), -1)[:, order_v].astype(np.float32)
+    _write_attributes(raw, rgb[pts], vrank[vid[pts]], size, (cams,), cq)
     jpg, tmeta = _atlas(thumbs[order_v])
     if motion is None:
         E = [[None] * V for _ in range(S)]
@@ -199,7 +201,7 @@ def pack_solve(path, P, vid, rgb, foot, conf, c2w, calls, first, K, HW, thumbs, 
     meta = dict(kind="solve", title=title, calls=[int(c) for c in calls], nPts=int(nP), nViews=int(V), prefix=prefix,
                 dens=round(float(np.sqrt(cnt.sum() / max(nP, 1))), 4),
                 quant=dict(lo=[round(float(x), 6) for x in lo], hi=[round(float(x), 6) for x in hi]),
-                size=dict(f0=round(float(f0), 5), f1=round(float(f1), 5)), views=views, err=E,
+                size=size_meta, views=views, err=E,
                 aspect=round(HW[1] / HW[0], 5), thumbs=tmeta, anchor=int(vrank[0]), aerial=aerial,
                 camera=dict(yaw=0, elev=55 if aerial else 20, dist=view_dist), order=[int(v) for v in order_v], confq=1,
                 frame=dict(center=[float(x) for x in center], radius=radius, R=R.tolist()), view_keep=round(view_keep, 4))
@@ -220,10 +222,9 @@ def pack_stream(path, Pn, Pl, fid, rgb, foot, Cn, Cl, K, HW, thumbs, window=6, t
     conf = np.ones(len(fid)) if conf is None else conf
     Pn, Pl, fid, rgb, foot, conf = Pn[near], Pl[near], fid[near], rgb[near], foot[near], conf[near]
     lo, hi = _quant(np.concatenate([Pn, Pl]))
-    view_dist = _view_dist(Pl[_conf_rank(conf, np.zeros(len(fid), int)) >= 128], 4.6 if aerial else 5.0)
-    lf = np.log(np.maximum(foot / radius, 1e-6))
-    f0, f1 = np.quantile(lf, 0.01), np.quantile(lf, 0.99)
-    size = np.clip(np.round((lf - f0) / max(f1 - f0, 1e-6) * 255), 0, 255).astype(np.uint8)
+    cq = _conf_rank(conf, np.zeros(len(fid), int))
+    view_dist = _view_dist(Pl[cq >= 128], 4.6 if aerial else 5.0)
+    size, size_meta = _point_sizes(foot / radius)
 
     def cams(C):
         out = np.zeros((F, 12), np.float32)
@@ -234,18 +235,13 @@ def pack_stream(path, Pn, Pl, fid, rgb, foot, Cn, Cl, K, HW, thumbs, window=6, t
     raw = io.BytesIO()
     for X in (Pn, Pl):
         _planes(_q(X, lo, hi), raw)
-    raw.write(rgb.astype(np.uint8).tobytes())
-    raw.write(fid.astype(np.uint16).tobytes())
-    raw.write(size.tobytes())
-    raw.write(cams(Cn).tobytes())
-    raw.write(cams(Cl).tobytes())
-    raw.write(_conf_rank(conf, np.zeros(len(fid), int)).tobytes())
+    _write_attributes(raw, rgb, fid, size, (cams(Cn), cams(Cl)), cq)
     jpg, tmeta = _atlas(thumbs, tw=80, quality=82)
     labels = labels or [f"frame {f + 1}" for f in range(F)]
     views = _views(K, HW, labels, np.zeros(F, int))
     meta = dict(kind="stream", title=title, nPts=int(len(fid)), nViews=int(F), window=window, anchor=0, dens=round(float(dens), 4),
                 quant=dict(lo=[round(float(x), 6) for x in lo], hi=[round(float(x), 6) for x in hi]),
-                size=dict(f0=round(float(f0), 5), f1=round(float(f1), 5)), views=views,
+                size=size_meta, views=views,
                 err=[[None] * F, [None] * F], aspect=round(HW[1] / HW[0], 5), thumbs=tmeta, aerial=aerial,
                 camera=dict(yaw=35, elev=55 if aerial else 32, dist=view_dist), frustum=0.05, confq=1,
                 frame=dict(center=[float(x) for x in center], radius=radius, R=R.tolist()))

@@ -20,20 +20,8 @@ from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
 from ..pose_graph import PoseConfidence
 
-_RESNET_MEAN = [0.485, 0.456, 0.406]
-_RESNET_STD = [0.229, 0.224, 0.225]
-
-
 class Terra3RNetwork(nn.Module):
-    """UAV views use camera, register and patch tokens; the satellite uses one view token and patches.
-
-    encoder      DINOv2 ViT-B/14 image features (frozen, from DVLT)
-    block        the UAV Solv3R block
-    refiner      recurrent satellite/UAV cross-adapters after each solver call
-    ray_head     dense rays (direction, origin) per pixel     \
-    depth_head   dense depth and its confidence per pixel      } output heads (from DVLT)
-    camera_head  pose encoding from the camera token          /
-    """
+    """Joint UAV and satellite solver with dense geometry and a shared map alignment."""
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, tile_size=252):
@@ -55,8 +43,6 @@ class Terra3RNetwork(nn.Module):
         self.ray_head = DecoderHead(out_dim=6, head_type="linear", **head_kw)
         self.depth_head = DecoderHead(out_dim=2, head_type="conv", **head_kw)
         self.camera_head = CameraHead(head_dim, head_dim, pose_dim=9)
-        self.register_buffer("_mean", torch.FloatTensor(_RESNET_MEAN).view(1, 3, 1, 1), persistent=False)
-        self.register_buffer("_std", torch.FloatTensor(_RESNET_STD).view(1, 3, 1, 1), persistent=False)
         for module in (self.encoder, self.camera_token, self.register_token,
                        self.ray_head, self.depth_head, self.camera_head):
             module.requires_grad_(False)
@@ -76,7 +62,7 @@ class Terra3RNetwork(nn.Module):
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
-        return self.encoder((images - self._mean) / self._std)
+        return self.encoder.encode_rgb(images)
 
     def view_tokens(self, S):
         """Camera and register tokens (S, 5, C); view 0 is the reference."""
@@ -87,8 +73,7 @@ class Terra3RNetwork(nn.Module):
     def rope_positions(self, S, H, W, device):
         """(S, P, 2) patch-grid positions (from 1); the camera and register tokens sit at 0."""
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
-        special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
-        return torch.cat([special, pos], dim=1)
+        return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
     def decode_matching(self, z, sat, x0, encoded, coords):
         start = self.patch_start_idx
@@ -174,31 +159,18 @@ class Terra3RNetwork(nn.Module):
         world_points_conf, pose_enc (S, 9)."""
         S = z.shape[0]
         chunk = self.decode_chunk_size
-        rays, depth, cam_tokens, geometry = [], [], [], []
-        for s in range(0, S, chunk):
-            f, p = z[s:s + chunk], pos[s:s + chunk]
-            ray_out, camera, pooled = self.ray_head(f, H, W, self.patch_start_idx, p, return_geometry=True)
-            depth_out, _ = recompute(self.training, self.depth_head,
-                                     f, H, W, self.patch_start_idx, p)
-            rays.append(ray_out)
-            depth.append(depth_out)
-            cam_tokens.append(camera)
-            geometry.append(pooled)
-        cat = lambda xs: xs[0] if len(xs) == 1 else torch.cat(xs, dim=0)  # noqa: E731
-        rays = cat(rays).movedim(1, -1).contiguous().view(S, H, W, 6)
-        depth, conf = torch.split(cat(depth).movedim(1, -1).contiguous(), [1, 1], dim=-1)
+        def decode_chunk(f, p):
+            ray, camera, pooled = self.ray_head(f, H, W, self.patch_start_idx, p, return_geometry=True)
+            depth, _ = recompute(self.training, self.depth_head, f, H, W, self.patch_start_idx, p)
+            return ray, depth, camera, pooled
+
+        chunks = (decode_chunk(f, p) for f, p in zip(z.split(chunk), pos.split(chunk)))
+        rays, depth, camera_tokens, geometry = (xs[0] if len(xs) == 1 else torch.cat(xs) for xs in zip(*chunks))
+        rays = rays.movedim(1, -1).contiguous().view(S, H, W, 6)
+        depth, conf = depth.movedim(1, -1).contiguous().split(1, dim=-1)
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
-        camera_tokens = cat(cam_tokens)
         pose_enc = self.camera_head(camera_tokens)
-        return {
-            **self.decode_geometry(cat(geometry), pose_enc),
-            "world_points": world_points,
-            "world_points_conf": conf,
-            "depth": depth,
-            "depth_conf": conf,
-            "rays": rays,
-            "pose_enc": pose_enc,
-            "camera_tokens": camera_tokens,
-        }
+        return dict(self.decode_geometry(geometry, pose_enc), world_points=world_points, world_points_conf=conf,
+                    depth=depth, depth_conf=conf, rays=rays, pose_enc=pose_enc, camera_tokens=camera_tokens)

@@ -20,6 +20,8 @@ class DinoV2Encoder(nn.Module):
                  num_register_tokens=4, interpolate_antialias=True):
         super().__init__()
         self.patch_size = patch_size
+        self.register_buffer("_mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("_std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1), persistent=False)
         self.num_register_tokens = num_register_tokens
         self.interpolate_antialias = interpolate_antialias
         self.patch_embed = PatchEmbed(patch_size=patch_size, embed_dim=embed_dim)
@@ -30,6 +32,10 @@ class DinoV2Encoder(nn.Module):
         self.blocks = nn.ModuleList([Block(embed_dim, num_heads, mlp_ratio, init_values=1.0, norm_eps=1e-6)
                                      for _ in range(depth)])
         self.norm = nn.LayerNorm(embed_dim, elementwise_affine=False)    # DVLT's feature normalization
+
+    def encode_rgb(self, images):
+        """Shared UAV and satellite normalization for RGB tensors in [0, 1]."""
+        return self((images - self._mean) / self._std)
 
     def interpolate_pos_encoding(self, x, h, w):
         previous_dtype = x.dtype

@@ -8,9 +8,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dataloader import TerraDataset
 from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
-from eval.streaming import Terra3rStreaming, load_inference_model, window_tracks
+from eval.streaming import Terra3rStreaming, load_validation, window_tracks
 from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, chunk_indices
 from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
@@ -140,20 +139,10 @@ def main():
     parser.add_argument('--frames', type=int, default=WINDOW_SIZE, help='Frames per sample. Each extra chunk needs six new frames')
     parser.add_argument('--animate', action='store_true', help='Save streaming trajectory GIFs')
     args = parser.parse_args()
-    resolved = json.loads((args.experiment / 'resolved_config.json').read_text())
-    config = resolved['args']
-    paths = json.loads((ROOT / config['split']).read_text())['val']
     if args.frames < WINDOW_SIZE:
         parser.error(f'Each sample requires at least {WINDOW_SIZE} frames')
-    crop = config.get('satellite_crop', resolved.get('satellite_crop', {}))
-    dataset = TerraDataset(paths, frames=args.frames, stride=config['val_stride'], image_size=config['image_size'],
-                           crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
-                           **crop)
-    state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
-    model = load_inference_model(state['model'], resolved.get('model', {}))
-    step = state.get('step', 0)
-    del state
-    model.to(args.device).eval()
+    model, dataset, resolved, step = load_validation(args, ROOT)
+    config = resolved['args']
     out = args.out or args.experiment / f'satellite_ablation_step{step}'
     out.mkdir(parents=True, exist_ok=True)
     rows = [render(model, dataset, i, config, args, out) for i in args.indices]

@@ -58,8 +58,6 @@ class SatelliteEnc(nn.Module):
         self.history_proj = nn.Linear(embed_dim, embed_dim)
         nn.init.zeros_(self.history_proj.weight)
         nn.init.zeros_(self.history_proj.bias)
-        self.register_buffer("_mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1), persistent=False)
-        self.register_buffer("_std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1), persistent=False)
 
     @torch.no_grad()
     def features(self, context, ids, slots, memory):
@@ -69,12 +67,11 @@ class SatelliteEnc(nn.Module):
 
         cols = windows.size(1)
         indices = torch.as_tensor(slots, device=context.device)
-        rc = torch.stack((indices // cols, indices % cols), -1)
 
         def centres(i):
-            r, c = rc[i].unbind(-1)
-            rgb = (windows[r, c] - self._mean) / self._std
-            grid = self.backbone(rgb).unflatten(1, (3*side, 3*side))
+            slots = indices[i]
+            rgb = windows[slots // cols, slots % cols]
+            grid = self.backbone.encode_rgb(rgb).unflatten(1, (3*side, 3*side))
             return grid[:, side:2*side, side:2*side].flatten(1, 2).contiguous()
 
         if memory is not None:

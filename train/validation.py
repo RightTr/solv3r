@@ -6,8 +6,9 @@ from itertools import zip_longest
 import torch
 import torch.nn.functional as F
 
+from terra3r.loss.geometry import _relative_poses, _rotation_error
 from terra3r.network.sah import project_window, project_to_satellite
-from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
+from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry, pixel_grid
 from tqdm.auto import tqdm
 
 from .terra3r_utils import decode_supervised, move, satellite_inputs, uav_inputs
@@ -91,7 +92,8 @@ def alignment_projection(pred, sample, canonical_options=None):
 
 
 def projected_metrics(pred, sample, canonical, predicted, predicted_points, truth_points, mask_points):
-    phi = pred['geo_state']['phi'].detach().float()
+    state = pred['geo_state']
+    phi = state['phi'].detach().float()
     truth = sample['satellite_camera_pixels'].float()
     # A valid camera can lie outside its observed ground footprint.
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
@@ -108,7 +110,6 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
         'point_inside_dop_fraction_by_frame': (point_coverage.flatten(1).sum(1) /
                                                 depth_valid.flatten(1).sum(1).clamp_min(1)).tolist(),
     }
-    state = pred['geo_state']
     initial = state['alignment_init']
     initial_pixels = project_to_satellite(canonical['cameras'], initial)
     initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
@@ -199,9 +200,7 @@ def _poses_and_scales(outputs, targets, canonical_options=None):
     if info != 0:
         return None
     h, w = depth.shape
-    yy, xx = torch.meshgrid(torch.arange(h, device=depth.device, dtype=torch.float32),
-                            torch.arange(w, device=depth.device, dtype=torch.float32), indexing='ij')
-    pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
+    pixels = pixel_grid(depth)
     rays = torch.einsum('ij,hwj->hwi', inverse, pixels)
     points = (rays * torch.where(valid, depth, 0.)[..., None]) @ gt[0, :3, :3].T + gt[0, :3, 3]
     points = torch.where(valid[..., None], points, torch.full_like(points, float('nan')))
@@ -216,26 +215,29 @@ def _poses_and_scales(outputs, targets, canonical_options=None):
 
 
 def _pairs(pred, gt, mask, pred_scale, gt_scale):
-    rotation = pred[:, :3, :3]
-    centers = pred[:, :3, 3]
-    gt_rotation = gt[:, :3, :3]
-    gt_centers = gt[:, :3, 3]
-    relative = rotation[:, None].transpose(-1, -2) @ rotation[None, :]
-    gt_relative = gt_rotation[:, None].transpose(-1, -2) @ gt_rotation[None, :]
-    delta = centers[None, :] - centers[:, None]
-    gt_delta = gt_centers[None, :] - gt_centers[:, None]
-    trans = (rotation[:, None].transpose(-1, -2) @ delta[..., None]).squeeze(-1) / pred_scale
-    gt_trans = (gt_rotation[:, None].transpose(-1, -2) @ gt_delta[..., None]).squeeze(-1) / gt_scale
-    error_rotation = relative.transpose(-1, -2) @ gt_relative
-    skew = torch.stack((error_rotation[..., 2, 1] - error_rotation[..., 1, 2],
-                        error_rotation[..., 0, 2] - error_rotation[..., 2, 0],
-                        error_rotation[..., 1, 0] - error_rotation[..., 0, 1]), -1)
-    sine = skew.norm(dim=-1) * .5
-    cosine = ((error_rotation.diagonal(dim1=-2, dim2=-1).sum(-1) - 1.) * .5).clamp(-1., 1.)
-    angle = torch.atan2(sine, cosine)
-    n = mask.shape[0]
+    n = len(mask)
+    ids = torch.arange(n, device=mask.device)
+    source, destination = ids[None, :], ids[:, None]
+    rotation, trans = _relative_poses(pred, source, destination)
+    gt_rotation, gt_trans = _relative_poses(gt, source, destination)
+    angle = _rotation_error(rotation, gt_rotation)
     pairs = mask[:, None] & mask[None, :] & ~torch.eye(n, device=mask.device, dtype=torch.bool)
-    return angle, trans - gt_trans, pairs
+    return angle, trans / pred_scale - gt_trans / gt_scale, pairs
+
+
+def _aligned_centers(p, q, *, similarity=False):
+    """Fit a proper rotation and optionally a uniform scale to valid camera pairs."""
+    p0, q0 = p - p.mean(0), q - q.mean(0)
+    variance = p0.square().sum()
+    if similarity and not variance > 1e-12:
+        return None
+    u, singular, vh = torch.linalg.svd(p0.T @ q0)
+    sign = torch.ones(3, device=p.device)
+    sign[-1] = torch.det(u @ vh).sign()
+    rotation = u @ torch.diag(sign) @ vh
+    if similarity:
+        p0 = ((singular * sign).sum() / variance) * p0
+    return p0 @ rotation + q.mean(0)
 
 
 @torch.no_grad()
@@ -250,11 +252,7 @@ def se3_xy_trajectory_error(outputs, targets):
     p, q = predicted[valid], truth[valid]
     if len(p) < 3:
         return {}
-    p0, q0 = p - p.mean(0), q - q.mean(0)
-    u, _, vh = torch.linalg.svd(p0.T @ q0)
-    sign = torch.ones(3, device=p.device)
-    sign[-1] = torch.det(u @ vh).sign()
-    aligned = p0 @ (u @ torch.diag(sign) @ vh) + q.mean(0)
+    aligned = _aligned_centers(p, q)
     error = (aligned[:, :2] - q[:, :2]).square().sum(-1).mean().sqrt()
     return {'camera_trajectory_se3_xy_rmse_m': float(error)}
 
@@ -281,15 +279,8 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
     # have no uniquely defined Sim(3) and do not report ATE.
     p, q = pred[valid, :3, 3], gt[valid, :3, 3]
     if len(p) >= 3:
-        p0, q0 = p - p.mean(0), q - q.mean(0)
-        variance = p0.square().sum()
-        if variance > 1e-12:
-            u, singular, vh = torch.linalg.svd(p0.T @ q0)
-            sign = torch.ones(3, device=p.device)
-            sign[-1] = torch.det(u @ vh).sign()
-            rotation = u @ torch.diag(sign) @ vh
-            scale = (singular * sign).sum() / variance
-            aligned = scale * p0 @ rotation + q.mean(0)
+        aligned = _aligned_centers(p, q, similarity=True)
+        if aligned is not None:
             metrics['camera_trajectory_sim3_ate'] = float((aligned - q).square().sum(-1).mean().sqrt())
     return metrics
 
@@ -301,12 +292,10 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
     cross = {}
     z, sat, coords = model.solve(x0, pos, encoded, mask, calls, cross_metrics=cross)
     pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
-    metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
-    metrics.update(geometry_metrics(pred, sample))
-    metrics.update(trajectory_metrics(pred, sample, canonical))
-    metrics.update(alignment_metrics(pred, sample, canonical))
-    metrics.update({k: float(v) for k, v in cross.items()})
-    return metrics
+    losses = criterion(pred, sample)
+    return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
+            **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),
+            **{k: float(v) for k, v in cross.items()}}
 
 
 @torch.no_grad()

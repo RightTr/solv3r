@@ -51,29 +51,17 @@ def quat_to_mat(quaternions: Tensor) -> Tensor:
     i, j, k, r = torch.unbind(quaternions, -1)
     two_s = 2.0 / (quaternions * quaternions).sum(-1)
 
-    o = torch.stack(
-        (
-            1 - two_s * (j * j + k * k),
-            two_s * (i * j - k * r),
-            two_s * (i * k + j * r),
-            two_s * (i * j + k * r),
-            1 - two_s * (i * i + k * k),
-            two_s * (j * k - i * r),
-            two_s * (i * k - j * r),
-            two_s * (j * k + i * r),
-            1 - two_s * (i * i + j * j),
-        ),
-        -1,
-    )
-    return o.reshape(quaternions.shape[:-1] + (3, 3))
+    return torch.stack((
+        1 - two_s * (j*j + k*k), two_s * (i*j - k*r), two_s * (i*k + j*r),
+        two_s * (i*j + k*r), 1 - two_s * (i*i + k*k), two_s * (j*k - i*r),
+        two_s * (i*k - j*r), two_s * (j*k + i*r), 1 - two_s * (i*i + j*j),
+    ), -1).unflatten(-1, (3, 3))
 
 
 def to4x4(pose: Tensor) -> Tensor:
     """(..., 3, 4) -> (..., 4, 4) with the homogeneous row [0, 0, 0, 1]."""
-    batch_shape = pose.shape[:-2]
-    constants = torch.tensor([0.0, 0.0, 0.0, 1.0], device=pose.device, dtype=pose.dtype)
-    constants = constants.view(*([1] * len(batch_shape)), 1, 4).expand(*batch_shape, 1, 4)
-    return torch.cat([pose, constants], dim=-2)
+    row = pose.new_tensor([0., 0., 0., 1.]).expand(*pose.shape[:-2], 1, 4)
+    return torch.cat((pose, row), -2)
 
 
 _FOV_EPS = 1e-3
@@ -90,18 +78,20 @@ def pose_enc_to_extri_intri(pose_encoding: Tensor, images_hw=None):
         if images_hw is None or pose_encoding.shape[-1] < 9:
             return extrinsics, None
 
-        fov_h = pose_encoding[..., 7].clamp(_FOV_EPS, float(torch.pi) - _FOV_EPS)
-        fov_w = pose_encoding[..., 8].clamp(_FOV_EPS, float(torch.pi) - _FOV_EPS)
+        fov_h, fov_w = pose_encoding[..., 7:9].clamp(_FOV_EPS, torch.pi - _FOV_EPS).unbind(-1)
         height, width = images_hw
-        fy = (0.5 * height) / torch.tan(0.5 * fov_h)
-        fx = (0.5 * width) / torch.tan(0.5 * fov_w)
-        cx = torch.full_like(fx, 0.5 * width)
-        cy = torch.full_like(fy, 0.5 * height)
+        fx, fy = (.5 * width) / torch.tan(.5 * fov_w), (.5 * height) / torch.tan(.5 * fov_h)
         zero, one = torch.zeros_like(fx), torch.ones_like(fx)
-        row0 = torch.stack([fx, zero, cx], dim=-1)
-        row1 = torch.stack([zero, fy, cy], dim=-1)
-        row2 = torch.stack([zero, zero, one], dim=-1)
-        return extrinsics, torch.stack([row0, row1, row2], dim=-2)
+        intrinsics = torch.stack((fx, zero, torch.full_like(fx, .5 * width),
+                                  zero, fy, torch.full_like(fy, .5 * height), zero, zero, one), -1)
+        return extrinsics, intrinsics.unflatten(-1, (3, 3))
+
+
+def pixel_grid(depth):
+    """Homogeneous pixel centres matching the depth tensor's device and precision."""
+    y, x = torch.meshgrid(*(torch.arange(n, device=depth.device, dtype=depth.dtype)
+                            for n in depth.shape[-2:]), indexing='ij')
+    return torch.stack((x, y, torch.ones_like(x)), -1)
 
 
 def cameras_from_pose_enc(pose_enc, hw):

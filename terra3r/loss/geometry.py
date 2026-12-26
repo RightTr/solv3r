@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from ..network.cameras import pose_enc_to_extri_intri, canonicalize_geometry
+from ..network.cameras import pose_enc_to_extri_intri, canonicalize_geometry, pixel_grid
 
 
 def _mean(values, mask):
@@ -150,9 +150,7 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     if 'depth_mask' in targets:
         valid &= targets['depth_mask'].bool()
     clean_depth = torch.where(valid, depth, 0.)
-    yy, xx = torch.meshgrid(torch.arange(height, device=depth.device, dtype=depth.dtype),
-                            torch.arange(width, device=depth.device, dtype=depth.dtype), indexing='ij')
-    pixels = torch.stack((xx, yy, torch.ones_like(xx)), -1)
+    pixels = pixel_grid(depth)
     gt_rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(targets['K'].float()), pixels).contiguous()
     gt_points = gt_rays * clean_depth[..., None]
     quat_norm = encoding[:, 3:7].norm(dim=-1)
