@@ -1,9 +1,9 @@
-"""Satellite point and height supervision in crop pixels."""
+"""First-camera localization and relative geometry in crop pixels."""
 import torch
 import torch.nn.functional as F
 
 from ..network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
-from ..network.sah import camera_heading, project_to_satellite, satellite_axes
+from ..network.sah import SAH_XY_UNIT, activate_phi, chunk_axes, horizontal_reference
 
 
 def _pixel_loss(pred, target, beta):
@@ -12,49 +12,54 @@ def _pixel_loss(pred, target, beta):
 
 
 @torch.no_grad()
-def _yaw_target(outputs, targets):
-    """Project the reconstruction horizontal reference into the GT raster."""
-    rotation = targets['absolute_poses'][:, :3, :3].float()
+def _first_yaw(outputs, targets):
+    """Express the first GT camera heading in the reconstruction and crop bases."""
+    rotation = targets['absolute_poses'][0, :3, :3].float()
     with torch.autocast(device_type=rotation.device.type, enabled=False):
         pose, _ = pose_enc_to_extri_intri(outputs['pose_enc'][:1].float())
-        rotation = rotation[:1] @ pose[:, :3, :3].mT
-        axes = torch.cat((targets['satellite_axes_xy'].float() @ rotation[:, :2], rotation[:, 2:]), 1)
-        return camera_heading(axes)
+        to_world = rotation @ pose[0, :3, :3].T
+        ref = horizontal_reference(to_world[2])
+        return F.normalize(targets['satellite_axes_xy'].float() @ (to_world[:2] @ ref), dim=0)
+
+
+def _first_pose_loss(phi, xy, yaw, delta):
+    # RMS projection error of the two endpoints xy ± SAH_XY_UNIT * yaw.
+    # Symmetry prevents a heading error from shifting the camera centre.
+    residual = torch.cat((phi[6:8] - xy, SAH_XY_UNIT * (phi[3:5] - yaw)))
+    error = residual.norm()
+    return _pixel_loss(error, torch.zeros_like(error), delta)
 
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
-    """Supervise SAH parameters and joint projections for one window."""
-    weights = {'point_3d': 1., 'camera_xy': 1., **(weights or {})}
-    phi = outputs['geo_state']['phi']
+    """Only the first camera supervises the shared XY and yaw."""
+    weights = weights or {}
+    phi = activate_phi(outputs['geo_state']['phi'])
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
     camera_gt = targets['satellite_camera_pixels'].float()
-    valid_camera = torch.isfinite(camera_gt).all(-1)
-    first_gt = camera_gt[0]
-    camera_gt = camera_gt[valid_camera]
+    origin = camera_gt[0]
+    yaw = _first_yaw(outputs, targets)
+
+    # Canonical geometry and GT heights already use the first camera as origin.
+    # Use GT yaw here so localization errors cannot steer scale or gravity.
+    axes = chunk_axes(torch.cat((phi[:3], yaw)))
+    scale = phi[5].exp()
+    relative_gt = camera_gt[1:] - origin
+    valid = torch.isfinite(relative_gt).all(-1)
     mask = targets['satellite_point_mask'].bool()
     height = targets['satellite_point_height_px'][mask].float()
-    gt = torch.cat((targets['satellite_point_pixels'][mask].float(), height[:, None]), -1)
-
-    # Project the entire chunk with its shared Sim(3).
-    cameras = canonical['cameras'][valid_camera]
-    points = canonical['points'][mask]
-    _, gravity, _, _ = satellite_axes(phi)
-    z = phi[5].exp() * (points * gravity).sum(-1)
-    xyz = torch.cat((project_to_satellite(points, phi), z[:, None]), -1)
-    camera_xy = project_to_satellite(cameras, phi)
+    xy = targets['satellite_point_pixels'][mask].float() - origin
+    point_gt = torch.cat((xy, height[:, None]), -1)
+    with torch.autocast(device_type=phi.device.type, enabled=False):
+        cameras = scale * (canonical['cameras'][1:][valid].float() @ axes[:2].T)
+        points = scale * (canonical['points'][mask].float() @ axes.T)
     losses = {
-        'camera_xy': _pixel_loss(camera_xy, camera_gt, delta),
-        'point_3d': _pixel_loss(xyz, gt, delta),
+        'first_xy_yaw': _first_pose_loss(phi, origin, yaw, delta),
+        'relative_camera_xy': _pixel_loss(cameras, relative_gt[valid], delta),
+        'relative_point_3d': _pixel_loss(points, point_gt, delta),
     }
-    if weights.get('xy'):
-        target = torch.where(valid_camera[0], first_gt, phi[6:8].detach())
-        losses['xy'] = _pixel_loss(phi[6:8], target, delta)
-    if weights.get('yaw'):
-        yaw = phi[None][:, 3:5]
-        losses['yaw'] = .5 * (yaw - _yaw_target(outputs, targets)).square().sum(-1).mean()
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
-    metrics['sat_total'] = sum(weights[name] * loss for name, loss in losses.items())
+    metrics['sat_total'] = sum(weights.get(name, 1.) * loss for name, loss in losses.items())
     return metrics
 
 

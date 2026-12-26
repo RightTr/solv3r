@@ -298,11 +298,8 @@ def _evaluate_window(model, criterion, sample, uav, calls, canonical):
     """Decode once after the configured solver iterations."""
     x0, pos, _, _ = uav
     encoded, mask = satellite_inputs(model, sample)
-    base, coords = model.satellite_tokens(encoded)
-    sat = model.satellite_encoder.restore(encoded, base)
     cross = {}
-    z, sat = model.solve_iterations(x0, pos, sat, coords, mask, calls=calls,
-                                    satellite0=base, cross_metrics=cross)
+    z, sat, coords = model.solve(x0, pos, encoded, mask, calls, cross_metrics=cross)
     pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
     metrics = {k: float(v) for k, v in criterion(pred, sample).items()}
     metrics.update(geometry_metrics(pred, sample))

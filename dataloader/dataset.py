@@ -50,20 +50,18 @@ class TerraDataset(Dataset):
                  full_dop_cache_size=2, xy_noise_max_m=20., heading_noise_max_deg=20.,
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
-                 tile_size=252, tile_gsd=.2, tile_angle_deg=0., tile_expand_prob=0.,
+                 tile_size=252, tile_gsd=.2, tile_angle_deg=0.,
                  initial_padding_m=None, tile_min_coverage=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size)
         self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
                                  tile_min_coverage=tile_min_coverage)
-        self.tile_expand_prob = tile_expand_prob
         self.crop_max_side = int(crop_max_side)
         self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
         self.initial_padding_m = initial_padding_m
         self.full_dop_cache_size = int(full_dop_cache_size)
         self.crop_seed = None if crop_seed is None else int(crop_seed)
-        self._noise_seed = torch.initial_seed() if crop_seed is None else self.crop_seed
         self.xy_noise_max_m = float(xy_noise_max_m)
         self.heading_noise_max_deg = float(heading_noise_max_deg)
         self.agl_relative_noise_max = float(agl_relative_noise_max)
@@ -91,25 +89,25 @@ class TerraDataset(Dataset):
             return result[0]
 
         # Only training can skip an empty crop. Never draw the same window twice.
-        original, frames, epoch = index
-        rng = Random(self._noise_seed + epoch * len(self) + int(original))
+        original, frames, seed, max_step = index
+        rng = Random(seed)
         for other in rng.sample(range(len(self) - 1), min(4, len(self) - 1)):
             replacement = other + int(other >= original)
-            result = self.window_with_prior((replacement, frames, epoch))
+            result = self.window_with_prior((replacement, frames, seed - original + replacement, max_step))
             if result is not None:
                 return result[0]
-        raise ValueError(f'No usable training window for index={original}, epoch={epoch}')
+        raise ValueError(f'No usable training window for index={original}, seed={seed}')
 
     def window_with_prior(self, index, *, full_map=False):
         """Expose the exact initial crop and noisy prior for recursive evaluation."""
-        epoch = 0
-        training = isinstance(index, tuple) and len(index) == 3
-        if training:
-            index, epoch = index[:2], index[2]
         sample = self.dataset[index]
-        sample_index = index[0] if isinstance(index, tuple) else index
-        sample_seed = (int(torch.randint(0, 2**31 - 1, ())) if self.crop_seed is None
-                       else self.crop_seed + epoch * len(self) + int(sample_index))
+        training = isinstance(index, tuple) and len(index) == 4
+        if training:
+            sample_seed = index[2]
+        elif self.crop_seed is None:
+            sample_seed = int(torch.randint(0, 2**31 - 1, ()))
+        else:
+            sample_seed = self.crop_seed + (index[0] if isinstance(index, tuple) else index)
         manager, crop, noisy_prior = self.initial_crop(sample, sample_seed)
         if crop is None:
             if training:
@@ -119,6 +117,12 @@ class TerraDataset(Dataset):
         return sample, manager, noisy_prior
 
     def initial_crop(self, sample, sample_seed):
+        initializer = self.crop_initializer(sample, sample_seed)
+        crop, prior = self.noisy_crop(sample, initializer)
+        return initializer.manager, crop, prior
+
+    def crop_initializer(self, sample, sample_seed):
+        """Share one map and one seeded noise generator across a clip."""
         xmin, ymin, xmax, ymax = sample['satellite_dop_bounds'].tolist()
         h, w = sample['satellite_dop_size_hw'].tolist()
         # DOP bounds describe pixel edges; integer coordinates are centres.
@@ -130,35 +134,28 @@ class TerraDataset(Dataset):
         manager = SatelliteCropManager(source, pixel_to_global, patch_size=14,
                                        expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
                                        max_side=self.crop_max_side, **self.tile_options)
-        pose = sample['absolute_poses'][0]
-        heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
-        roll, pitch = roll_pitch_from_up(pose[2, :3])
-        prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
-                                 max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
-        # Sample independently of pose noise, reproducibly per window.
-        if self.tile_expand_prob:
-            rng = Random(sample_seed)
-            if rng.random() < self.tile_expand_prob:
-                manager.tile_extension = rng.choice(((-1, 0), (1, 0), (0, -1), (0, 1)))
-        initializer = PriorAssistedInitializer(
+        return PriorAssistedInitializer(
             manager, seed=sample_seed, xy_noise_max_m=self.xy_noise_max_m,
             heading_noise_max_deg=self.heading_noise_max_deg, tilt_noise_max_deg=self.tilt_noise_max_deg,
             agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
             initial_padding_m=self.initial_padding_m)
-        crop, noisy_prior = initializer.initialize(prior, self.dataset.image_size)
-        return manager, crop, noisy_prior
+
+    @staticmethod
+    def noisy_crop(sample, initializer):
+        pose = sample['absolute_poses'][0]
+        heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
+        roll, pitch = roll_pitch_from_up(pose[2, :3])
+        prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
+                                 max(float(pose[2, 3]) - initializer.ground_z, 1e-3), sample['K'][0])
+        return initializer.initialize(prior, sample['rgb'].shape[-2:])
 
     @staticmethod
     def supervise_crop(sample, manager, crop, noisy_prior, *, full_map=False):
         pose = sample['absolute_poses'][0]
         sample.update(crop_sample(sample['rgb'], crop, noisy_prior, manager.patch_size))
-        # Empty slots contain no valid patches. Check the active tiles in the CPU worker.
-        count = len(crop.tile_ids) * (manager.tile_size // manager.patch_size) ** 2
-        sample['all_tiles_valid'] = int(sample['satellite_patch_mask'].sum()) == count
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
-        sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
-        # Preserve the map orientation after the crop object is dropped by batching.
         sample['satellite_axes_xy'] = (crop.global_to_pixel[:2, :2] * crop.gsd).float()
+        sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
 
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])

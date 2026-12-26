@@ -16,8 +16,8 @@ def _grid(h, w, side):
 
 class TileMemory:
     """Cache DINO features across flights and hidden states within one flight."""
-    def __init__(self, device='cpu', directory=None, history=True):
-        self.device, self.directory, self.history = device, directory, history
+    def __init__(self, device='cpu', directory=None):
+        self.device, self.directory = device, directory
         self.features, self.hidden = {}, {}
         self.view = None
         self.encoded_last = 0
@@ -62,15 +62,8 @@ class SatelliteEnc(nn.Module):
         self.register_buffer("_std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1), persistent=False)
 
     @torch.no_grad()
-    def features(self, images, ids, slots, memory, context=None):
-        def encode(rgb):
-            return self.backbone((rgb - self._mean) / self._std)
-
+    def features(self, context, ids, slots, memory):
         n = self.tile_size
-        h, w = images.shape[-2:]
-        if context is None:
-            # Standalone rasters have no imagery beyond their outer edges.
-            context = F.pad(images[0], (n, n + (-w % n), n, n + (-h % n)))
         windows = context.unfold(1, 3*n, n).unfold(2, 3*n, n).permute(1, 2, 0, 3, 4)
         side = self.side
 
@@ -80,20 +73,17 @@ class SatelliteEnc(nn.Module):
 
         def centres(i):
             r, c = rc[i].unbind(-1)
-            grid = encode(windows[r, c]).unflatten(1, (3*side, 3*side))
+            rgb = (windows[r, c] - self._mean) / self._std
+            grid = self.backbone(rgb).unflatten(1, (3*side, 3*side))
             return grid[:, side:2*side, side:2*side].flatten(1, 2).contiguous()
 
         if memory is not None:
-            return memory.gather(ids, lambda i: centres(slice(i, i+1))[0], images.device)
+            return memory.gather(ids, lambda i: centres(slice(i, i+1))[0], context.device)
         return torch.cat([centres(slice(i, i+2)) for i in range(0, len(slots), 2)])
 
-    def forward(self, images, features=None, *, ids=(), slots=None, memory=None, context=None):
-        h, w = images.shape[-2:]
-        if slots is None:
-            rows, cols = _grid(h, w, self.tile_size)
-            slots = range(rows * cols)
-        if features is None:
-            features = self.features(images, ids, slots, memory, context)
+    def forward(self, image_hw, context, ids, slots, memory=None):
+        h, w = image_hw
+        features = self.features(context, ids, slots, memory)
         static = self.output_projection(features)
         return dict(features=static, anchor_features=features.flatten(0, 1), grid_size=(h // self.patch_size, w // self.patch_size),
                     ids=ids, memory=memory, slots=list(slots))
@@ -111,8 +101,6 @@ class SatelliteEnc(nn.Module):
     def tile_mask(self, encoded, mask):
         h, w = encoded['grid_size']
         s = self.side
-        if mask is None:
-            mask = torch.ones(h * w, dtype=torch.bool, device=encoded['features'].device)
         valid = F.pad(mask.bool().reshape(h, w), (0, -w % s, 0, -h % s))
         patches = valid.unfold(0, s, s).unfold(1, s, s).reshape(-1, s * s)[encoded['slots']]
         return torch.cat((patches.new_ones(1), patches.flatten()))[None]
@@ -123,9 +111,6 @@ class SatelliteEnc(nn.Module):
         patches = starts[:, None] + torch.arange(self.tile_length, device=device)
         return torch.cat((starts.new_zeros(1), patches.flatten()))
 
-    def with_history(self, current, history):
-        return current + self.history_proj(history).to(current)
-
     def restore(self, encoded, base):
         """Inject history once, leaving the solver's static features intact."""
         memory, ids = encoded['memory'], encoded['ids']
@@ -135,12 +120,12 @@ class SatelliteEnc(nn.Module):
         indices = self.token_indices(hits, base.device)
         history = torch.cat([memory.view] + [memory.hidden[ids[i]] for i in hits])[None].to(base)
         result = base.clone()
-        result[:, indices] = self.with_history(base[:, indices], history)
+        result[:, indices] = base[:, indices] + self.history_proj(history).to(base)
         return result
 
     def remember(self, encoded, state, mask):
         memory = encoded['memory']
-        if memory is None or not memory.history:
+        if memory is None:
             return
         valid = mask[0, 1:].view(-1, self.tile_length).any(1).tolist()
         state = state[0].to(memory.device)

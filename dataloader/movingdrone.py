@@ -66,12 +66,23 @@ class MovingDroneDataset(BaseSequenceDataset):
 
     def load_images(self, sequence, frame_ids):
         if sequence not in self._captures:
+            # Limit decoder buffers per persistent DataLoader worker.
+            if len(self._captures) >= 4:
+                capture, _ = self._captures.pop(next(iter(self._captures)))
+                capture.release()
             self._captures[sequence] = [cv2.VideoCapture(str(sequence / "video.mp4")), None]
+        else:
+            self._captures[sequence] = self._captures.pop(sequence)
         height, width = self.image_size
         images = []
         for frame_id in frame_ids:
             capture, last_frame_id = self._captures[sequence]
-            if last_frame_id != frame_id:
+            if images and frame_id > last_frame_id:
+                # Skip intervening video frames without seeking back to a keyframe.
+                for _ in range(frame_id - last_frame_id):
+                    if not capture.grab():
+                        raise OSError(f'Cannot advance {sequence}/video.mp4 to frame {frame_id}')
+            elif last_frame_id != frame_id:
                 capture.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
             ok, frame = capture.read()
             if not ok:

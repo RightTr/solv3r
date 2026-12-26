@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .streaming import DEFAULT_OVERLAP, window_step
+from .streaming import OVERLAP, WINDOW_SIZE
 
 
 SCALE_SMOOTHNESS_SIGMA = .02
@@ -158,13 +158,14 @@ class Sim3Edge:
     translation: torch.Tensor
     rotation: torch.Tensor
     sqrt_info: torch.Tensor
+    overlap: int
 
     def detach(self):
         return replace(self, translation=self.translation.detach(), rotation=self.rotation.detach(),
                        sqrt_info=self.sqrt_info.detach())
 
 
-def _camera_edge(left, right, k, edge_head):
+def _camera_edge(left, right, edge_head, k):
     """Fuse shared cameras once, independently of the graph's current pose estimates."""
     a, b = left.centers[-k:], right.centers[:k]
     rotations = left.orientations[-k:] @ right.orientations[:k].mT
@@ -176,9 +177,9 @@ def _camera_edge(left, right, k, edge_head):
     translation = offsets.mean(0)
     dt = (offsets - translation).norm(dim=-1)
     dr = (angles - angles.mean(0)).norm(dim=-1)
-    agreement = torch.stack((torch.log1p(dt / .001), torch.log1p(dr / .01), dt.new_full((k,), k / 8.)), -1)
+    agreement = torch.stack((torch.log1p(dt / .001), torch.log1p(dr / .01), dt.new_full((k,), k / WINDOW_SIZE)), -1)
     wt, wr = edge_head(left.camera_tokens[-k:], right.camera_tokens[:k], agreement.detach()).unbind()
-    return Sim3Edge(translation, rotation, torch.cat((wt.expand(3), wr.expand(3))))
+    return Sim3Edge(translation, rotation, torch.cat((wt.expand(3), wr.expand(3))), k)
 
 
 def _exp_integral(a):
@@ -266,9 +267,7 @@ def _solve_graph_increment(jacobian, residual):
 
 class Sim3Graph:
     """Jointly solve a clip, retaining a fixed left boundary for long online runs."""
-    def __init__(self, overlap=DEFAULT_OVERLAP, windows=5):
-        self.step = window_step(overlap)
-        self.overlap = overlap
+    def __init__(self, windows=5):
         self.windows = windows
         self.nodes, self.edges, self.solved = [], [], []
         self.boundary = None
@@ -277,21 +276,28 @@ class Sim3Graph:
     def edge_source(self):
         return "camera" if self.edges else None
 
-    def record(self, node, edge_head):
+    def record(self, node, edge_head, overlap=OVERLAP):
         """Collect raw measurements for a clip without optimizing poses."""
         if self.nodes:
-            self.edges.append(_camera_edge(self.nodes[-1], node, self.overlap, edge_head))
+            self.edges.append(_camera_edge(self.nodes[-1], node, edge_head, overlap))
         self.nodes.append(node)
 
-    def push(self, node, edge_head):
+    def push(self, node, edge_head, overlap=OVERLAP):
         if len(self.nodes) == self.windows:
             self.boundary = self.solved[0].detach(), self.edges.pop(0).detach()
             self.nodes.pop(0)
-        self.record(node, edge_head)
+        self.record(node, edge_head, overlap)
         if self.edges:
             self.nodes[-1] = node.with_z(self.solved[-1].transform(self.edges[-1].translation)[2])
         self.solved = self.solve()
         return self.solved[-2] if self.edges else None, self.solved[-1]
+
+    def truncate(self):
+        """Keep every measurement for the next solve, releasing past autograd graphs."""
+        self.nodes[-1] = self.nodes[-1].detach()
+        if self.edges:
+            self.edges[-1] = self.edges[-1].detach()
+        self.solved = [node.detach() for node in self.solved]
 
     def solve(self):
         n = len(self.nodes)
@@ -323,27 +329,27 @@ class Sim3Graph:
 
     def track(self, field):
         """Newest window owns shared frames, exactly as in the streaming export."""
-        return torch.cat([field(node)[:self.step] for node in self.solved[:-1]] + [field(self.solved[-1])])
+        prefixes = [field(node)[:WINDOW_SIZE - edge.overlap] for node, edge in zip(self.solved, self.edges)]
+        return torch.cat(prefixes + [field(self.solved[-1])])
 
 
-def _weighted_l1(error, weight, valid):
-    """R³-style loss on the same residual multipliers used by the solver."""
-    loss = weight * error.abs() - .2 * weight.log()
+def _gaussian_nll(error, weight, valid):
+    """Gaussian NLL up to a constant. The solver weights residuals by 1/sigma."""
+    scaled = weight * error.detach().masked_fill(~valid, 0.)
+    loss = .5 * scaled.square() - weight.log()
     return loss.masked_fill(~valid, 0.).sum() / valid.sum().clamp_min(1)
 
 
-def _anchor_loss(graph, gt, scales, valid):
-    nodes = graph.nodes
-    poses = gt[::graph.step][:len(nodes)]
-    xy = torch.cat([n.translation[:, :2] for n in nodes]) - poses[:, :2, 3]
-    rotation = torch.cat([n.rotations[:1] for n in nodes])
+def _anchor_loss(node, poses, scales, valid):
+    xy = node.translation[:, :2] - poses[:, :2, 3]
+    rotation = node.rotations[:1]
     rot, _ = _rotation_error(rotation @ poses[:, :3, :3].mT)
-    scale = torch.cat([n.log_scale for n in nodes]) - scales
-    weight = _anchor_weights(torch.cat([n.conf for n in nodes]))
+    scale = node.log_scale - scales
+    weight = _anchor_weights(node.conf)
     error = torch.cat((xy, rot, scale[:, None]), dim=1)
     mask = torch.ones_like(error, dtype=torch.bool)
     mask[:, -1] = valid
-    return _weighted_l1(error, weight, mask)
+    return _gaussian_nll(error, weight, mask)
 
 
 def _edge_terms(graph, gt, scales, valid, *, supervise):
@@ -353,20 +359,17 @@ def _edge_terms(graph, gt, scales, valid, *, supervise):
     # Each canonical frame has its own arbitrary orientation and first-camera origin.
     # Map that camera to GT. One canonical unit is its median GT surface range in metres.
     targets = []
-    for i, node in enumerate(graph.nodes):
-        pose = gt[i * graph.step]
+    for node, pose, scale in zip(graph.nodes[-2:], gt[-2:], scales[-2:], strict=True):
         targets.append(replace(node, translation=pose[None, :3, 3],
                                rotation=pose[None, :3, :3] @ node.orientations[:1].mT,
-                               log_scale=scales[i:i+1]))
+                               log_scale=scale.reshape(1)))
     eye = torch.eye(7, device=gt.device, dtype=gt.dtype)
-    residual = torch.stack([_edge_log(targets[i], targets[i+1], edge, eye)[0][:6]
-                            for i, edge in enumerate(graph.edges)])
-    weight = torch.stack([edge.sqrt_info for edge in graph.edges])
-    # Rotations remain observable even when a GT range is missing.
-    pair_valid = valid[:-1] & valid[1:]
-    mask = pair_valid[:, None].expand_as(weight).clone()
-    mask[:, 3:6] = True
-    result = {'r3_edge': _weighted_l1(residual, weight, mask)} if supervise else {}
+    edge = graph.edges[-1]
+    residual = _edge_log(*targets, edge, eye)[0][None, :6]
+    weight = edge.sqrt_info[None]
+    mask = torch.ones_like(weight, dtype=torch.bool)
+    mask[:, :3] = valid[-2:].all()
+    result = {'r3_edge': _gaussian_nll(residual, weight, mask)} if supervise else {}
     residual = residual.detach()
     for name, group in [('translation_canonical', slice(0, 3)), ('rotation_rad', slice(3, 6))]:
         keep = mask[:, group]
@@ -378,39 +381,36 @@ def _edge_terms(graph, gt, scales, valid, *, supervise):
     return result
 
 
-def _trajectory_loss(graph, gt, scales, valid):
-    """Score every emitted frame once, including displacements across chunk boundaries."""
-    xyz = graph.track(lambda node: node.xyz)
+def _trajectory_loss(node, gt, origin_z):
+    """Score the latest window after optimizing the active graph jointly."""
+    xyz = node.xyz
     # Use the graph's vertical gauge throughout the clip, including overlapping frames.
     target = gt[:, :3, 3].clone()
-    target[:, 2] -= gt[0, 2, 3]
+    target[:, 2] -= origin_z
     translation = xyz - target
     step = translation.diff(dim=0)
-    rot = graph.track(lambda node: node.rotations) - gt[:, :3, :3]
-    scale = torch.cat([node.log_scale for node in graph.solved]) - scales
 
     def huber(error, beta):
         return F.smooth_l1_loss(error, torch.zeros_like(error), beta=beta)
 
-    scale_loss = F.smooth_l1_loss(scale, torch.zeros_like(scale), beta=.05, reduction="none")
-    scale_loss = (scale_loss * valid).sum() / valid.sum().clamp_min(1)
-    return dict(graph_translation=huber(translation, 1.), graph_step=huber(step, .1), graph_rotation=huber(rot, .02),
-                graph_scale=scale_loss,
+    return dict(graph_translation=huber(translation, 1.), graph_step=huber(step, .1),
                 graph_xy_m=translation[:, :2].detach().norm(dim=-1).mean(),
                 graph_z_m=translation[:, 2].detach().abs().mean(), graph_dz_m=step[:, 2].detach().abs().mean())
 
 
-def clip_loss(graph, gt, gt_scale, mode):
-    """Return the Stage 2 objective and its individual metrics."""
+def window_loss(graph, sample, gt_scale, mode):
+    """Only the newest anchor and incoming edge have live network gradients."""
+    poses = sample['anchor_poses'].double()
     valid = torch.isfinite(gt_scale) & (gt_scale > 0)
     scales = torch.where(valid, gt_scale, 1.).log()
     if mode == 'r3':
-        terms = _edge_terms(graph, gt, scales, valid, supervise=True)
-        terms['r3_anchor'] = _anchor_loss(graph, gt, scales, valid)
+        terms = _edge_terms(graph, poses, scales, valid, supervise=True)
+        terms['r3_anchor'] = _anchor_loss(graph.nodes[-1], poses[-1:], scales[-1:], valid[-1:])
         return .01 * (terms['r3_anchor'] + terms['r3_edge']), terms
 
-    terms = _trajectory_loss(graph, gt, scales, valid)
+    terms = _trajectory_loss(graph.solved[-1], sample['absolute_poses'].double(),
+                             sample['clip_origin_z'].double())
     with torch.no_grad():
-        terms.update(_edge_terms(graph, gt, scales, valid, supervise=False))
-    loss = .1 * terms['graph_translation'] + terms['graph_step'] + terms['graph_rotation'] + terms['graph_scale']
+        terms.update(_edge_terms(graph, poses, scales, valid, supervise=False))
+    loss = .1 * terms['graph_translation'] + terms['graph_step']
     return loss, terms

@@ -1,6 +1,8 @@
 """Shared video indexing and decoding for sequence datasets."""
 
+from itertools import groupby
 from pathlib import Path
+from random import Random
 
 import cv2
 import torch
@@ -15,6 +17,7 @@ class BaseSequenceDataset(Dataset):
         self.transform = transform
         self._captures = {}
         self.sequence_fps = {}
+        self.frame_runs = {}
         self.index = []
         self.indices_by_scene = {}
 
@@ -32,6 +35,11 @@ class BaseSequenceDataset(Dataset):
                 ids = [frame_id for frame_id in ids if start <= frame_id < stop]
             if not ids:
                 continue
+            # Contiguous intervals keep sampled images and pose labels on the same timeline.
+            runs = self.frame_runs[sequence] = []
+            for _, group in groupby(enumerate(ids), lambda p: p[1] - p[0]):
+                run = list(group)
+                runs.append((run[0][1], len(run)))
             entries = self._make_entries(sequence, ids, mode, window_size, stride, frame_step)
             self.indices_by_scene.setdefault(scene, []).extend(
                 range(len(self.index), len(self.index) + len(entries))
@@ -54,10 +62,22 @@ class BaseSequenceDataset(Dataset):
         sequence, _ = self.index[self.indices_by_scene[scene][0]]
         return {"name": scene, "path": str(sequence), "variant": sequence.name}
 
+    def training_frames(self, sequence, count, seed, max_step):
+        """Draw a uniform feasible step, then a uniform start over valid runs."""
+        rng = Random(f'frames:{seed}')
+        runs = self.frame_runs[sequence]
+        limit = (max(length for _, length in runs) - 1) // (count - 1)
+        step = rng.randint(1, min(max_step, limit))
+        span = (count - 1) * step
+        choices = [max(0, length - span) for _, length in runs]
+        start, length = rng.choices(runs, weights=choices)[0]
+        first = start + rng.randrange(length - span)
+        return range(first, first + span + 1, step)
+
     def __getitem__(self, index):
-        index, count = index if isinstance(index, tuple) else (index, None)
+        index, count, *sampling = index if isinstance(index, tuple) else (index, None)
         sequence, ids = self.index[index]
-        frame_ids = ids[:count]
+        frame_ids = self.training_frames(sequence, count, *sampling) if sampling else ids[:count]
         fps = self.sequence_fps[sequence]
 
         sample = {

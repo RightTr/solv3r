@@ -58,19 +58,17 @@ class SatelliteCrop:
 
 class SatelliteCropManager:
     def __init__(self, dop_image, pixel_to_global, *, patch_size=14,
-                 expansion_ratio=1.3, padding_m=10., use_valid_mask=True, max_side=None,
+                 expansion_ratio=1.3, padding_m=10., max_side=None,
                  tile_size=252, tile_gsd=.2, tile_angle_deg=0., tile_min_coverage=0.):
         self.image = torch.as_tensor(dop_image).float()
         self.patch_size = int(patch_size)
         self.pixel_to_global = torch.as_tensor(pixel_to_global, device=self.image.device, dtype=torch.float64)
         self.global_to_pixel = torch.linalg.inv(self.pixel_to_global)
         self.expansion_ratio, self.padding_m = float(expansion_ratio), float(padding_m)
-        self.use_valid_mask = bool(use_valid_mask)
         self.max_side = None if max_side is None else int(max_side) // self.patch_size * self.patch_size
         self._next_crop_id = 0
         self.tile_size = tile_size
         self.tile_min_coverage = tile_min_coverage
-        self.tile_extension = (0, 0)
         if tile_size <= 0 or tile_size % patch_size or not math.isfinite(tile_gsd) or tile_gsd <= 0:
             raise ValueError('Tile size must be a positive patch multiple and GSD must be positive')
         self.output_gsd = tile_gsd
@@ -98,7 +96,6 @@ class SatelliteCropManager:
         pixels = _transform(_pixels((h, w), self.image.device), g2p @ p2g)
         sh, sw = image.shape[-2:]
         valid = ((pixels >= 0) & (pixels <= pixels.new_tensor((sw - 1, sh - 1)))).all(-1)
-        if not self.use_valid_mask and support is None: valid = torch.ones_like(valid)
         if support is not None: valid &= _sample(support[None], pixels)[0] >= 1 - 1e-6
         return _sample(image, pixels), valid
 
@@ -120,9 +117,7 @@ class SatelliteCropManager:
         signs = origin.new_tensor([[-1, -1], [-1, 1], [1, -1], [1, 1]])
         corners = center + (signs * origin.new_tensor(size_m) * .5) @ rotation.T
         grid = (corners - origin) @ axes / side
-        # In grid units each tile has area 1. Extend the footprint before filtering.
-        grid = grid.cpu().numpy()
-        footprint = np.vstack((grid, grid + self.tile_extension))
+        footprint = grid.cpu().numpy()
         left, top = np.floor(footprint.min(0)).astype(int).tolist()
         right, bottom = np.ceil(footprint.max(0)).astype(int).tolist()
         polygon = cv2.convexHull((footprint - (left, top)).astype(np.float32))

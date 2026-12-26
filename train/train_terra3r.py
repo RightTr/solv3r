@@ -47,6 +47,13 @@ def training_metrics(losses, optimizer, events):
             'learning_rates': rates, 'lr': optimizer.param_groups[0]['lr']}
 
 
+def lr_multiplier(args, base_lr, step):
+    if args.noise_steps is not None and step >= args.noise_steps:
+        return args.stage2_lr / base_lr
+    warmup = min((step + 1) / max(args.warmup, 1), 1.)
+    return warmup * .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
+
+
 def main():
     args, config = make_args()
     output = Path(__file__).resolve().parents[1] / args.output
@@ -70,17 +77,14 @@ def main():
     keep_frozen_eval(model)
     criterion = Terra3RLoss(**config['loss'], canonical_options=args.canonical_options,
                             patch_size=model.patch_size).to(device)
-    optimizer, params = build_optimizer(model, criterion, args)
+    optimizer, params = build_optimizer(model, args)
 
-    def schedule(step):
-        warmup = min((step + 1) / max(args.warmup, 1), 1.)
-        return warmup * .5 * (1. + math.cos(math.pi * step / max(args.steps, 1)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
+    schedules = [partial(lr_multiplier, args, group['lr']) for group in optimizer.param_groups]
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedules)
     start, best_score = 0, float('inf')
     if args.resume:
         start, best_score = load_training_state(args.resume, model, criterion, optimizer, scheduler, args, rank)
-        for group, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
+        for group, base_lr, schedule in zip(optimizer.param_groups, scheduler.base_lrs, schedules):
             group['lr'] = base_lr * schedule(start)
         # A new output directory tracks its own best score when the objective changes.
         if Path(args.resume).resolve().parent != output.resolve():
@@ -89,7 +93,7 @@ def main():
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
-                        trainable=f'regression_matching_then_{args.stage2}')
+                        update_unit='window', trainable=f'regression_matching_then_{args.stage2}')
         (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
 
     module = TrainingStep(model, criterion, args)
@@ -109,7 +113,7 @@ def main():
         if step == args.noise_steps:
             best_score = float('inf')
         validate = number % args.validate_every == 0 or number in (args.noise_steps, args.steps)
-        log_step = number % args.log_every == 0 or validate
+        log_step = number % args.log_every == 0 or validate or step == start
         measure = rank == 0 and log_step
         if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
             torch.cuda.reset_peak_memory_stats(device)
@@ -122,7 +126,7 @@ def main():
             events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
             losses = train(sample)
-        processed += module.rollout_info.get('graph_windows', 1)
+        processed += 1
         if measure:
             events[1].record()
         losses['total'].backward()
@@ -153,7 +157,7 @@ def main():
                            **metrics, **module.rollout_info, **peaks))
             progress.set_postfix(loss=f"{metrics['total']:.4f}", windows_s=f"{speed:.2f}")
         del losses, sample
-        if not validate:
+        if not validate and number % 250:
             continue
 
         optimizer.zero_grad(set_to_none=True)
@@ -163,6 +167,10 @@ def main():
         if rank == 0:
             save = partial(save_state, output, model, criterion, optimizer, scheduler, number, args, rank_rng)
             save(best_score=best_score)
+        if not validate:
+            dist.barrier()
+            continue
+        if rank == 0:
             model.eval()
             if streaming:
                 score = validate_stream(model, args, number, output, write_log)

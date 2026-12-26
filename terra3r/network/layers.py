@@ -40,7 +40,7 @@ def recompute(enabled, fn, *args, cache_attention=False, **kwargs):
 class ActivationCache:
     """Choose how much of each differentiable solver call to retain on this GPU."""
 
-    def __init__(self, device, state_bytes, calls, target_gib, remaining_windows):
+    def __init__(self, device, state_bytes, calls, target_gib):
         self.device = device
         self.cached = self.attention_calls = 0
         self.budget = 0
@@ -58,8 +58,7 @@ class ActivationCache:
         self.min_call_bytes = self.call_bytes // 2
         self.attention_bytes = 3 * state_bytes
         self.reserve = 4 * 2**30 + self.call_bytes
-        # All chunks stay live until the joint graph loss is backpropagated.
-        budget = (target - self.start - self.reserve) // remaining_windows - calls * state_bytes
+        budget = target - self.start - self.reserve - calls * state_bytes
         self.budget = max(0, budget)
         self.before_call = None
 

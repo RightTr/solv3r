@@ -7,6 +7,9 @@ from copy import deepcopy
 from .heads import alignment_mlp
 
 
+SAH_XY_UNIT = 256.  # crop pixels per unit of the translation readout
+
+
 def activate_phi(raw):
     gravity, yaw = raw[..., :3].float(), raw[..., 3:5].float()
     gravity = torch.where(gravity.norm(dim=-1, keepdim=True) > 1e-8, gravity,
@@ -47,14 +50,14 @@ class SatelliteAlignmentHead(nn.Module):
         # One-based (row, column) indices to zero-based pixel centres.
         xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
         local = rotate_xy(xy - origin[:, None], direction[:, None], inverse=True)
-        value_bias = self.relative_xy_proj(local / 256.)
+        value_bias = self.relative_xy_proj(local / SAH_XY_UNIT)
         # RoPE expects (row, column) in continuous patch units.
         key_pos = local.flip(-1) / self.patch_size
-        mask = mask[:, None, None, :] if mask is not None else None
+        mask = mask[:, None, None, :]
         view = self.final_frame(view, self.final_gates, mask=mask, context=spatial,
                                 pos=key_pos, value_bias=value_bias)
         delta = self.delta_head(view[:, 0]).float()
-        xy = origin + rotate_xy(delta[:, :2] * 256., direction)
+        xy = origin + rotate_xy(delta[:, :2] * SAH_XY_UNIT, direction)
         angle = delta[:, 2]
         yaw = rotate_xy(torch.stack((angle.cos(), angle.sin()), -1), direction)
         return xy, yaw, view
@@ -73,18 +76,19 @@ def project_to_satellite(points, phi):
     return phi[5].exp() * xy + phi[6:8]
 
 
+def horizontal_reference(up):
+    """Use the reconstruction Y axis when X is nearly vertical."""
+    return torch.where(up[0].abs() < .9, up.new_tensor([1., 0., 0.]), up.new_tensor([0., 1., 0.]))
+
+
 def chunk_axes(phi):
     """Rotation from the shared reconstruction basis to raster axes."""
     up = F.normalize(phi[:3], dim=0)
-    ref = torch.where(up[0].abs() < .9, up.new_tensor([1., 0., 0.]), up.new_tensor([0., 1., 0.]))
+    ref = horizontal_reference(up)
     a = F.normalize(ref - (ref @ up) * up, dim=0)
     b = torch.cross(up, a, dim=0)
     c, s = phi[3:5].unbind()
     return torch.stack((c * a + s * b, s * a - c * b, up))
-
-
-def camera_heading(axes):
-    return F.normalize(torch.where(axes[:, 2, :1].abs() < .9, axes[:, :2, 0], axes[:, :2, 1]), dim=-1)
 
 
 def project_window(state, cameras, points):

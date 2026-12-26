@@ -10,13 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dataloader import TerraDataset
 from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
-from eval.streaming import Terra3rStreaming, add_overlap_argument, chunk_indices, load_inference_model, window_tracks
-from terra3r.streaming import WINDOW_SIZE
+from eval.streaming import Terra3rStreaming, load_inference_model, window_tracks
+from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, chunk_indices
 from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
 
-def sliding(model, sample, manager, prior, dataset, index, name, options, calls, tile_history=True, graph_windows=5):
+def sliding(model, sample, manager, prior, dataset, index, name, options, calls, graph_windows=5):
     """Project every window into the first crop's pixels. Newer overlap predictions win."""
     first = sample['satellite_crop']
 
@@ -25,32 +25,32 @@ def sliding(model, sample, manager, prior, dataset, index, name, options, calls,
             # Substitutions are generated per window, so their source pixels can change.
             window['tile_memory'].features.clear()
         if window['satellite_crop'] is first:
-            window.update(satellite=sample['satellite'], satellite_context=sample.get('satellite_context'))
+            window.update(satellite=sample['satellite'], satellite_context=sample['satellite_context'])
         elif name != 'correct':
             window['scene'] = sample['scene']
             window.update(satellite_ablation_inputs(dataset, window, model.patch_size, index)[name])
-        return predict(model, window, steps, overlap=runner.overlap)
+        return predict(model, window, steps)
 
     runner = Terra3rStreaming(model, manager, prior, initial_crop=first, calls=calls,
-                              canonical_options=options, infer=infer, tile_history=tile_history, graph_windows=graph_windows)
+                              canonical_options=options, infer=infer, graph_windows=graph_windows)
     cameras = torch.full_like(sample['satellite_camera_pixels'], float('nan'), dtype=torch.float64)
     points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
     clouds = []
-    for ids in chunk_indices(len(cameras), runner.step):
+    for ids in chunk_indices(len(cameras)):
         frames = slice(ids[0], ids[-1] + 1)
         result = runner.process(sample['rgb'][frames], sample['frame_ids'][frames].tolist(),
                                 features=sample['uav_features'][frames])
         records.append(result['record'])
-        clouds.append(result['canonical']['points'][:runner.step].clone())
+        clouds.append(result['canonical']['points'][:WINDOW_STEP].clone())
         if len(clouds) > runner.graph.windows:
             clouds.pop(0)
-        start = ids[0] - (len(clouds) - 1) * runner.step
+        start = ids[0] - (len(clouds) - 1) * WINDOW_STEP
         for node, cloud in zip(runner.graph.solved[:-1], clouds[:-1]):
-            part = slice(start, start + runner.step)
-            cameras[part] = first.global_to_pixels(node.xyz[:runner.step, :2]).to(cameras)
+            part = slice(start, start + WINDOW_STEP)
+            cameras[part] = first.global_to_pixels(node.xyz[:WINDOW_STEP, :2]).to(cameras)
             points[part] = first.global_to_pixels(node.transform(cloud)[..., :2]).to(points)
-            start += runner.step
+            start += WINDOW_STEP
         node = result['current']
         cameras[frames] = first.global_to_pixels(node.xyz[:, :2]).to(cameras)
         points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])[..., :2]).to(points)
@@ -112,7 +112,7 @@ def render(model, dataset, index, config, args, out):
     results = {}
     for name, data in variants.items():
         cameras, points, records = sliding(model, {**sample, **data}, manager, prior, dataset, index,
-                                           name, options, calls, not args.no_tile_history, config.get('stream_windows', 5))
+                                           name, options, calls, config.get('stream_windows', 5))
         results[name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()
@@ -137,10 +137,8 @@ def main():
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--indices', nargs='+', type=int, default=[0])
     parser.add_argument('--max-points', type=int, default=30000)
-    parser.add_argument('--frames', type=int, default=WINDOW_SIZE, help='Frames per sample. Each extra chunk needs 8 minus overlap new frames')
+    parser.add_argument('--frames', type=int, default=WINDOW_SIZE, help='Frames per sample. Each extra chunk needs six new frames')
     parser.add_argument('--animate', action='store_true', help='Save streaming trajectory GIFs')
-    parser.add_argument('--no-tile-history', action='store_true')
-    add_overlap_argument(parser)
     args = parser.parse_args()
     resolved = json.loads((args.experiment / 'resolved_config.json').read_text())
     config = resolved['args']
@@ -152,15 +150,14 @@ def main():
                            crop_max_side=config['crop_max_side'], crop_seed=config['seed'],
                            **crop)
     state = torch.load(args.checkpoint or args.experiment / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
-    model = load_inference_model(state['model'], resolved.get('model', {}), overlap=args.overlap)
+    model = load_inference_model(state['model'], resolved.get('model', {}))
     step = state.get('step', 0)
     del state
     model.to(args.device).eval()
     out = args.out or args.experiment / f'satellite_ablation_step{step}'
     out.mkdir(parents=True, exist_ok=True)
     rows = [render(model, dataset, i, config, args, out) for i in args.indices]
-    summary = dict(checkpoint_step=step, tile_history=not args.no_tile_history,
-                   windows=rows)
+    summary = dict(checkpoint_step=step, windows=rows)
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 

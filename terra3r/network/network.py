@@ -18,7 +18,6 @@ from .matching import SatelliteMatchingHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
-from ..streaming import DEFAULT_OVERLAP, window_step
 from ..pose_graph import PoseConfidence
 
 _RESNET_MEAN = [0.485, 0.456, 0.406]
@@ -37,11 +36,8 @@ class Terra3RNetwork(nn.Module):
     """
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, tile_size=252,
-                 overlap=DEFAULT_OVERLAP):
+                 head_heads=6, decode_chunk_size=8, tile_size=252):
         super().__init__()
-        window_step(overlap)
-        self.overlap = overlap
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
         self.patch_start_idx = 1 + num_register_tokens
@@ -82,9 +78,6 @@ class Terra3RNetwork(nn.Module):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder((images - self._mean) / self._std)
 
-    def encode_satellite(self, images, features=None, **kwargs):
-        return self.satellite_encoder(images, features=features, **kwargs)
-
     def view_tokens(self, S):
         """Camera and register tokens (S, 5, C); view 0 is the reference."""
         reference, other = self.camera_token[0].split(1)
@@ -97,38 +90,16 @@ class Terra3RNetwork(nn.Module):
         special = torch.zeros(S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
         return torch.cat([special, pos], dim=1)
 
-    def satellite_tokens(self, satellite):
-        return self.satellite_encoder.tile_tokens(satellite, self.position_getter)
-
     def decode_matching(self, z, sat, x0, encoded, coords):
         start = self.patch_start_idx
         descriptors = self.matching_head(z[:, start:], sat[0, 1:], x0[:, start:], encoded['anchor_features'])
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
-    def solve(self, x0, pos, satellite, image_hw, calls=16,
-              initial_z=None, satellite_mask=None, alignment_init=None):
-        """Solve one window, optionally continuing a streaming tile memory."""
-        sat0, sat_pos = self.satellite_tokens(satellite)
-        encoder = self.satellite_encoder
-        if satellite_mask is None:
-            satellite_mask = encoder.tile_mask(satellite, None)
-        initial = encoder.restore(satellite, sat0)
-        z, sat = self.solve_iterations(x0, pos, initial, sat_pos, satellite_mask, calls=calls,
-                                       initial_z=initial_z, satellite0=sat0)
-        encoder.remember(satellite, sat, satellite_mask)
-        output = self.decode_aligned(z, pos, sat, sat_pos, satellite,
-                                     satellite_mask, alignment_init, image_hw)
-        return z, output
-
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, confidence=True):
         """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
-        h, w = (n * self.patch_size for n in encoded['grid_size'])
-        if prior is None:
-            prior = [0., 0., -1., 1., 0., math.log(256.), (w - 1) / 2, (h - 1) / 2]
-        prior = torch.as_tensor(prior, device=z.device, dtype=torch.float32).reshape(8)
         output = self.decode(z, *image_hw, pos)
-        valid = mask[:, 1:] if mask is not None else None
+        valid = mask[:, 1:]
         xy, yaw, view = self.alignment_head(sat[:, :1], sat[:, 1:], coords[:, 1:], valid, prior)
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         state = output['geo_state'] = dict(alignment_init=prior, satellite_height=height[0])
@@ -137,54 +108,47 @@ class Terra3RNetwork(nn.Module):
             state.update(self.confidence.absolute(output['camera_tokens'], view[0, 0]))
         return output
 
-    def decode_satellite_height(self, satellite, satellite_pos, encoded, mask=None):
+    def decode_satellite_height(self, satellite, satellite_pos, encoded, mask):
         """Tile batches share a single global height transformer and map coordinate frame."""
         patches, pos = satellite[:, 1:], satellite_pos[:, 1:]
         # Keep the DINO skip local to the height decoder.
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
         grid_hw = encoded['grid_size']
-        valid = mask[0, 1:] if mask is not None else None
+        valid = mask[0, 1:]
         return self.satellite_height_head.tiled_height(
             patches, pos, valid, grid_hw, self.satellite_encoder.side, self.decode_chunk_size)
 
-    def solve_uav_only(self, x0, pos, calls=16):
-        """Run the original solver without a satellite state."""
-        return self.solve_iterations(x0, pos, calls=calls)[0]
-
     def solver_step(self, z, pos, satellite, satellite_pos, satellite_mask, metrics, uav_inj, sat_inj):
-        """One UAV update with optional bidirectional satellite attention."""
+        """One UAV update with bidirectional satellite attention."""
         block = self.block
         batch, views, patches, dim = z.shape
         frame = block.frame_attn(z.flatten(0, 1) + uav_inj, block.g_frame, pos.flatten(0, 1))
         frame = frame.reshape(batch, views, patches, dim)
-        if satellite is not None:
-            state = satellite + sat_inj
-            satellite, frame = self.refiner(block, frame, state, satellite_pos, satellite_mask, metrics)
+        satellite, frame = self.refiner(block, frame, satellite + sat_inj, satellite_pos, satellite_mask, metrics)
         uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
         return block._rescale(uav).reshape(batch, views, patches, dim), satellite
 
-    def solve_iterations(self, x0, pos, satellite=None, satellite_pos=None, satellite_mask=None, calls=16,
-                         initial_z=None, satellite0=None, cross_metrics=None, cache=None):
-        z = x0 if initial_z is None else initial_z
-        single = z.ndim == 3
-        if single:
-            z, x0, pos = z.unsqueeze(0), x0.unsqueeze(0), pos.unsqueeze(0)
+    def solve(self, x0, pos, encoded, satellite_mask, calls, *, initial_z=None, cross_metrics=None, cache=None):
+        """Solve one window, injecting static DINO tokens at each iteration and tile history once."""
+        base, satellite_pos = self.satellite_encoder.tile_tokens(encoded, self.position_getter)
+        satellite = self.satellite_encoder.restore(encoded, base)
+        z = (x0 if initial_z is None else initial_z).unsqueeze(0)
+        pos = pos.unsqueeze(0)
         norm = self.block.inj_norm
-        uav_inj = self.block.inj(norm(x0.flatten(0, 1)))
-        base = satellite if satellite0 is None else satellite0
-        sat_inj = self.refiner.satellite_inj(norm(base)) if base is not None else None
+        uav_inj = self.block.inj(norm(x0))
+        sat_inj = self.refiner.satellite_inj(norm(base))
         for i in range(calls):
-            metrics = cross_metrics if i == calls - 1 and satellite is not None else None
+            metrics = cross_metrics if i == calls - 1 else None
             checkpoint, save_attention = cache.policy() if cache is not None else (False, False)
             z, satellite = recompute(checkpoint, self.solver_step,
                                      z, pos, satellite, satellite_pos, satellite_mask, metrics,
                                      uav_inj, sat_inj, cache_attention=save_attention)
             if metrics is not None:
-                valid = satellite_mask[..., None] if satellite_mask is not None else torch.ones_like(satellite[..., :1])
+                valid = satellite_mask[..., None]
                 metrics['satellite_state_rms'] = ((satellite.float().square() * valid).sum() /
                                                   (valid.sum() * satellite.size(-1))).sqrt().detach()
                 metrics['uav_state_rms'] = z.float().square().mean().sqrt().detach()
-        return (z[0] if single else z), satellite
+        return z[0], satellite, satellite_pos
 
     # ------------------------------------------------------------------ outputs
     def decode_geometry(self, features, pose_enc):

@@ -1,5 +1,7 @@
 """Clip-level streaming training and fixed-trajectory evaluation."""
 import json
+from dataclasses import replace
+from itertools import accumulate, pairwise
 from pathlib import Path
 from random import Random
 
@@ -8,45 +10,71 @@ from torch.utils.data import DataLoader, DistributedSampler, Subset
 
 from dataloader import TerraDataset
 from eval.streaming import CropOutsideMap, Terra3rStreaming
-from terra3r.streaming import WINDOW_SIZE, chunk_indices, next_window_state, window_step
+from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.pose_graph import Sim3Graph
 
 
+def training_starts(seed, windows, min_overlap):
+    """Sample each overlap independently before requesting the clip from disk."""
+    if windows == 1:
+        return [0]
+    rng = Random(seed)
+    steps = (WINDOW_SIZE - rng.randrange(min_overlap, WINDOW_SIZE) for _ in range(windows - 1))
+    return list(accumulate(steps, initial=0))
+
+
 class StreamClip:
-    """Carry detached network states and a differentiable graph through one clip."""
-    def __init__(self, manager, crop, prior, overlap, windows):
-        self.manager, self.crop, self.prior = manager, crop, prior
-        self.step = window_step(overlap)
-        self.overlap = overlap
-        self.graph = Sim3Graph(overlap, windows)
+    """Keep graph measurements and recurrent states between optimizer updates."""
+    def __init__(self, starts):
+        self.starts = starts
+        self.graph = Sim3Graph(len(starts))
         self.feature_tail = None
         self.memory = TileMemory(device='cuda')
         self.offset = None
-        self.index = 0
+        self.gt_scales = []
 
     @torch.no_grad()
-    def advance(self, current, canonical, offset, info):
-        self.offset = offset
-        self.prior, self.footprint = next_window_state(current, canonical, self.prior, self.step)
+    def advance(self, current, canonical, z, x0, info):
         xy = current.xyz[:, :2]
-        if self.index:
+        if self.overlap:
             info['overlap_change_m'] = float((xy[:self.overlap] - self.previous_xy).norm(dim=-1).mean())
-        self.previous_xy = xy[self.step:].clone()
-        self.index += 1
+        step = self.next_step
+        if step < WINDOW_SIZE:
+            self.offset = z[step:] - x0[step:]
+            self.prior, self.footprint = next_window_state(current, canonical, self.prior, step)
+            self.previous_xy = xy[step:].clone()
 
-    def windows(self, clip):
-        for ids in chunk_indices(len(clip['rgb']), self.step):
-            if self.index:
-                self.crop = self.manager.crop_from_points(self.footprint, self.prior.heading, center_xy=self.prior.xy)
-                if self.crop is None:
-                    break
-            frames = slice(ids[0], ids[-1] + 1)
-            sample = {key: clip[key][frames] for key in ('rgb', 'absolute_poses', 'depth', 'K')}
+    def windows(self, clip, initializer, noise_max_m):
+        crop, self.prior = TerraDataset.noisy_crop(clip, initializer)
+        # Half of the clips follow the predicted trajectory without further noise.
+        shock = -1
+        if noise_max_m and torch.rand((), generator=initializer.generator) < .5:
+            shock = int(torch.randint(1, len(self.starts), (), generator=initializer.generator))
+        anchors = clip['absolute_poses'][self.starts]
+        for i, (start, stop) in enumerate(pairwise(self.starts + [len(clip['rgb'])])):
+            self.index = i
+            self.overlap = len(self.offset) if i else 0
+            self.next_step = stop - start
+            if i:
+                # Keep the predicted footprint and SAH prior in the same translated frame.
+                shift = initializer.sample_xy_offset(noise_max_m if i == shock else 0.)
+                self.noise_m = float(shift.norm())
+                self.prior = replace(self.prior, xy=self.prior.xy + shift)
+                crop = initializer.manager.crop_from_points(
+                    self.footprint + shift, self.prior.heading, center_xy=self.prior.xy)
+            if crop is None:
+                break
+            frames = slice(start, start + WINDOW_SIZE)
+            sample = {key: clip[key][frames] for key in ('rgb', 'absolute_poses', 'depth', 'K', 'frame_ids')}
             poses = sample['absolute_poses']
             sample['poses'] = (torch.linalg.inv(poses[:1]) @ poses).float()
-            TerraDataset.supervise_crop(sample, self.manager, self.crop, self.prior)
-            sample.update(stream=self, tile_memory=self.memory, overlap_offset=self.offset)
+            self.prior_error_m = float((self.prior.xy - poses[0, :2, 3]).norm())
+            if not i:
+                self.noise_m = self.prior_error_m
+            TerraDataset.supervise_crop(sample, initializer.manager, crop, self.prior)
+            sample.update(stream=self, tile_memory=self.memory, overlap_offset=self.offset,
+                          clip_origin_z=anchors[0, 2, 3], anchor_poses=anchors[:i + 1])
             yield sample
 
 
@@ -72,36 +100,37 @@ def validation_windows(args):
 def training_clips(args, start):
     paths = json.loads(Path(args.split).read_text())['train']
     streaming = start >= args.noise_steps
-    lengths = {k: WINDOW_SIZE + window_step(k) * (args.stream_windows - 1) for k in args.stream_overlaps}
-    dataset = window_dataset(args, paths, args.stride, max(lengths.values()) if streaming else WINDOW_SIZE)
-    # Stage 1 workers build independent crops. Stage 2 crops follow predictions on the host.
+    # Index starts that fit the longest draw, but decode only the frames used.
+    windows = args.stream_windows if streaming else 1
+    frames = WINDOW_SIZE + (WINDOW_SIZE - args.min_train_overlap) * (windows - 1)
+    dataset = window_dataset(args, paths, args.stride, frames)
+    # Stage 2 shares the map and tile memory across windows on the host.
     source = dataset.dataset if streaming else dataset
     sampler = DistributedSampler(source, seed=args.seed)
     requests = []
     loader = DataLoader(source, sampler=requests, batch_size=None,
                         persistent_workers=args.num_workers > 0, **loader_options(args))
-    epoch, skip = divmod(start - args.noise_steps if streaming else start, len(sampler))
+    clips_done = (start - args.noise_steps) // args.stream_windows if streaming else start
+    epoch, skip = divmod(clips_done, len(sampler))
     while True:
         sampler.set_epoch(epoch)
+        epoch_seed = args.seed + epoch * len(dataset)
         indices = list(sampler)[skip:]
+        starts = [training_starts(epoch_seed + i, windows, args.min_train_overlap) for i in indices]
+        requests[:] = [(i, s[-1] + WINDOW_SIZE, epoch_seed + i, args.max_frame_step) for i, s in zip(indices, starts)]
         if streaming:
-            epoch_seed = args.seed + epoch * len(dataset)
-            overlaps = [Random(epoch_seed + i).choice(args.stream_overlaps) for i in indices]
-            requests[:] = [(i, lengths[k]) for i, k in zip(indices, overlaps)]
-            for i, overlap, clip in zip(indices, overlaps, loader):
-                manager, crop, prior = dataset.initial_crop(clip, epoch_seed + i)
-                if crop is not None:
-                    yield dict(stream=StreamClip(manager, crop, prior, overlap, args.stream_windows), clip=clip)
+            for i, s, clip in zip(indices, starts, loader):
+                initializer = dataset.crop_initializer(clip, epoch_seed + i)
+                yield from StreamClip(s).windows(clip, initializer, args.stream_xy_noise_max_m)
         else:
-            requests[:] = [(i, WINDOW_SIZE, epoch) for i in indices]
             yield from loader
         epoch += 1
         skip = 0
 
 
-def _seam_rmse(error, stride):
+def _seam_rmse(error):
     # Newer windows replace all shared frames.
-    jumps = error.diff(dim=0)[stride - 1:-(WINDOW_SIZE - stride):stride]
+    jumps = error.diff(dim=0)[WINDOW_STEP - 1:-OVERLAP:WINDOW_STEP]
     return float(jumps.square().sum(-1).mean().sqrt()) if len(jumps) else None
 
 
@@ -111,8 +140,7 @@ def validate_stream(model, args, step, output, write_log):
     for path in json.loads(Path(args.split).read_text())['val']:
         paths.setdefault(Path(path).parent.name, path)
     lengths = args.stream_val_windows
-    stride = window_step(model.overlap)
-    longest = WINDOW_SIZE + stride * (max(lengths.values()) - 1)
+    longest = WINDOW_SIZE + WINDOW_STEP * (max(lengths.values()) - 1)
     dataset = window_dataset(args, list(paths.values()), stride=longest, frames=longest)
     rows = []
     for i, (scene, indices) in enumerate(dataset.dataset.indices_by_scene.items()):
@@ -121,17 +149,17 @@ def validate_stream(model, args, step, output, write_log):
         manager, crop, prior = dataset.initial_crop(sample, args.seed + i)
         sequence, frame_ids = dataset.dataset.index[index]
         count = lengths.get(scene, lengths['default'])
-        ids = frame_ids[:WINDOW_SIZE + stride * (count - 1)]
+        ids = frame_ids[:WINDOW_SIZE + WINDOW_STEP * (count - 1)]
         poses = dataset.dataset.load_poses(sequence)
         truth = torch.stack([torch.as_tensor(poses[k][0][:3, 3]) for k in ids])
         runner = Terra3rStreaming(model, manager, prior, initial_crop=crop, calls=args.solver_calls,
                                   canonical_options=args.canonical_options, graph_windows=args.stream_windows)
         changes, observations = [], []
         images = sample['rgb']
-        for j, group in enumerate(chunk_indices(len(ids), stride)):
+        for j, group in enumerate(chunk_indices(len(ids))):
             frames = ids[group[0]:group[-1]+1]
             if j:
-                images = torch.cat((images[stride:], dataset.dataset.load_images(sequence, frames[WINDOW_SIZE - stride:])))
+                images = torch.cat((images[WINDOW_STEP:], dataset.dataset.load_images(sequence, frames[OVERLAP:])))
             try:
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     result = runner.process(images.cuda(), frames)
@@ -140,7 +168,7 @@ def validate_stream(model, args, step, output, write_log):
             record = result['record']
             changes.extend(record['overlap_error_m'])
             anchor = runner.raw_trajectory[frames[0]]
-            observations.append((float((anchor - truth[j * stride, :2]).norm()), record['xy_conf'] ** -.5))
+            observations.append((float((anchor - truth[j * WINDOW_STEP, :2]).norm()), record['xy_conf'] ** -.5))
             del result
         xyz = torch.stack(list(runner.xyz.values()))
         track = xyz[:, :2]
@@ -149,12 +177,12 @@ def validate_stream(model, args, step, output, write_log):
         row = dict(scene=scene, windows=runner.windows, requested=count, frames=len(track),
                    prior_m=float((prior.xy - target[0]).norm()), xy_m=float(error.norm(dim=-1).mean()),
                    end_m=float(error[-1].norm()), overlap_m=sum(changes)/len(changes) if changes else None,
-                   seam_rmse_m=_seam_rmse(error, stride))
+                   seam_rmse_m=_seam_rmse(error))
         gt_z = truth[:len(track), 2]
         row.update(relative_z_mae_m=float((xyz[:, 2] - (gt_z - gt_z[0])).abs().mean()))
         raw = torch.stack(list(runner.raw_trajectory.values())) - target
         row.update(raw_xy_m=float(raw.norm(dim=-1).mean()),
-                   raw_seam_rmse_m=_seam_rmse(raw, stride))
+                   raw_seam_rmse_m=_seam_rmse(raw))
         row['xy_coverage95'] = sum(err <= 2.447747 * sigma for err, sigma in observations) / len(observations)
         print('stream_val', step, row, flush=True)
         row['anchor_error_sigma_m'] = observations

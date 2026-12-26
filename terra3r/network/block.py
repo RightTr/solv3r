@@ -84,16 +84,16 @@ class SatelliteCrossBlock(nn.Module):
         self.satellite_global.load_state_dict(block.global_attn.state_dict())
         self.global_gates.copy_(block.g_global)
 
-    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask=None, metrics=None):
+    def forward(self, block, uav_frame, sat_input, satellite_pos, satellite_mask, metrics=None):
         """Update the recurrent satellite state after frame attention."""
         dim = uav_frame.shape[-1]
         batch = sat_input.shape[0]
         uav = uav_frame.reshape(batch, -1, dim)
-        attention_mask = satellite_mask[:, None, None, :] if satellite_mask is not None else None
+        attention_mask = satellite_mask[:, None, None, :]
         sat = self.satellite_cross(sat_input, context=uav)
         if metrics is not None:
             update = sat - sat_input
-            valid = satellite_mask[..., None] if satellite_mask is not None else 1
+            valid = satellite_mask[..., None]
             metrics['sat_cross_update_ratio'] = ((update.float() * valid).norm() /
                                                   (sat_input.float() * valid).norm().clamp_min(1e-8)).detach()
         # Write the satellite state updated from UAV features back into UAV.
@@ -104,10 +104,7 @@ class SatelliteCrossBlock(nn.Module):
             metrics['uav_cross_update_ratio'] = (uav_update.float().norm() / uav.float().norm().clamp_min(1e-8)).detach()
         uav = uav + uav_update
         sat = self.satellite_global(sat, self.global_gates, satellite_pos, attention_mask)
-        if satellite_mask is None:
-            sat = block._rescale(sat)
-        else:
-            rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)
-            rms = (rms / (satellite_mask.sum(1)[:, None, None] * dim)).clamp_min(1e-12).sqrt()
-            sat = sat * (block.target_rms[3] / rms).to(sat.dtype)
+        rms = (sat.float().square() * satellite_mask[..., None]).sum((1, 2), keepdim=True)
+        rms = (rms / (satellite_mask.sum(1)[:, None, None] * dim)).clamp_min(1e-12).sqrt()
+        sat = sat * (block.target_rms[3] / rms).to(sat.dtype)
         return sat, uav.reshape_as(uav_frame)

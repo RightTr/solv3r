@@ -7,14 +7,8 @@ from .satellite.initializer import roll_pitch_from_up
 
 
 WINDOW_SIZE = 8
-MIN_OVERLAP = 2
-DEFAULT_OVERLAP = WINDOW_SIZE - 1
-
-
-def window_step(overlap):
-    if type(overlap) is not int or not MIN_OVERLAP <= overlap < WINDOW_SIZE:
-        raise ValueError(f'Expected integer overlap between {MIN_OVERLAP} and {WINDOW_SIZE - 1}')
-    return WINDOW_SIZE - overlap
+OVERLAP = 2
+WINDOW_STEP = WINDOW_SIZE - OVERLAP
 
 
 @torch.no_grad()
@@ -25,15 +19,15 @@ def window_features(model, images, tail=None):
     return torch.cat((tail, model.encode_images(images[len(tail):])))
 
 
-def chunk_indices(count, step):
+def chunk_indices(count):
     """Yield complete eight-frame windows."""
-    for start in range(0, count - WINDOW_SIZE + 1, step):
+    for start in range(0, count - WINDOW_SIZE + 1, WINDOW_STEP):
         yield list(range(start, start + WINDOW_SIZE))
 
 
 @torch.no_grad()
-def next_window_state(node, canonical, prior, step):
-    """Frame at step starts the next window. Estimate local clearance from the surface."""
+def next_window_state(node, canonical, prior, step=WINDOW_STEP):
+    """Use the first shared camera and the shared footprint for the next window."""
     positions = node.xyz
     xyz = positions.cpu()
     if not torch.isfinite(xyz).all():
