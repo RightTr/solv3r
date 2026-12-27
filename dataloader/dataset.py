@@ -49,11 +49,13 @@ class TerraDataset(Dataset):
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
                  tile_size=252, tile_gsd=.2, tile_angle_deg=0.,
-                 initial_padding_m=None, tile_min_coverage=0.):
+                 initial_padding_m=None, tile_min_coverage=0., tile_gsd_range=None):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size)
-        self.tile_options = dict(tile_size=tile_size, tile_gsd=tile_gsd, tile_angle_deg=tile_angle_deg,
+        self.tile_gsd = tile_gsd
+        self.tile_gsd_range = tile_gsd_range
+        self.tile_options = dict(tile_size=tile_size, tile_angle_deg=tile_angle_deg,
                                  tile_min_coverage=tile_min_coverage)
         self.crop_max_side = int(crop_max_side)
         self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
@@ -129,7 +131,11 @@ class TerraDataset(Dataset):
         pixel_to_global = torch.tensor(((dx, 0., xmin + .5 * dx),
                                         (0., -dy, ymax - .5 * dy),
                                         (0., 0., 1.)), dtype=torch.float64)
-        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14,
+        # Resample the original DOP directly onto one fixed grid per clip, including DINO context.
+        gsd = self.tile_gsd
+        if self.tile_gsd_range is not None:
+            gsd = Random(f'gsd:{sample_seed}').uniform(*self.tile_gsd_range)
+        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, tile_gsd=gsd,
                                        expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
                                        max_side=self.crop_max_side, **self.tile_options)
         return PriorAssistedInitializer(

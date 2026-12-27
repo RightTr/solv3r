@@ -235,6 +235,14 @@ independently from symmetric uniform distributions. The default limits are
 ground. Set any limit to zero to disable that error. The same noisy orientation drives
 tile selection and initial SAH readout. Training resamples each epoch.
 
+Training samples the satellite GSD uniformly from `train.tile_gsd_range`
+(0.15–0.30 m/px) once per clip. All windows in a clip share the same tile
+grid and cache. The cropper bilinearly samples the original orthophoto at
+that spacing for both active tiles and their DINO neighbours. Camera, point,
+height and scale targets use the same GSD. Training logs record it as
+`satellite_gsd`. Validation and inference keep `satellite_crop.tile_gsd`
+(0.20 m/px) by default.
+
 Later training windows inherit the predicted pose and footprint from the
 previous window (raw in R³ mode, optimized in graph mode). With probability
 0.5, one randomly chosen later window gets an XY shift uniform over a disk of radius
@@ -258,8 +266,17 @@ as S × 3 up vectors in camera and shared reconstruction coordinates.
 `frame_log_scale` is S × 1 and stores the log of pixels per canonical unit. The shared transform uses the
 aggregated gravity and scale for all projections and graph observations.
 
-The logs report per-frame means of `gravity_error_deg` and
-`scale_rel_error` (a fraction). These diagnostics run without gradients.
+Both stages supervise each frame before aggregation. `geo_gravity` is the
+mean chordal distance between the predicted and GT up vectors in the camera
+frame. `geo_gravity_consistency` is the mean distance of each rotated up
+vector from the normalized chunk mean in shared reconstruction coordinates.
+Gradients flow through both the individual vectors and their shared mean.
+`geo_scale` is the mean absolute error in log pixel scale. Each frame
+uses the same target, the log of the first camera's median GT surface range
+in metres divided by GSD. Their combined contribution to `geo_total` is
+`0.5 * (geo_gravity + 0.1 * geo_gravity_consistency) + 0.5 * geo_scale`.
+The logs also report `gravity_error_deg` and `scale_rel_error` (a fraction)
+as detached diagnostics.
 
 The frozen DINO encoder interpolates its pretrained position table over
 each 3×3 neighbourhood. Each tile always uses the centre of that grid.

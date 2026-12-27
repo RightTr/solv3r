@@ -2,7 +2,7 @@
 from torch import nn
 
 from .satellite import satellite_height_loss, satellite_loss
-from .geometry import gravity_scale_metrics, relative_geometry_loss
+from .geometry import relative_geometry_loss
 from .matching import matching_loss
 from ..network.cameras import canonicalize_geometry
 
@@ -25,5 +25,4 @@ class Terra3RLoss(nn.Module):
         auxiliary = matching_loss(outputs['geo_state']['matching'], targets, self.patch_size)
         total = (geometry['geo_total'] + alignment['sat_total'] + height['sat_height_total']
                  + 0.1 * auxiliary['match_loss'])
-        metrics = gravity_scale_metrics(outputs, targets, geometry['geo_gt_scale_m'])
-        return {'total': total, **geometry, **alignment, **height, **auxiliary, **metrics}
+        return {'total': total, **geometry, **alignment, **height, **auxiliary}

@@ -109,33 +109,38 @@ def _canonical_loss(outputs, gt_points, gt_pose, pred_pose, depth, valid, canoni
             'geo_canonical_valid': total.new_tensor(1.), 'geo_gt_scale_m': gt['scale']}
 
 
-@torch.no_grad()
-def gravity_scale_metrics(outputs, targets, gt_scale_m):
-    """Report per-frame errors independently of the training objective."""
+def _gravity_scale_loss(outputs, targets, gt_scale_m):
+    """Supervise camera-frame predictions and agreement in the shared frame."""
     # Each GT camera-to-world rotation expresses map +Z in its third row.
     up = targets['absolute_poses'][:, 2, :3].float()
     valid_up = torch.isfinite(up).all(-1) & (up.norm(dim=-1) > 1e-8)
     up = torch.where(valid_up[:, None], up, 0.)
     chord = (outputs['frame_gravity_camera'].float() - up).norm(dim=-1)
-    angle = torch.rad2deg(2 * (chord * .5).clamp_max(1).asin())
+    angle = torch.rad2deg(2 * (chord.detach() * .5).clamp_max(1).asin())
+    # Each frame has already been rotated into the chunk's coordinate system.
+    consistency = (outputs['frame_gravity'].float() - outputs['gravity'].float()).norm(dim=-1).mean()
 
     # All views share the reference camera’s metric scale.
     gt_scale_m = gt_scale_m.reshape(())
     log_scale = outputs['frame_log_scale'].float().squeeze(-1)
     gsd = targets['satellite_gsd'].float().reshape(())
     valid_scale = torch.isfinite(gt_scale_m) & (gt_scale_m > 0) & torch.isfinite(gsd) & (gsd > 0)
-    log_target = torch.where(valid_scale, gt_scale_m / gsd, 1.).log().expand_as(log_scale)
-    relative = (log_scale - log_target).expm1().abs()
+    log_target = torch.where(valid_scale, gt_scale_m / gsd, 1.).log()
+    log_error = log_scale - log_target
     valid_scale = valid_scale.expand_as(log_scale)
-    return {'gravity_error_deg': _mean(angle, valid_up), 'scale_rel_error': _mean(relative, valid_scale)}
+    return {'geo_gravity': _mean(chord, valid_up), 'geo_gravity_consistency': consistency,
+            'geo_scale': _mean(log_error.abs(), valid_scale),
+            'gravity_error_deg': _mean(angle, valid_up),
+            'scale_rel_error': _mean(log_error.detach().expm1().abs(), valid_scale)}
 
 
 @torch.autocast(device_type='cuda', enabled=False)
 @torch.autocast(device_type='cpu', enabled=False)
 def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=10., ray_weight=1.,
                            translation_weight=1., rotation_weight=1., normal_weight=.1,
-                           normal_depth_threshold=.05, canonical_weight=1., canonical=None, canonical_options=None):
-    """Six relative terms plus direct supervision in the shared canonical UAV gauge.
+                           normal_depth_threshold=.05, canonical_weight=1., gravity_weight=.5, scale_weight=.5,
+                           canonical=None, canonical_options=None, gravity_consistency_weight=.1):
+    """Relative and canonical geometry with per-frame gravity and log-scale supervision.
 
     World pointmaps are transformed by each predicted C2W pose before local
     supervision. Pose translations share their pointmap's normalization factor.
@@ -198,9 +203,12 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
         relative = _point_error(scale * pred_relative, gt_relative, valid[i])
     normal = _normal_loss(local, gt_points, valid, clean_depth, normal_depth_threshold)
     quaternion = .1 * F.relu(1. - quat_norm).square().mean()
+    direct = _gravity_scale_loss(outputs, targets, canonical_metrics['geo_gt_scale_m'])
     total = (point_weight * point + relative_weight * relative + ray_weight * ray +
              translation_weight * translation + rotation_weight * (rotation + quaternion) + normal_weight * normal +
-             canonical_weight * canonical_metrics['geo_canonical'])
+             canonical_weight * canonical_metrics['geo_canonical'] +
+             gravity_weight * (direct['geo_gravity'] + gravity_consistency_weight * direct['geo_gravity_consistency']) +
+             scale_weight * direct['geo_scale'])
     return {'geo_total': total, 'geo_point': point, 'geo_relative': relative, 'geo_ray': ray,
             'geo_translation': translation, 'geo_rotation': rotation, 'geo_normal': normal,
-            'geo_quaternion': quaternion, 'geo_alignment_scale': scale, **canonical_metrics}
+            'geo_quaternion': quaternion, 'geo_alignment_scale': scale, **canonical_metrics, **direct}

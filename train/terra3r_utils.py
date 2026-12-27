@@ -141,7 +141,8 @@ class TrainingStep(torch.nn.Module):
 
     def forward(self, sample):
         ids = sample['frame_ids']
-        self.rollout_info = dict(first_frame=int(ids[0]), frame_step=int(ids[1] - ids[0]))
+        self.rollout_info = dict(first_frame=int(ids[0]), frame_step=int(ids[1] - ids[0]),
+                                 satellite_gsd=float(sample['satellite_gsd']))
         device = next(self.model.parameters()).device
         sample = move(sample, device)
         model, stream = self.model, sample.get('stream')

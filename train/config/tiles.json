@@ -13,6 +13,7 @@
     "stage2": "graph",
     "stride": 6,
     "max_frame_step": 5,
+    "tile_gsd_range": [0.15, 0.30],
     "image_size": [
       252,
       448
@@ -60,6 +61,9 @@
       "rotation_weight": 1.0,
       "normal_weight": 0.1,
       "canonical_weight": 1.0,
+      "gravity_weight": 0.5,
+      "gravity_consistency_weight": 0.1,
+      "scale_weight": 0.5,
       "normal_depth_threshold": 0.05
     }
   },

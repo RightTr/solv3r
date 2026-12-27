@@ -85,9 +85,10 @@ def loader_options(args):
     return options
 
 
-def window_dataset(args, paths, stride, frames=WINDOW_SIZE):
+def window_dataset(args, paths, stride, frames=WINDOW_SIZE, *, tile_gsd_range=None):
     return TerraDataset(paths, frames=frames, stride=stride, image_size=args.image_size,
-                        crop_max_side=args.crop_max_side, crop_seed=args.seed, **args.satellite_crop)
+                        crop_max_side=args.crop_max_side, crop_seed=args.seed,
+                        tile_gsd_range=tile_gsd_range, **args.satellite_crop)
 
 
 def validation_windows(args):
@@ -103,7 +104,8 @@ def training_clips(args, start):
     # Index starts that fit the longest draw, but decode only the frames used.
     windows = args.stream_windows if streaming else 1
     frames = WINDOW_SIZE + (WINDOW_SIZE - args.min_train_overlap) * (windows - 1)
-    dataset = window_dataset(args, paths, args.stride, frames)
+    dataset = window_dataset(args, paths, args.stride, frames,
+                             tile_gsd_range=getattr(args, 'tile_gsd_range', None))
     # Stage 2 shares the map and tile memory across windows on the host.
     source = dataset.dataset if streaming else dataset
     sampler = DistributedSampler(source, seed=args.seed)
