@@ -17,7 +17,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_rope_v6'
+_ARCHITECTURE = 'terra_ortho_projection_rope_v7'
 
 
 def remap_checkpoint(state_dict):

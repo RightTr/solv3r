@@ -89,8 +89,8 @@ class Terra3RNetwork(nn.Module):
         else:
             output = self.decode(z, *image_hw, pos)
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
-        xy, yaw, agl = self.alignment_head(sat[:, :1], patches, positions, valid,
-                                           prior, output['reference_up'], agl_px)
+        xy, yaw, agl = self.alignment_head(sat[:, :1], patches, positions, valid, prior,
+                                           output['reference_up'], agl_px, output['reference_focal'], image_hw)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
         if alignment_only:
@@ -147,11 +147,12 @@ class Terra3RNetwork(nn.Module):
         # Keep the small C2W rotation in FP32 even under autocast.
         up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
         gravity = F.normalize(up_world.mean(0), dim=-1)
-        # Express the shared visual up vector in camera 0 for the DOP intersection.
+        # Use camera 0's predicted tilt and normalized focal lengths for map projection.
         reference_up = (c2w[0, :3, :3].detach() * gravity.detach()[:, None]).sum(0)
         return {
             "gravity": gravity, "log_scale": log_scale,
             "reference_up": reference_up,
+            "reference_focal": focal[0],
             "frame_gravity_camera": up_camera,
             "frame_log_scale": frame_log_scale,
         }

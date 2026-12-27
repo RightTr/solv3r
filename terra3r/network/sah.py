@@ -45,13 +45,22 @@ def chunk_axes(phi):
 
 
 @torch.no_grad()
-def _optical_ray(prior_up, reference_up):
-    """Camera +Z in the prior heading basis, using the predicted tilt."""
+def _project_keys(xy, prior, reference_up, agl_px, focal, grid_hw):
+    """Project the map plane to continuous (row, column) offsets from the principal point."""
+    # Preserve the prior's heading convention while using the visual estimate of tilt.
     up = F.normalize(reference_up.float(), dim=0)
-    ref = horizontal_reference(prior_up)
+    ref = horizontal_reference(prior[:3])
     right = F.normalize(ref - (ref * up).sum() * up, dim=0)
     down = torch.cross(right, up, dim=0)
-    return torch.stack((right[2], down[2])), -up[2]
+    local = rotate_xy(xy - prior[6:8], prior[3:5], inverse=True)
+    # Horizontal distances and height share the same map-pixel unit, so GSD cancels.
+    xyz = local[..., :1] * right + local[..., 1:] * down - agl_px * up
+    depth = xyz[..., 2]
+    # Keep context outside the image for noisy priors, but bound phases near the horizon.
+    uv = xyz[..., :2] * focal / depth.clamp_min(1e-6)[..., None]
+    u, v = uv.clamp(-1., 1.).unbind(-1)
+    rows, cols = grid_hw
+    return torch.stack((v * rows, u * cols), -1), depth > 0
 
 
 class HeightCorrection(nn.Module):
@@ -66,12 +75,12 @@ class HeightCorrection(nn.Module):
 
     def forward(self, view, agl_px):
         raw = self.delta(F.gelu(self.visual(view))).float().squeeze()
-        delta_log = _MAX_LOG_AGL_STEP * torch.tanh(.5 * raw / _MAX_LOG_AGL_STEP)
+        delta_log = _MAX_LOG_AGL_STEP * torch.tanh(raw / _MAX_LOG_AGL_STEP)
         return agl_px * delta_log.exp()
 
 
 class SatelliteAlignmentHead(nn.Module):
-    """Two shared attention passes, each updating camera XY, yaw and AGL together."""
+    """Update camera XY, yaw and AGL from a single projection-aware readout."""
     def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
         super().__init__()
         self.patch_size = patch_size
@@ -86,31 +95,23 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px):
+    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, focal, image_hw):
         prior = prior.reshape(8).float()
-        camera, direction = prior[6:8], prior[3:5]
-        ray_xy, cosine = _optical_ray(prior[:3], reference_up)
+        direction = prior[3:5]
+        grid_hw = tuple(size / self.patch_size for size in image_hw)
         agl_px = agl_px.float().reshape(()).clamp_min(1e-3)
         # One-based (row, column) indices to zero-based pixel centres.
         xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
-        mask = mask[:, None, None, :]
-        for _ in range(2):
-            # Backpropagate through the accumulated residuals, not the RoPE phases.
-            with torch.no_grad():
-                # Limit slant range to 6 heights. Upward rays fall back to camera XY.
-                distance = torch.where(cosine > 1e-4, agl_px / cosine.clamp_min(1 / 6), 0.)
-                origin = camera + distance * rotate_xy(ray_xy, direction)
-                local = rotate_xy(xy - origin, direction, inverse=True)
-                key_pos = local.flip(-1) / self.patch_size
-            readout = self.final_frame(view, self.final_gates, mask=mask, context=spatial, pos=key_pos)
-            with torch.autocast(device_type=view.device.type, enabled=False):
-                # Half steps keep two small updates close to a single full correction.
-                features = readout[0, 0].float()
-                delta = .5 * self.delta_head(features).tanh()
-                agl_px = self.agl_head(features, agl_px)
-                camera = camera + rotate_xy(delta[:2] * SAH_XY_UNIT, direction.detach())
-                c, s = delta[2].cos(), delta[2].sin()
-                direction = F.normalize(rotate_xy(torch.stack((c, s)), direction), dim=0)
+        key_pos, in_front = _project_keys(xy, prior, reference_up, agl_px, focal, grid_hw)
+        valid = (mask & in_front)[:, None, None, :]
+        readout = self.final_frame(view, self.final_gates, mask=valid, context=spatial, pos=key_pos)
+        with torch.autocast(device_type=view.device.type, enabled=False):
+            features = readout[0, 0].float()
+            delta = self.delta_head(features).tanh()
+            agl_px = self.agl_head(features, agl_px)
+            camera = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_UNIT, direction)
+            c, s = delta[2].cos(), delta[2].sin()
+            direction = F.normalize(rotate_xy(torch.stack((c, s)), direction), dim=0)
         return camera, direction, agl_px
 
 

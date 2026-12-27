@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1290" viewBox="0 0 1200 1290" role="img" aria-labelledby="title desc">
   <title id="title">Terra3R 单窗口网络与张量流向</title>
-  <desc id="desc">左侧为八帧无人机图像，右侧为正射图。每轮地图先读取无人机特征，再把更新写回无人机。经过十六轮，几何解码器输出相机和点云，SAH 结合地图和首帧初值进行两轮对齐。</desc>
+  <desc id="desc">左侧为八帧无人机图像，右侧为正射图。每轮地图先读取无人机特征，再把更新写回无人机。经过十六轮，几何解码器输出相机和点云，SAH 将地图投影到首帧并一次读出对齐修正量。</desc>
   <defs>
     <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto">
       <path d="M0 0L10 5L0 10Z" fill="#52657c"/>
@@ -78,11 +78,11 @@
   <path d="M83 996H477" stroke="#bdd1e6" stroke-width="2"/>
   <text x="280" y="1035">Gravity [8, 3] · Scale [8, 1]</text>
   <text x="280" y="1073">汇总为窗口方向和尺度</text>
-  <text x="920" y="895" class="name green">SAH × 2 轮 · 共享参数</text>
+  <text x="920" y="895" class="name green">SAH · 单次读出</text>
   <text x="920" y="937">Q 来自 View [1, 1, 768]</text>
   <text x="920" y="975">K、V 来自 Patch [1, N, 768]</text>
   <path d="M723 996H1117" stroke="#acd9cd" stroke-width="2"/>
-  <text x="920" y="1035">首帧初值 → 光轴落点 → Key RoPE</text>
+  <text x="920" y="1035">地图 Patch → 首帧投影 → Key RoPE</text>
   <text x="920" y="1073">读出 [768] → XY、航向、高度</text>
   <path d="M511 1041H688" class="arrow"/>
   <text x="600" y="1023" class="small">倾角与尺度</text>
