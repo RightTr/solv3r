@@ -1,380 +1,86 @@
-# Terra3R Ortho
+# Terra3R
 
-Terra3R reconstructs UAV geometry and aligns it to a georeferenced satellite
-crop. The original Solv3R model, solver, model-specific demos and benchmark
-entry points have been removed. Its browser viewer remains in `terra3r/viewer`.
+输入 8 帧无人机图像、一张正射图和首帧的大致位置、朝向与高度，输出地图上的飞行轨迹和三维点云。
 
-Satellite tokens first read UAV features, then write back to UAV tokens through
-a zero-initialized linear projection of the cross-attention update. This keeps
-the UAV solver unchanged at initialization while learning map feedback.
-The projection trains with the cross-attention modules; older Terra3R
-checkpoints lack these new parameters and cannot be resumed directly.
+![Terra3R 模块与张量流向。蓝色为无人机分支，绿色为正射图分支，箭头表示特征传递方向。](assets/terra3r-tensors.svg)
 
-## Code
+[放大查看模块图](assets/terra3r-tensors.svg) · [只看整体流程](assets/terra3r-architecture.png) · [网络代码](terra3r/network/network.py)
 
-- `terra3r/network`: frozen DINO encoders, recurrent UAV/satellite solver,
-  bidirectional cross attention, geometry heads, SAH and satellite height head.
-- `terra3r/loss`: relative geometry, satellite alignment and relative height.
-- `terra3r/satellite`: rotated metric crops, noisy first-frame initialization,
-  GeoTIFF window reading.
-- `terra3r/images.py`: image/video loading and resizing.
-- `terra3r/export.py`: NPZ, PLY and simple HTML exports.
-- `terra3r/viewer`: packed HTML viewer, point/camera controls and animation assets.
-- `train`: Terra3R training and validation.
-- `eval`: chunk-based streaming inference and satellite ablation.
+## 张量怎么走
 
-## Install
+左边是无人机图像，右边是正射图。下表按默认的 **8 帧、252×448 像素** 写，特征维度是 768。`T` 是根据相机视野选中的地图块数，`N = 324 × T` 是地图上的空间 Token 数。
+
+| 模块 | 输入 → 输出 |
+| --- | --- |
+| 无人机 DINOv2 | 每帧切成 `18×32 = 576` 个图像块，加 1 个相机和 4 个寄存器 Token，得到 `U [8,581,768]` |
+| [SatelliteEnc](terra3r/network/satellite_enc.py) | 每块连同周围 8 块一起编码，只取中心 `18×18` 个特征。所有地图块共用 1 个 View，得到 `S [1,1+N,768]` |
+| [双向注意力](terra3r/network/block.py) | 先在每帧内做注意力，再把 8 帧拼成 `[1,4648,768]`。地图先读图像，图像再读更新后的地图。两边各做全局注意力，重复 16 轮 |
+| [几何解码](terra3r/network/heads.py) | 光线 `[8,H,W,6]` 和深度 `[8,H,W,1]` 生成点云 `[8,H,W,3]`。相机特征 `[8,384]` 生成位姿编码 `[8,9]` |
+| Gravity / Scale | 每帧的几何特征和焦距拼成 `[8,1538]`，预测竖直方向 `[8,3]` 和对数尺度 `[8,1]`，汇总为整个窗口共用的方向和尺度 |
+| [对齐头 SAH](terra3r/network/sah.py) | 共享 View 作 Q，地图块作 K、V。读出的 `[768]` 特征同时送入两个头，分别预测 XY 与航向增量 `[3]`、高度修正量（标量） |
+
+例如选中 20 个地图块时，地图特征是 `[1,6481,768]`。SAH 把它拆成 1 个 View 和 6,480 个空间 Token。`phi [8]` 依次保存竖直方向 3 维、航向的余弦和正弦、对数尺度 1 维、首帧 XY 两维。首帧高度单独保存。8 帧相机和点云共用这套变换。
+
+### SAH 为什么要修正高度
+
+相机从竖直向下偏转 45° 时，若地面平坦，高度估高 10 米，画面中心的预计落点就会往前偏 10 米。
+
+SAH 根据相机倾角、高度和当前位姿算出光轴落点，用每个地图块相对落点的坐标给 K 做旋转位置编码（RoPE）。第一轮同时修正首帧的 XY、航向和高度。第二轮用更新后的落点重新读图，复用相同的特征与参数。最终只给第二轮结果打分，梯度会传回两轮。
+
+## 怎么训练
+
+| 默认计划 | 训练方式 |
+| --- | --- |
+| **Stage 1 · 单窗口定位** · 第 1～20,000 步 | 每次独立取 8 帧，给首帧加随机误差，学习修正初值。 |
+| **Stage 2 · 流式定位** · 第 20,001～80,000 步 | 连跑 5 个窗口，相邻窗口随机重叠 2～7 帧。只给第一个窗口加噪声，后面继承预测位姿和特征。每个窗口更新一次参数，梯度不跨窗口回传。 |
+
+- **采样**　随机选起点和帧间隔（1～5 帧），地图分辨率为每像素 0.15～0.30 米。
+- **初值**　水平偏移距离在 0～20 米均匀采样，方向随机。航向 ±20°，横滚和俯仰各 ±10°，高度 ±20%。
+- **监督**　首帧的 XY 和航向一起评分，高度单独评分。点云的水平位置相对首帧比较，高度相对地图参考平面比较。两个阶段都监督重建、竖直方向和尺度。
+- **辅助任务**　Matching Head 用图像 `[8,576,768]` 和地图 `[N,768]` 的特征学习对应关系。地图高度头用地图特征和 DINO 特征预测地表相对高低。这两个输出不参与 SAH 的位置修正。
+- **参数**　冻结 DINO 和基础求解器，训练图像与地图的交互模块和各个预测头。
+
+## 运行
+
+使用 Python 3.11 或 3.12。先在 [数据清单](train/config/movingdrone.json) 中填写本机数据路径，并准备 `checkpoints/solv3r.safetensors`。默认参数见 [tiles.json](train/config/tiles.json)。
 
 ```bash
 pip install -e '.[train,eval]'
+GPUS=1 bash train/run.sh --output experiments/terra3r
 ```
 
-The existing distribution name remains `solv3r`. Python reconstruction imports
-use `terra3r`; the retained viewer uses `terra3r.viewer`.
-
-## Training
+**只微调单窗口定位 1,000 步**时，把总步数和 Stage 1 步数都设为 1,000。下面的例子从已有权重开始，输出到新目录。
 
 ```bash
-GPUS=1 bash train/run.sh --output experiments/terra3r_from0
+GPUS=1 bash train/run.sh --checkpoint /path/to/stage1_step_050000.pt \
+  --steps 1000 --noise-steps 1000 --output experiments/finetune_1k
 ```
 
-The default run starts at step zero from `checkpoints/solv3r.safetensors`.
-Edit the split, model, training and validation settings in `train/config/tiles.json`.
-Select a custom file with `TERRA_CONFIG=/path/to/config.json`.
+`--checkpoint` 只加载权重。同架构续训用 `--resume /path/to/latest.pt` 恢复步数和优化器。短程微调可用 `TERRA_CONFIG=/path/to/finetune.json` 指定更短的预热和各组学习率。
 
-Each eight-frame chunk has one satellite view token and one Sim(3) transform.
-Both training stages draw a fresh start within the sampled sequence and a
-uniform frame step from 1 through `train.max_frame_step` (default 5). A
-step of 3 selects frames such as 10, 13, 16 and 19. The step stays fixed
-throughout a clip. `train.stride` controls the number of samples per
-sequence per epoch. Training logs include `first_frame` and `frame_step`.
-Stage 2 training samples the overlap independently and uniformly from
-`train.min_train_overlap` (default 2) through 7 frames for each transition.
-Validation and streaming inference keep a fixed two-frame overlap.
-With consecutive input frames their first three windows cover frames
-0–7, 6–13 and 12–19.
+每 250 步保存 `latest.pt`，默认每 1,000 步验证。Stage 1 按验证总损失选 `best.pt`，Stage 2 按流式定位的 XY 误差选。
 
-Both stages use 16 solver calls per window, frozen DINO encoders and a
-frozen base solver. Stage 2 retains the optimizer state and uses a fixed
-learning rate of `train.stage2_lr` (default `1e-5`) for every parameter group.
-Both stages use the same geometry, alignment, height and matching losses.
-The matching loss has weight 0.1.
+在 `train.log` 的 Stage 1 验证记录中，对比修正前后的误差（米）。
 
-- Stage 1 (steps 1–20,000) learns to correct noisy priors on independent
-  eight-frame windows. Validation ranks checkpoints by total loss on up to
-  36 windows.
-- Stage 2 (steps 20,001–80,000) runs streaming clips. Later windows inherit
-  the network prediction directly, without additional perturbations.
-  Checkpoint ranking restarts with streaming XY error.
+| 误差 | 修正前 | 修正后 |
+| --- | --- | --- |
+| 首帧水平位置 | `initial_first_camera_xy_error_m` | `refined_first_camera_xy_error_m` |
+| 首帧高度 | `initial_agl_error_m` | `refined_agl_error_m` |
 
-Set `--noise-steps` to change the transition or use `--noise-steps 0` to
-start directly in Stage 2. The boundary checkpoint is saved separately as
-`stage1_step_020000.pt` with the default schedule.
-
-The matching head adds a learned residual with L2 norm bounded by 0.5 to each normalized
-frozen DINO descriptor, then normalizes the result. Both branches start with zero residuals.
-The GT projection at the exact UAV patch centre selects one satellite cell.
-At least half the pixels must be valid, all four centre pixels must be valid,
-and the depth standard deviation must be at most 25% of the mean.
-Each frame contributes up to 128 evenly spaced eligible queries. The forward
-loss classifies the target cell. The reverse loss credits all selected UAV
-patches projecting to that cell. The two directions have equal weight, with
-temperature 0.1 and total matching weight 0.1. Training reports exact-cell
-`match_recall1`, `match_loss` and `match_queries`. Run `eval/ablation.py` separately to compare satellite inputs. The model checkpoint includes
-the head. Streaming inference skips descriptor computation.
-
-### Stage 2 streaming training
-
-With the default overlap range a five-window training clip contains 12 to 32 distinct frames.
-The clip seed and epoch determine the four overlaps before decoding.
-Only the required frames are loaded. The training log records the incoming
-overlap as `stream_overlap`, with zero on the first window. Each window triggers one
-backward pass and optimizer step. Shared frames retain
-frozen UAV features and solver residuals. The history projection learns from the second window
-onward. Between updates the solver state, tile memory and pose predictions
-are detached. Training and validation both propagate the raw network pose.
-Checkpoints are saved every 250 updates and at validation.
-A crop that leaves the map ends the clip early. Step counts, scheduling
-and validation intervals count optimizer updates.
-
-Set `validation.stream_val_windows` to a mapping such as
-`{"default": 10, "industrial9": 50}`. Each scene uses the first validation
-sequence and a fixed initial prior. The files in `stream_val/` record global
-XY without post-alignment, overlap revisions and displacement RMSE at window
-boundaries. The best streaming checkpoint minimizes the mean of per-scene
-XY errors across complete runs.
-
-Use `--resume` with a current-architecture checkpoint to restore the
-optimizer, scheduler, RNG, transition step and best score. Use `--checkpoint`
-to initialize a new run from older weights. Only the current SAH runs.
-
-### Inference-only Sim(3) pose graph
-
-Standalone streaming inference uses one shared Sim(3) per window.
-The graph divides each residual by a fixed standard deviation defined in
-`terra3r/pose_graph.py`.
-
-| Residual | Standard deviation |
-| --- | --- |
-| Absolute XY per axis | 10 m |
-| Absolute yaw | 0.2 rad |
-| Absolute up vector per component | 0.2 |
-| Absolute log scale | 1 |
-| Relative translation per axis | 0.001 canonical units |
-| Relative rotation per axis | 0.0012 rad |
-| Relative log scale | 0.02 |
-
-For each pair of adjacent windows, the two shared cameras determine a rigid
-transform. The solver averages rotations in tangent space and translations
-in canonical coordinates. Scale smoothness penalizes the difference between
-adjacent log scales.
-
-The graph fixes the first camera at Z = 0.
-The first chunk already satisfies its anchor. Each following chunk starts
-at the height predicted by the relative transform. Two damped
-Gauss–Newton iterations refine all active nodes jointly.
-Online inference uses up to `train.stream_windows` nodes (default five).
-Once full, the oldest node finalizes its first six cameras and
-provides a fixed boundary for the next solve. The newest window owns shared
-frames. At end of stream all remaining poses and clouds are finalized.
-The revised pose and footprint drive the next crop. With no absolute
-elevation observation, vertical drift can accumulate over long sequences.
-
-`windows.jsonl` includes `graph_xyz_m` with Z relative to
-the first camera, `graph_rotations` (camera to world), `graph_frame_ids`,
-and `graph_scales_m` in the same frame order. Each chunk's scale is
-repeated for its cameras at export. The CSV and
-point clouds use the same final transforms.
-
-Tiled training targets about 20 GiB per GPU on 24 GiB cards (`train.gpu_target_gib`).
-Each GPU uses its available activation budget for the current window. Run one experiment per GPU to give each the full budget.
-The solver reserves space for decoding, backward
-recomputation and recurrent states. It estimates the first call from the state
-size, then uses measured allocation growth. Each call can retain its full
-activations, selectively save fused attention outputs, or recompute everything.
-The budget adapts to each rank's peak allocations at logging intervals.
-The target is soft and particularly large windows can still exceed it.
-
-Rank 0 logs the last window’s effective budget in `solver_cache_gib`,
-full calls in `cached_calls`, and all other calls in `checkpointed_calls`.
-`attention_cache_calls` counts the subset using selective attention caching.
-`gpu_peak_gib_by_rank`
-reports the interval peak for each GPU.
-
-DINO encodes each active tile with its eight neighbours in one 3×3 positional grid.
-Only the centre features enter the cache and solver. A single
-shared view token and 324 spatial tokens per tile participate in bidirectional
-cross attention and satellite global attention. The height decoder attends
-jointly to valid patches, upsamples overlapping tile batches without crop-relative UV
-channels and blends the heights along tile boundaries.
-
-Training perturbs the first ground-truth camera pose of each clip for the
-initial crop and SAH initialization. XY distance is uniform from zero to
-`satellite_crop.xy_noise_max_m` (default 20 m), with an independent uniform
-direction. At the default limit each 5 m distance band has probability 25%.
-Validation retains its original seeded, uniform-area offsets for comparison
-with earlier runs. Heading, roll, pitch and relative height errors are sampled
-independently from symmetric uniform distributions. The default limits are
-±20° for heading, ±10° each for roll and pitch, and ±20% for height above
-ground. Set any limit to zero to disable that error. The initial crop uses
-the noisy orientation. SAH takes its heading and AGL from the same prior
-and estimates tilt from visual features. Training resamples each epoch.
-
-Training samples the satellite GSD uniformly from `train.tile_gsd_range`
-(0.15–0.30 m/px) once per clip. All windows in a clip share the same tile
-grid and cache. The cropper bilinearly samples the original orthophoto at
-that spacing for both active tiles and their DINO neighbours. Camera, point,
-height and scale targets use the same GSD. Training logs record it as
-`satellite_gsd`. Validation and inference keep `satellite_crop.tile_gsd`
-(0.20 m/px) by default.
-
-Later training windows inherit the predicted pose and footprint from the
-previous window. Labels project clean ground truth into the sampled crop.
-Stage 2 logs the incoming XY error as `xy_prior_error_m` and the error
-after correction as `xy_anchor_error_m`.
-
-For each frame, the ray decoder supplies the camera token and mean spatial
-token at the midpoint and final layer. Both heads also receive the predicted
-normalized focal lengths (`fx/W`, `fy/H`) with gradients detached. The chunk
-uses the mean log pixel scale across all frames. Each camera predicts a unit
-up vector, which its predicted camera-to-world rotation maps into the common
-reconstruction frame before averaging and normalization. GSD converts pixels
-to metres outside the decoder.
-
-For S frames the decoder returns `frame_gravity_camera` as S × 3 camera-frame
-up vectors. It rotates them into the reconstruction frame and normalizes
-their mean to obtain the shared up direction.
-`frame_log_scale` is S × 1 and stores the log of pixels per canonical unit. The shared transform uses the
-aggregated gravity and scale for all projections and graph observations.
-
-Both stages supervise each frame before aggregation. `geo_gravity` is the
-mean chordal distance between the predicted and GT up vectors in the camera
-frame.
-`geo_scale` is the mean absolute error in log pixel scale. Each frame
-uses the same target, the log of the first camera's median GT surface range
-in metres divided by GSD. Their combined contribution to `geo_total` is
-`0.5 * geo_gravity + 0.5 * geo_scale`.
-The logs also report `gravity_error_deg` and `scale_rel_error` (a fraction)
-as detached diagnostics.
-
-The frozen DINO encoder interpolates its pretrained position table over
-each 3×3 neighbourhood. Each tile always uses the centre of that grid.
-Satellite global attention uses sparse 2D RoPE between patches only.
-One shared view pools valid tokens without position rotation.
-The height decoder adds the frozen DINO centre features to the solver patches
-and uses no additional RoPE.
-
-SAH jointly refines camera 0 XY, yaw and height above the DOP reference
-plane in two passes with shared weights. The height prior and label use
-equivalent crop pixels, with one vertical unit
-equal to one horizontal GSD. Training uses
-`H_gt_px = (camera_z_m - ground_z_m) / GSD`. Each dataset must express
-the camera and ground plane in the same vertical datum. This height can
-differ from the distance to a roof or to local terrain.
-
-Each pass computes the optical-axis intersection using the incoming pose,
-height and visual tilt. The slant range is limited to six times the height
-near the horizon. Horizontal and upward rays use camera XY. Key RoPE uses
-continuous patch offsets from the intersection in the current heading
-frame. Both passes reuse the original view query and satellite features.
-Only the second pass uses the first pass's corrections for RoPE.
-
-Both branches read the same attention output. The height branch also reads
-the tilt cosine and `log(H_px) - log_scale`, the log ratio between height
-and the estimated median first-view range. Each pass applies bounded FP32
-updates of at most 128 pixels per local axis, 0.5 radians of yaw and a
-height multiplier between 0.8 and 1.25. Local XY updates rotate into crop
-axes and add to the camera position. Zero residuals reproduce the prior.
-
-Losses supervise the final state. Gradients reach both passes through
-the accumulated corrections. The RoPE coordinates, correction frame and
-height conditioning inputs are detached. Older weights load with zero
-height correction when the branch is missing. Models trained with
-camera-centred RoPE need adaptation to the new coordinates.
-
-Both stages apply `sat_first_agl` with weight 0.5 and three other
-alignment losses with unit weights. The height term uses Smooth L1
-on log heights in equivalent pixels. Logs include `initial_agl_error_m`,
-`refined_agl_error_m` and `agl_rel_error`.
-`sat_first_xy_yaw` jointly scores the first camera's XY and heading.
-It applies Smooth L1 to the RMS projection error of two symmetric points
-256 pixels along and against the heading, using the SAH translation unit.
-The first GT pose and detached first reconstruction rotation define the
-reference heading in crop coordinates.
-
-`sat_relative_camera_xy` uses the remaining camera offsets from the first
-camera. `sat_point_3d` uses first-camera-relative XY and absolute Z above
-the DOP reference plane for valid points across all frames. Predicted Z
-adds the corrected camera height to each rotated, scaled point's vertical
-offset. GT Z uses the GT camera height. This gives the height branch,
-gravity, scale and UAV geometry a shared point loss. The log reports
-`point_height_mae_m` in metres. Both projection terms use GT heading and
-leave SAH XY and yaw to the first-camera loss.
-Validation metrics, streaming and the pose graph still use the full
-predicted transform.
-
-The absolute-position model from commit `9e03c3c` uses different matching
-and alignment heads. Use that revision to evaluate its checkpoints.
-
-## Satellite ablation
+## 长序列推理
 
 ```bash
-python eval/ablation.py --experiment experiments/terra3r_ortho_height \
-  --indices 0 1 --frames 20
+python eval/streaming.py --images /data/frames --dop /data/map.tif \
+  --prior /data/first_prior.json --checkpoint /path/to/best.pt \
+  --out outputs/flight --visualize
 ```
 
-Each sample produces `streaming.png` in
-`satellite_ablation_step<step>/window_<index>/`. Each column compares a different
-satellite input (correct, another scene, or shuffled patches) on the same UAV
-frames. The bottom row shows the initial inputs. Later crops apply the same
-condition independently. The plots share a map, zoom level and sampled UAV pixels.
+正射图使用带地理坐标的 8 位 RGB GeoTIFF。首帧 JSON 包含地图投影坐标 `xy`、航向 `heading_rad`、高度 `agl`（米）、相机内参矩阵 `K` 和原图尺寸 `image_hw`（高、宽）。斜拍时补充 `roll_rad` 和 `pitch_rad`。航向从地图的正 X 轴量到相机右轴，角度均用弧度。
 
-`summary.json` reports camera XY RMSE in metres and mean point error in the
-initial crop's pixels. Samples longer than eight frames use the full DOP for
-GT coverage. Use `8 + 6 * n`
-frames for n crop updates. Sliding inference uses complete windows.
-Window indices refer to the dataset built with that length.
+推理固定重叠 2 帧，依次处理第 0～7、6～13、12～19 帧。**位姿图只在流式推理时使用**，默认联合调整最近 5 个窗口。重叠帧采用较新窗口的结果，每帧只导出一次。
 
-## Chunk-based streaming
+输出包括轨迹 `trajectory.csv`、窗口记录 `windows.jsonl`、点云 PLY、交互式 HTML 和地图投影 PNG。导出的 Z 以整段飞行的首帧为零，修正后的相机高度另存为 `refined_agl_m`。
 
-```bash
-python eval/streaming.py \
-  --images /data/frames --dop /data/map.tif \
-  --prior /data/first_prior.json --checkpoint /data/best.pt \
-  --out outputs/recursive
-```
+[网络](terra3r/network/network.py) · [损失](terra3r/loss/) · [训练](train/train_terra3r.py) · [单窗口可视化](eval/visualize_tiles_val.py) · [地图消融](eval/ablation.py) · [流式推理](eval/streaming.py)
 
-The prior JSON contains the first frame's `xy`, `heading_rad`, `agl`, `K` and
-source `image_hw`. Supply `roll_rad` and `pitch_rad` for a tilted camera.
-Both default to zero for older files. The camera-to-world rotation is
-`Rz(heading) Ry(pitch) Rx(roll) diag(1,-1,-1)`. XY uses the projected CRS.
-Heading is the camera right-axis angle from projected +X. AGL is in metres. The DOP must contain three
-uint8 RGB bands. Intrinsics are scaled with the image resize.
-
-The tile grid uses fixed GSD. With `satellite_crop.tile_min_coverage` set to
-zero, every valid tile with positive intersection area is included, even
-along the edges of a rotated footprint. Raising the threshold filters edge
-tiles and retains the most covered valid tile if none meet the threshold.
-The mosaic bounds follow the retained tiles, keeping their geographic IDs.
-
-Each eight-frame window advances by six frames and extracts a
-fresh DOP crop. Solver calls default to 16. A trailing incomplete chunk
-is skipped. The first window uses the input prior without adding noise.
-Streaming uses the overlapping point clouds
-to size and position the next crop.
-The first overlapping camera supplies the predicted orientation and XY prior in the new crop.
-The next height prior is the corrected first-camera height plus the
-reconstructed vertical displacement to that overlapping camera.
-`windows.jsonl` stores `refined_agl_m` separately from the graph's
-relative Z coordinates.
-Each overlapping view starts from its new input tokens plus its previous
-`z - x0` residual. All eight views are solved together. Tiled models reuse
-cached DINO features and add projected history for previously seen tile IDs.
-The latest estimates replace earlier results for overlapping frames.
-
-Outputs are `trajectory.csv`, `windows.jsonl` and per-frame geometry archives.
-Use `--animate` to also export `trajectory.gif`.
-Streaming stores `z_from_start_m` relative to the first camera of the sequence
-in both the CSV and point clouds. Geometry also includes `z_relative_m`
-relative to the first camera of each window.
-A wholly off-map crop stops the run; old crops are not reused. Fixed/adaptive
-crop policies, anchor/memory caches and refresh logic have been removed. Real trained-weight
-localization accuracy has not yet been validated in this workspace.
-
-### Streaming point clouds
-
-Add `--visualize` to `eval/streaming.py` to write point clouds, an interactive
-HTML page and a 2D projection after the flight. Rebuild the visualization
-from existing metric archives without loading a checkpoint with
-
-```bash
-python -m eval.visualize_stream --out path/to/stream --dop path/to/original.tif --voxel 0.2
-```
-
-The input directory must contain `trajectory.csv` and `geometry/<frame_id>.npz`
-with `xy_m`, `z_from_start_m` and `rgb`. Use the original map in the same CRS.
-The newest window owns shared frames. Each window contributes its leading
-six frames, and the last contributes all eight. Each frame is written
-once, using its owner's final graph transform for both points and camera.
-No ground truth or additional registration is used.
-
-- `cloud_raw.ply` retains finite observations with the original colours.
-- `cloud_fused.ply` skips depth edges and keeps the measured point closest
-  to each 3D voxel centre. Both PLY files store double-precision map XY
-  and height relative to the starting camera. Temporary disk partitions
-  allow revisits to the same location to share voxels across the flight.
-- `predicted_cloud_and_cameras.html` shows the fused scene with the camera
-  path. The existing viewer loads Three.js from a CDN.
-- `trajectory_pointcloud_on_dop.png` projects the path and sampled points
-  through the GeoTIFF affine. Both previews sample up to 300,000 points.
-
-Older metric archives without a depth edge mask use camera-to-point distance
-to estimate discontinuities. Regenerating previews replaces these four
-outputs and leaves the per-frame archives and trajectory unchanged.
-
-## Attribution
-
-Terra3R builds on [Solv3R](https://github.com/ubc-vision/solv3r) and
-[DVLT](https://github.com/nv-tlabs/dvlt). Source files retain their upstream
-copyright and license notices, including the retained viewer and adapted
-DINOv2, MoGe and camera-conversion components. See `LICENSE` and file headers.
+本项目基于 [Solv3R](https://github.com/ubc-vision/solv3r) 和 [DVLT](https://github.com/nv-tlabs/dvlt)。上游版权及许可声明见 [LICENSE](LICENSE) 和各源文件。

@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1290" viewBox="0 0 1200 1290" role="img" aria-labelledby="title desc">
+  <title id="title">Terra3R 单窗口网络与张量流向</title>
+  <desc id="desc">左侧为八帧无人机图像，右侧为正射图。每轮地图先读取无人机特征，再把更新写回无人机。经过十六轮，几何解码器输出相机和点云，SAH 结合地图和首帧初值进行两轮对齐。</desc>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#52657c"/>
+    </marker>
+    <style>
+      text{font-family:Arial,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;text-anchor:middle;fill:#132e48;font-size:24px}
+      .name{font-size:27px;font-weight:700}
+      .shape{font-family:"DejaVu Sans Mono",Consolas,monospace;font-size:23px;font-weight:600}
+      .blue{fill:#1558a4}.green{fill:#086855}
+      .small{font-size:21px;fill:#415972}
+      .u{fill:#edf5ff;stroke:#93b9e7;stroke-width:2}
+      .s{fill:#e9f8f2;stroke:#80c8b6;stroke-width:2}
+      .arrow{stroke:#52657c;fill:none;stroke-width:3;marker-end:url(#tip);stroke-linejoin:round}
+    </style>
+  </defs>
+  <rect width="1200" height="1290" rx="22" fill="white"/>
+  <!-- Input encoders. T counts selected centre tiles, N counts their patches. -->
+  <text x="280" y="43" class="name blue">无人机图像 · 8 帧</text>
+  <text x="920" y="43" class="name green">正射图 · T 个地图块</text>
+  <text x="280" y="81" class="shape">[8, 3, 252, 448]</text>
+  <text x="920" y="81" class="shape">T × [3, 756, 756]</text>
+  <path d="M280 94V126" class="arrow"/>
+  <path d="M920 94V126" class="arrow"/>
+  <rect x="50" y="128" width="460" height="105" rx="14" class="u"/>
+  <rect x="690" y="128" width="460" height="105" rx="14" class="s"/>
+  <text x="280" y="168" class="name">DINOv2 · 每帧 576 个 Patch</text>
+  <text x="280" y="207">加 1 个相机和 4 个寄存器 Token</text>
+  <text x="920" y="168" class="name">DINOv2 · 只取中心 18×18</text>
+  <text x="920" y="207">线性投影后加 1 个共享 View</text>
+  <text x="280" y="274" class="shape blue">U [8, 581, 768]</text>
+  <text x="920" y="274" class="shape green">S [1, 1+N, 768]</text>
+  <text x="600" y="270" class="small">N = 324 × T</text>
+
+  <!-- One solver iteration shown in full. -->
+  <rect x="18" y="311" width="1164" height="445" rx="20" fill="#f7f9fc" stroke="#c6d2df" stroke-width="2"/>
+  <rect x="467" y="289" width="266" height="47" rx="23" fill="#223f60"/>
+  <text x="600" y="321" style="fill:white;font-weight:700">Solver × 16 轮</text>
+  <path d="M280 288V361" class="arrow"/>
+  <path d="M920 288V361" class="arrow"/>
+  <rect x="50" y="363" width="460" height="93" rx="13" class="u"/>
+  <rect x="690" y="363" width="460" height="93" rx="13" class="s"/>
+  <text x="280" y="400" class="name">Frame Attention</text>
+  <text x="280" y="435">每帧内部交换信息</text>
+  <text x="920" y="400" class="name">Satellite Cross Attention</text>
+  <text x="920" y="435">地图作 Q，读取 8 帧图像</text>
+  <path d="M511 413H687" class="arrow"/>
+  <text x="600" y="396" class="small">U 作 K、V</text>
+  <path d="M280 457V490" class="arrow"/>
+  <rect x="50" y="492" width="460" height="97" rx="13" class="u"/>
+  <text x="280" y="530" class="name">UAV Cross Attention</text>
+  <text x="280" y="566">图像作 Q，地图信息经投影写回</text>
+  <path d="M920 457V624" class="arrow"/>
+  <circle cx="920" cy="543" r="5" fill="#52657c"/>
+  <path d="M920 543H513" class="arrow"/>
+  <text x="720" y="524" class="small">更新后的 S 作 K、V</text>
+  <path d="M280 590V624" class="arrow"/>
+  <rect x="50" y="626" width="460" height="98" rx="13" class="u"/>
+  <rect x="690" y="626" width="460" height="98" rx="13" class="s"/>
+  <text x="280" y="665" class="name">UAV Global Attention</text>
+  <text x="280" y="702" class="shape">[1, 4648, 768]</text>
+  <text x="920" y="665" class="name">Satellite Global Attention</text>
+  <text x="920" y="702" class="shape">[1, 1+N, 768]</text>
+  <path d="M280 725V774" class="arrow"/>
+  <path d="M920 725V774" class="arrow"/>
+  <text x="280" y="807" class="shape blue">z [8, 581, 768]</text>
+  <text x="920" y="807" class="shape green">sat [1, 1+N, 768]</text>
+  <!-- Geometry and shared readout. -->
+  <path d="M280 821V852" class="arrow"/>
+  <path d="M920 821V852" class="arrow"/>
+  <rect x="50" y="854" width="460" height="242" rx="14" class="u"/>
+  <rect x="690" y="854" width="460" height="242" rx="14" class="s"/>
+  <text x="280" y="895" class="name blue">几何解码器</text>
+  <text x="280" y="937">Ray + Depth → 三维点云</text>
+  <text x="280" y="975">Camera → 位姿编码 [8, 9]</text>
+  <path d="M83 996H477" stroke="#bdd1e6" stroke-width="2"/>
+  <text x="280" y="1035">Gravity [8, 3] · Scale [8, 1]</text>
+  <text x="280" y="1073">汇总为窗口方向和尺度</text>
+  <text x="920" y="895" class="name green">SAH × 2 轮 · 共享参数</text>
+  <text x="920" y="937">Q 来自 View [1, 1, 768]</text>
+  <text x="920" y="975">K、V 来自 Patch [1, N, 768]</text>
+  <path d="M723 996H1117" stroke="#acd9cd" stroke-width="2"/>
+  <text x="920" y="1035">首帧初值 → 光轴落点 → Key RoPE</text>
+  <text x="920" y="1073">读出 [768] → XY、航向、高度</text>
+  <path d="M511 1041H688" class="arrow"/>
+  <text x="600" y="1023" class="small">倾角与尺度</text>
+  <path d="M280 1097V1130H480V1164" class="arrow"/>
+  <path d="M920 1097V1130H720V1164" class="arrow"/>
+  <rect x="162" y="1166" width="876" height="100" rx="14" fill="#223f60"/>
+  <text x="600" y="1206" class="name" style="fill:white">全窗口共享地图变换 · φ [8] 和单独的首帧高度</text>
+  <text x="600" y="1243" style="fill:#daebff">相机中心 [8, 3]　·　点云 [8, 252, 448, 3]</text>
+</svg>
