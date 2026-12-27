@@ -104,10 +104,9 @@ XY without post-alignment, overlap revisions and displacement RMSE at window
 boundaries. The best streaming checkpoint minimizes the mean of per-scene
 XY errors across complete runs.
 
-Use `--resume` to restore the optimizer and the saved transition step.
-The loader discards obsolete confidence weights and their optimizer slots.
-When resuming an older Stage 2 run, checkpoint ranking restarts because the
-validation score now measures raw streaming predictions.
+Use `--resume` with a current-architecture checkpoint to restore the
+optimizer, scheduler, RNG, transition step and best score. Use `--checkpoint`
+to initialize a new run from older weights. Only the current SAH runs.
 
 ### Inference-only Sim(3) pose graph
 
@@ -177,8 +176,9 @@ Validation retains its original seeded, uniform-area offsets for comparison
 with earlier runs. Heading, roll, pitch and relative height errors are sampled
 independently from symmetric uniform distributions. The default limits are
 ±20° for heading, ±10° each for roll and pitch, and ±20% for height above
-ground. Set any limit to zero to disable that error. The same noisy orientation drives
-tile selection and initial SAH readout. Training resamples each epoch.
+ground. Set any limit to zero to disable that error. The initial crop uses
+the noisy orientation. SAH takes its heading and AGL from the same prior
+and estimates tilt from visual features. Training resamples each epoch.
 
 Training samples the satellite GSD uniformly from `train.tile_gsd_range`
 (0.15–0.30 m/px) once per clip. All windows in a clip share the same tile
@@ -201,20 +201,19 @@ up vector, which its predicted camera-to-world rotation maps into the common
 reconstruction frame before averaging and normalization. GSD converts pixels
 to metres outside the decoder.
 
-For S frames the decoder returns `frame_gravity_camera` and `frame_gravity`
-as S × 3 up vectors in camera and shared reconstruction coordinates.
+For S frames the decoder returns `frame_gravity_camera` as S × 3 camera-frame
+up vectors. It rotates them into the reconstruction frame and normalizes
+their mean to obtain the shared up direction.
 `frame_log_scale` is S × 1 and stores the log of pixels per canonical unit. The shared transform uses the
 aggregated gravity and scale for all projections and graph observations.
 
 Both stages supervise each frame before aggregation. `geo_gravity` is the
 mean chordal distance between the predicted and GT up vectors in the camera
-frame. `geo_gravity_consistency` is the mean distance of each rotated up
-vector from the normalized chunk mean in shared reconstruction coordinates.
-Gradients flow through both the individual vectors and their shared mean.
+frame.
 `geo_scale` is the mean absolute error in log pixel scale. Each frame
 uses the same target, the log of the first camera's median GT surface range
 in metres divided by GSD. Their combined contribution to `geo_total` is
-`0.5 * (geo_gravity + 0.1 * geo_gravity_consistency) + 0.5 * geo_scale`.
+`0.5 * geo_gravity + 0.5 * geo_scale`.
 The logs also report `gravity_error_deg` and `scale_rel_error` (a fraction)
 as detached diagnostics.
 
@@ -225,15 +224,38 @@ One shared view pools valid tokens without position rotation.
 The height decoder adds the frozen DINO centre features to the solver patches
 and uses no additional RoPE.
 
-SAH uses continuous patch offsets in the prior heading frame. It rotates
-normalized keys with RoPE in patch units and adds a linear projection of
-the offsets divided by 256 pixels to the values. Only spatial patches supply keys and values.
-The unrotated view query feeds a shared MLP for local XY (256-pixel units)
-and yaw (radians). The decoder rotates the translation back to map axes
-before adding it to the prior. All three residuals start at zero. Without a
-prior, the reference is the mosaic centre with yaw zero.
+SAH jointly refines camera 0 XY, yaw and height above the DOP reference
+plane in two passes with shared weights. The height prior and label use
+equivalent crop pixels, with one vertical unit
+equal to one horizontal GSD. Training uses
+`H_gt_px = (camera_z_m - ground_z_m) / GSD`. Each dataset must express
+the camera and ground plane in the same vertical datum. This height can
+differ from the distance to a roof or to local terrain.
 
-The alignment loss has three terms with unit weights in both stages.
+Each pass computes the optical-axis intersection using the incoming pose,
+height and visual tilt. The slant range is limited to six times the height
+near the horizon. Horizontal and upward rays use camera XY. Key RoPE uses
+continuous patch offsets from the intersection in the current heading
+frame. Both passes reuse the original view query and satellite features.
+Only the second pass uses the first pass's corrections for RoPE.
+
+Both branches read the same attention output. The height branch also reads
+the tilt cosine and `log(H_px) - log_scale`, the log ratio between height
+and the estimated median first-view range. Each pass applies bounded FP32
+updates of at most 128 pixels per local axis, 0.5 radians of yaw and a
+height multiplier between 0.8 and 1.25. Local XY updates rotate into crop
+axes and add to the camera position. Zero residuals reproduce the prior.
+
+Losses supervise the final state. Gradients reach both passes through
+the accumulated corrections. The RoPE coordinates, correction frame and
+height conditioning inputs are detached. Older weights load with zero
+height correction when the branch is missing. Models trained with
+camera-centred RoPE need adaptation to the new coordinates.
+
+Both stages apply `sat_first_agl` with weight 0.5 and three other
+alignment losses with unit weights. The height term uses Smooth L1
+on log heights in equivalent pixels. Logs include `initial_agl_error_m`,
+`refined_agl_error_m` and `agl_rel_error`.
 `sat_first_xy_yaw` jointly scores the first camera's XY and heading.
 It applies Smooth L1 to the RMS projection error of two symmetric points
 256 pixels along and against the heading, using the SAH translation unit.
@@ -241,9 +263,13 @@ The first GT pose and detached first reconstruction rotation define the
 reference heading in crop coordinates.
 
 `sat_relative_camera_xy` uses the remaining camera offsets from the first
-camera. `sat_relative_point_3d` uses point offsets from the same origin
-across all frames. Both use GT heading with predicted scale and gravity,
-so neither sends gradients to the SAH translation or yaw outputs.
+camera. `sat_point_3d` uses first-camera-relative XY and absolute Z above
+the DOP reference plane for valid points across all frames. Predicted Z
+adds the corrected camera height to each rotated, scaled point's vertical
+offset. GT Z uses the GT camera height. This gives the height branch,
+gravity, scale and UAV geometry a shared point loss. The log reports
+`point_height_mae_m` in metres. Both projection terms use GT heading and
+leave SAH XY and yaw to the first-camera loss.
 Validation metrics, streaming and the pose graph still use the full
 predicted transform.
 
@@ -297,6 +323,10 @@ is skipped. The first window uses the input prior without adding noise.
 Streaming uses the overlapping point clouds
 to size and position the next crop.
 The first overlapping camera supplies the predicted orientation and XY prior in the new crop.
+The next height prior is the corrected first-camera height plus the
+reconstructed vertical displacement to that overlapping camera.
+`windows.jsonl` stores `refined_agl_m` separately from the graph's
+relative Z coordinates.
 Each overlapping view starts from its new input tokens plus its previous
 `z - x0` residual. All eight views are solved together. Tiled models reuse
 cached DINO features and add projected history for previously seen tile IDs.

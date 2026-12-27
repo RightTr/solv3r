@@ -149,10 +149,10 @@ class TerraDataset(Dataset):
             agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
             initial_padding_m=self.initial_padding_m)
 
-    @staticmethod
-    def supervise_crop(sample, manager, crop, noisy_prior, *, full_map=False):
+    def supervise_crop(self, sample, manager, crop, noisy_prior, *, full_map=False):
         pose = sample['absolute_poses'][0]
         sample.update(crop_sample(sample['rgb'], crop, noisy_prior, manager.patch_size))
+        sample['agl_gt_px'] = (pose[2, 3] - self.ground_z).float().clamp_min(1e-3) / crop.gsd
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_axes_xy'] = (crop.global_to_pixel[:2, :2] * crop.gsd).float()
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))

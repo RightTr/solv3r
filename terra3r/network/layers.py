@@ -95,7 +95,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_bias=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None) -> Tensor:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -111,9 +111,8 @@ class Attention(nn.Module):
         def heads(t):
             return t.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-        q, k = heads(q), heads(k)
+        q, k, v = heads(q), heads(k), heads(v)
         q, k = self.q_norm(q), self.k_norm(k)
-        v = heads(v if value_bias is None else v + value_bias.to(v))
         if context is None and self.rope is not None and self.rope.sparse and pos is not None:
             # The satellite view pools content without a mosaic coordinate.
             view = F.scaled_dot_product_attention(q[:, :, :1], k, v, attn_mask=mask)
@@ -126,7 +125,7 @@ class Attention(nn.Module):
                 if context is None:
                     q, k = self.rope(q, pos, k)
                 else:
-                    # SAH's single query stays at the prior origin.
+                    # SAH keys are relative to the optical-axis intersection.
                     k = self.rope(k, pos)
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.proj(out.transpose(1, 2).reshape(B, -1, C))

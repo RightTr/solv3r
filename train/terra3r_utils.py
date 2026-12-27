@@ -15,6 +15,9 @@ from terra3r.network.layers import ActivationCache
 from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
+_ARCHITECTURE = 'terra_ortho_height_v5'
+
+
 def remap_checkpoint(state_dict):
     """Map the released UAV weights directly to Terra3R modules."""
     prefixes = {
@@ -42,8 +45,12 @@ def keep_frozen_eval(model):
 
 
 def load_model_weights(model, weights):
-    weights = {k: v for k, v in weights.items() if not k.startswith('confidence.')}
-    model.load_state_dict(weights, strict=True)
+    """Import matching weights, allowing a fresh height head on older checkpoints."""
+    missing, _ = model.load_state_dict(weights, strict=False)
+    if missing:
+        height = {'alignment_head.agl_head.' + k for k in model.alignment_head.agl_head.state_dict()}
+        if set(missing) != height:
+            raise RuntimeError(f'Missing checkpoint weights: {missing}')
 
 
 def load_base(model, path):
@@ -101,7 +108,8 @@ def predict(model, sample, steps=16):
     initial_z = warm_start(x0, sample.get('overlap_offset'))
     z, sat, coords = model.solve(x0, pos, encoded, mask, steps, initial_z=initial_z)
     model.satellite_encoder.remember(encoded, sat, mask)
-    output = model.decode_aligned(z, pos, sat, coords, encoded, mask, sample['alignment_init'], (h, w))
+    output = model.decode_aligned(z, pos, sat, coords, encoded, mask,
+                                  sample['alignment_init'], sample['agl_px'], (h, w))
     if 'overlap_offset' in sample:
         output['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
     return output
@@ -111,7 +119,7 @@ def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat):
     """Decode the same alignment and matching descriptors for both losses and validation."""
     x0, pos, h, w = uav
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
-                                sample['alignment_init'], (h, w))
+                                sample['alignment_init'], sample['agl_px'], (h, w))
     pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
     return pred
 
@@ -172,7 +180,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture='terra_ortho_height_v2',
+                 architecture=_ARCHITECTURE,
                  rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
@@ -186,34 +194,22 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
+    if state.get('architecture') != _ARCHITECTURE:
+        raise ValueError('Model architecture changed. Use --checkpoint to initialize from older weights.')
     old = state['args']
     if args.noise_steps is None:
         args.noise_steps = old.get('noise_steps', 0)
     if old['canonical_options'] != args.canonical_options:
         raise ValueError('Canonical settings changed. Initialize with --checkpoint instead of --resume.')
-    load_model_weights(model, state['model'])
-    # Older runs saved a separate optimizer group for the removed heads.
-    saved = state['optimizer']
-    for i, group in enumerate(saved['param_groups']):
-        if group['name'] == 'confidence':
-            for param_id in group['params']:
-                saved['state'].pop(param_id, None)
-            saved['param_groups'].pop(i)
-            for key in ('base_lrs', '_last_lr', 'lr_lambdas'):
-                state['scheduler'][key].pop(i)
-            break
+    model.load_state_dict(state['model'])
     criterion.load_state_dict(state['criterion'])
-    optimizer.load_state_dict(saved)
+    optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
     rng = state['rank_rng'][rank]
     torch.set_rng_state(rng['torch'])
     random.setstate(rng['python'])
     torch.cuda.set_rng_state(rng['cuda'])
-    # Previous streaming runs ranked graph-optimized trajectories.
-    best = state.get('best_score', float('inf'))
-    if 'stage2' in old and state['step'] > args.noise_steps:
-        best = float('inf')
-    return int(state['step']), best
+    return int(state['step']), state['best_score']
 
 
 def configure_trainable(model):

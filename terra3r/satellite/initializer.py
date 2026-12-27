@@ -36,7 +36,7 @@ def crop_sample(images, crop, prior, patch_size):
     yaw = crop.heading_rad - prior.heading
     up = prior.up
     if abs(up[0]) >= .9:
-        # satellite_axes uses camera Y as the horizontal reference at steep pitch.
+        # chunk_axes uses camera Y as the horizontal reference at steep pitch.
         yaw -= math.atan2(-math.cos(prior.roll), -math.sin(prior.pitch) * math.sin(prior.roll))
     initial = images.new_tensor((*up, math.cos(yaw), math.sin(yaw), math.log(256.), *translation))
     mask = F.max_pool2d(crop.valid_mask[None, None].float(), patch_size, patch_size)[0, 0] > 0
@@ -44,6 +44,7 @@ def crop_sample(images, crop, prior, patch_size):
             'satellite_context': crop.context.to(device),
             'tile_ids': crop.tile_ids, 'tile_slots': crop.tile_slots,
             'satellite_gsd': crop.gsd,
+            'agl_px': images.new_tensor(prior.agl / crop.gsd, dtype=torch.float32),
             'satellite_patch_mask': mask.flatten().to(device), 'alignment_init': initial}
 
 

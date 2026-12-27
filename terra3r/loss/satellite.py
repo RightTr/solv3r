@@ -1,4 +1,4 @@
-"""First-camera localization and relative geometry in crop pixels."""
+"""First-camera localization, relative XY and map-plane heights in crop pixels."""
 import torch
 import torch.nn.functional as F
 
@@ -39,26 +39,36 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     camera_gt = targets['satellite_camera_pixels'].float()
     origin = camera_gt[0]
     yaw = _first_yaw(outputs, targets)
+    gsd = targets['satellite_gsd'].float()
+    agl_px = outputs['geo_state']['agl_px']
+    gt_agl_px = targets['agl_gt_px']
 
-    # Canonical geometry and GT heights already use the first camera as origin.
-    # Use GT yaw here so localization errors cannot steer scale or gravity.
+    # Keep horizontal offsets in the GT heading frame, independent of SAH XY/yaw.
     axes = chunk_axes(torch.cat((phi[:3], yaw)))
     scale = phi[5].exp()
     relative_gt = camera_gt[1:] - origin
     valid = torch.isfinite(relative_gt).all(-1)
     mask = targets['satellite_point_mask'].bool()
-    height = targets['satellite_point_height_px'][mask].float()
+    # Both point clouds start at camera 0. Lift each Z by its own camera height.
+    height = targets['satellite_point_height_px'][mask].float() + gt_agl_px
     xy = targets['satellite_point_pixels'][mask].float() - origin
     point_gt = torch.cat((xy, height[:, None]), -1)
     with torch.autocast(device_type=phi.device.type, enabled=False):
         cameras = scale * (canonical['cameras'][1:][valid].float() @ axes[:2].T)
         points = scale * (canonical['points'][mask].float() @ axes.T)
+        points[:, 2] += agl_px
     losses = {
+        'first_agl': F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1),
         'first_xy_yaw': _first_pose_loss(phi, origin, yaw, delta),
         'relative_camera_xy': _pixel_loss(cameras, relative_gt[valid], delta),
-        'relative_point_3d': _pixel_loss(points, point_gt, delta),
+        'point_3d': _pixel_loss(points, point_gt, delta),
     }
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
+    error_px = (agl_px.detach() - gt_agl_px).abs()
+    metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
+    metrics['refined_agl_error_m'] = error_px * gsd
+    metrics['agl_rel_error'] = error_px / gt_agl_px
+    metrics['point_height_mae_m'] = (points[:, 2].detach() - height).abs().sum() * gsd / max(height.numel(), 1)
     metrics['sat_total'] = sum(weights.get(name, 1.) * loss for name, loss in losses.items())
     return metrics
 

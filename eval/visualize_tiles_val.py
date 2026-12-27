@@ -40,8 +40,8 @@ def crop_pixels_to_full_dop(sample, pixels, full_hw):
 
 def plot_tiles(sample, geo, canonical, pred_cameras, pred_pixels, gt_point_pixels, point_mask, out_dir, max_points, step, camera_rmse_m, point_mae_px):
     from terra3r.export import write_html, write_ply
-    from terra3r.network.sah import satellite_axes
-    phi = geo['phi'].float()
+    from terra3r.network.sah import activate_phi, chunk_axes
+    phi = activate_phi(geo['phi'])
     gsd = sample['satellite_gsd'].float()
     gt_cameras = sample['satellite_camera_pixels'].float()
     camera_mask = torch.isfinite(gt_cameras).all(-1)
@@ -76,7 +76,7 @@ def plot_tiles(sample, geo, canonical, pred_cameras, pred_pixels, gt_point_pixel
     save_figure(fig, out_dir / 'trajectory_pointcloud_on_dop.png', dpi=180)
 
     # Export the metric-scale 3D cloud in the same SAH/DOP coordinate system.
-    vertical = satellite_axes(phi)[1] * phi[5].exp() * gsd
+    vertical = chunk_axes(phi)[2] * phi[5].exp() * gsd
     ids, colors = point_colours(sample['rgb'].float(), point_mask, max_points * 8,
                                 seed=1701 + int(sample['frame_ids'][0]))
     rgb = (vivid_rgb(colors.cpu().numpy()) * 255).astype(np.uint8)

@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from terra3r.loss.geometry import _relative_poses, _rotation_error
-from terra3r.network.sah import project_window, project_to_satellite
+from terra3r.network.sah import satellite_projection
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry, pixel_grid
 from tqdm.auto import tqdm
 
@@ -81,7 +81,8 @@ def alignment_metrics(pred, sample, canonical_options=None):
 def alignment_projection(pred, sample, canonical_options=None):
     """Use the same SAH projection and in-crop point selection for metrics and exports."""
     canonical = canonicalize_geometry(pred['world_points'].detach(), pred['pose_enc'].detach(), **(canonical_options or {}))
-    predicted, predicted_points = project_window(pred['geo_state'], canonical['cameras'], canonical['points'])
+    project = satellite_projection(pred['geo_state']['phi'])
+    predicted, predicted_points = project(canonical['cameras']), project(canonical['points'])
     mask_points = sample['satellite_point_mask'].bool()
     truth_points = sample['satellite_point_pixels'].float()
     h, w = sample['satellite'].shape[-2:]
@@ -92,8 +93,7 @@ def alignment_projection(pred, sample, canonical_options=None):
 
 
 def projected_metrics(pred, sample, canonical, predicted, predicted_points, truth_points, mask_points):
-    state = pred['geo_state']
-    phi = state['phi'].detach().float()
+    phi = pred['geo_state']['phi'].detach().float()
     truth = sample['satellite_camera_pixels'].float()
     # A valid camera can lie outside its observed ground footprint.
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
@@ -110,8 +110,8 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
         'point_inside_dop_fraction_by_frame': (point_coverage.flatten(1).sum(1) /
                                                 depth_valid.flatten(1).sum(1).clamp_min(1)).tolist(),
     }
-    initial = state['alignment_init']
-    initial_pixels = project_to_satellite(canonical['cameras'], initial)
+    initial = sample['alignment_init']
+    initial_pixels = satellite_projection(initial)(canonical['cameras'])
     initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
     initial_metrics = first_camera_metrics(sample, initial_pixels[0], predicted[0])
     if initial_mask.any():
@@ -135,7 +135,7 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
         (ray_centers - canonical['cameras']).norm(dim=-1).mean())
-    ray_xy = project_to_satellite(ray_centers, phi)
+    ray_xy = satellite_projection(phi)(ray_centers)
     result['camera_ray_center_gap_px'] = float((ray_xy - predicted).norm(dim=-1).mean())
     result.update(canonical_scale=float(canonical['scale']),
                   raw_uav_scale=float(canonical['raw_scale']),

@@ -80,25 +80,20 @@ class Terra3RNetwork(nn.Module):
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw):
-        """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw):
+        """Jointly refine XY, yaw and AGL using fixed solver tokens."""
         output = self.decode(z, *image_hw, pos)
-        valid = mask[:, 1:]
-        xy, yaw = self.alignment_head(sat[:, :1], sat[:, 1:], coords[:, 1:], valid, prior)
-        height = self.decode_satellite_height(sat, coords, encoded, mask)
-        state = output['geo_state'] = dict(alignment_init=prior, satellite_height=height[0])
-        state['phi'] = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
-        return output
+        patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
+        xy, yaw, agl = self.alignment_head(sat[:, :1], patches, positions, valid,
+                                           prior, output['reference_up'], agl_px, output['log_scale'])
+        phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
-    def decode_satellite_height(self, satellite, satellite_pos, encoded, mask):
-        """Tile batches share a single global height transformer and map coordinate frame."""
-        patches, pos = satellite[:, 1:], satellite_pos[:, 1:]
-        # Keep the DINO skip local to the height decoder.
+        # Only the satellite height decoder uses the local DINO skip.
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
-        grid_hw = encoded['grid_size']
-        valid = mask[0, 1:]
-        return self.satellite_height_head.tiled_height(
-            patches, pos, valid, grid_hw, self.satellite_encoder.side, self.decode_chunk_size)
+        height = self.satellite_height_head.tiled_height(
+            patches, positions, valid[0], encoded['grid_size'], self.satellite_encoder.side, self.decode_chunk_size)
+        output['geo_state'] = dict(phi=phi, agl_px=agl, satellite_height=height[0])
+        return output
 
     def solver_step(self, z, pos, satellite, satellite_pos, satellite_mask, metrics, uav_inj, sat_inj):
         """One UAV update with bidirectional satellite attention."""
@@ -145,9 +140,12 @@ class Terra3RNetwork(nn.Module):
         # Keep the small C2W rotation in FP32 even under autocast.
         up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
         gravity = F.normalize(up_world.mean(0), dim=-1)
+        # Express the shared visual up vector in camera 0 for the DOP intersection.
+        reference_up = (c2w[0, :3, :3].detach() * gravity.detach()[:, None]).sum(0)
         return {
             "gravity": gravity, "log_scale": log_scale,
-            "frame_gravity": up_world, "frame_gravity_camera": up_camera,
+            "reference_up": reference_up,
+            "frame_gravity_camera": up_camera,
             "frame_log_scale": frame_log_scale,
         }
 

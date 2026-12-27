@@ -138,6 +138,7 @@ class Terra3rStreaming:
                   'warm_start_ids': frame_ids[:k] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
                   'prior': pose_fields(prior),
+                  'refined_agl_m': float(raw.agl_m),
                   'crop_id': candidate.crop_id, 'crop_hw': list(candidate.hw),
                   'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
                   'alignment_init': sample['alignment_init'].cpu().tolist(),
