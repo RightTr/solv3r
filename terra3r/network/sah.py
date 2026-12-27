@@ -60,7 +60,7 @@ class SatelliteAlignmentHead(nn.Module):
         xy = origin + rotate_xy(delta[:, :2] * SAH_XY_UNIT, direction)
         angle = delta[:, 2]
         yaw = rotate_xy(torch.stack((angle.cos(), angle.sin()), -1), direction)
-        return xy, yaw, view
+        return xy, yaw
 
 
 def satellite_axes(phi):

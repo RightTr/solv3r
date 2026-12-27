@@ -108,7 +108,7 @@ class TerraDataset(Dataset):
             sample_seed = int(torch.randint(0, 2**31 - 1, ()))
         else:
             sample_seed = self.crop_seed + (index[0] if isinstance(index, tuple) else index)
-        manager, crop, noisy_prior = self.initial_crop(sample, sample_seed)
+        manager, crop, noisy_prior = self.initial_crop(sample, sample_seed, training=training)
         if crop is None:
             if training:
                 return None
@@ -116,9 +116,14 @@ class TerraDataset(Dataset):
         self.supervise_crop(sample, manager, crop, noisy_prior, full_map=full_map)
         return sample, manager, noisy_prior
 
-    def initial_crop(self, sample, sample_seed):
+    def initial_crop(self, sample, sample_seed, *, training=False):
         initializer = self.crop_initializer(sample, sample_seed)
-        crop, prior = self.noisy_crop(sample, initializer)
+        pose = sample['absolute_poses'][0]
+        heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
+        roll, pitch = roll_pitch_from_up(pose[2, :3])
+        prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
+                                 max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
+        crop, prior = initializer.initialize(prior, sample['rgb'].shape[-2:], validation=not training)
         return initializer.manager, crop, prior
 
     def crop_initializer(self, sample, sample_seed):
@@ -143,15 +148,6 @@ class TerraDataset(Dataset):
             heading_noise_max_deg=self.heading_noise_max_deg, tilt_noise_max_deg=self.tilt_noise_max_deg,
             agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
             initial_padding_m=self.initial_padding_m)
-
-    @staticmethod
-    def noisy_crop(sample, initializer):
-        pose = sample['absolute_poses'][0]
-        heading = float(torch.atan2(pose[1, 0], pose[0, 0]))
-        roll, pitch = roll_pitch_from_up(pose[2, :3])
-        prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
-                                 max(float(pose[2, 3]) - initializer.ground_z, 1e-3), sample['K'][0])
-        return initializer.initialize(prior, sample['rgb'].shape[-2:])
 
     @staticmethod
     def supervise_crop(sample, manager, crop, noisy_prior, *, full_map=False):

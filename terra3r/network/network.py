@@ -18,7 +18,7 @@ from .matching import SatelliteMatchingHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
-from ..pose_graph import PoseConfidence
+
 
 class Terra3RNetwork(nn.Module):
     """Joint UAV and satellite solver with dense geometry and a shared map alignment."""
@@ -57,7 +57,6 @@ class Terra3RNetwork(nn.Module):
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
         self.matching_head = SatelliteMatchingHead(embed_dim)
-        self.confidence = PoseConfidence(head_dim, embed_dim)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
@@ -81,16 +80,14 @@ class Terra3RNetwork(nn.Module):
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw, *, confidence=True):
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, image_hw):
         """Refine XY and yaw against fixed solver tokens, decoding geometry and height once."""
         output = self.decode(z, *image_hw, pos)
         valid = mask[:, 1:]
-        xy, yaw, view = self.alignment_head(sat[:, :1], sat[:, 1:], coords[:, 1:], valid, prior)
+        xy, yaw = self.alignment_head(sat[:, :1], sat[:, 1:], coords[:, 1:], valid, prior)
         height = self.decode_satellite_height(sat, coords, encoded, mask)
         state = output['geo_state'] = dict(alignment_init=prior, satellite_height=height[0])
         state['phi'] = torch.cat((output['gravity'], yaw[0], output['log_scale'], xy[0]))
-        if confidence:
-            state.update(self.confidence.absolute(output['camera_tokens'], view[0, 0]))
         return output
 
     def decode_satellite_height(self, satellite, satellite_pos, encoded, mask):
@@ -155,8 +152,7 @@ class Terra3RNetwork(nn.Module):
         }
 
     def decode(self, z, H, W, pos):
-        """States (S, P, C) -> depth (S, H, W, 1), depth_conf (S, H, W), rays (S, H, W, 6), world_points (S, H, W, 3),
-        world_points_conf, pose_enc (S, 9)."""
+        """Decode geometry, including point filtering scores only at inference."""
         S = z.shape[0]
         chunk = self.decode_chunk_size
         def decode_chunk(f, p):
@@ -169,8 +165,11 @@ class Terra3RNetwork(nn.Module):
         rays = rays.movedim(1, -1).contiguous().view(S, H, W, 6)
         depth, conf = depth.movedim(1, -1).contiguous().split(1, dim=-1)
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
-        conf = (torch.exp(conf.squeeze(-1)) + 1.0).view(S, H, W)
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(camera_tokens)
-        return dict(self.decode_geometry(geometry, pose_enc), world_points=world_points, world_points_conf=conf,
-                    depth=depth, depth_conf=conf, rays=rays, pose_enc=pose_enc, camera_tokens=camera_tokens)
+        output = dict(self.decode_geometry(geometry, pose_enc), world_points=world_points,
+                      depth=depth, rays=rays, pose_enc=pose_enc)
+        if not self.training:
+            score = conf.squeeze(-1).exp() + 1.
+            output.update(depth_conf=score, world_points_conf=score)
+        return output

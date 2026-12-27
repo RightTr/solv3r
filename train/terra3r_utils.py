@@ -5,7 +5,6 @@ import argparse
 import json
 import random
 import shutil
-import warnings
 from pathlib import Path
 
 import torch
@@ -13,8 +12,7 @@ from safetensors.torch import load_file
 
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
-from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, window_features
-from terra3r.pose_graph import CONF_KEYS, window_loss, observe
+from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
 def remap_checkpoint(state_dict):
@@ -44,14 +42,7 @@ def keep_frozen_eval(model):
 
 
 def load_model_weights(model, weights):
-    """Import older matching checkpoints for initialization, never their optimizer."""
-    if not any(key.startswith('confidence.absolute.') for key in weights):
-        warnings.warn('No absolute confidence MLP in checkpoint. Missing confidence heads start untrained.')
-        weights = {k: v for k, v in weights.items()
-                   if not k.startswith('confidence.') or k.startswith('confidence.edge.')}
-        weights.update(model.confidence.absolute.state_dict(prefix='confidence.absolute.'))
-        if not any(k.startswith('confidence.edge.') for k in weights):
-            weights.update(model.confidence.edge.state_dict(prefix='confidence.edge.'))
+    weights = {k: v for k, v in weights.items() if not k.startswith('confidence.')}
     model.load_state_dict(weights, strict=True)
 
 
@@ -120,7 +111,7 @@ def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat):
     """Decode the same alignment and matching descriptors for both losses and validation."""
     x0, pos, h, w = uav
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
-                                sample['alignment_init'], (h, w), confidence='stream' in sample)
+                                sample['alignment_init'], (h, w))
     pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
     return pred
 
@@ -159,32 +150,17 @@ class TrainingStep(torch.nn.Module):
                                  solver_cache_gib=round(cache.budget / 2**30, 3), cached_calls=cache.cached,
                                  attention_cache_calls=cache.attention_calls, checkpointed_calls=calls-cache.cached)
         pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
-        if stream is None:
-            return self.criterion(pred, sample)
-
-        self.rollout_info.update(stream_overlap=stream.overlap, xy_noise_m=stream.noise_m, xy_prior_error_m=stream.prior_error_m,
-                                 inherited_tiles=sum(k in stream.memory.hidden for k in encoded['ids']))
-        model.satellite_encoder.remember(encoded, sat.detach(), mask)
         canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
         losses = self.criterion(pred, sample, canonical=canonical)
-        with torch.autocast(device_type=z.device.type, enabled=False):
-            raw = observe(pred, sample['satellite_crop'], canonical)
-            graph = stream.graph
-            if self.args.stage2 == 'r3':
-                graph.record(raw, model.confidence.edge, stream.overlap)
-                current = raw
-            else:
-                _, current = graph.push(raw, model.confidence.edge, stream.overlap)
-            stream.gt_scales.append(losses['geo_gt_scale_m'].detach().reshape(()))
-            extra, terms = window_loss(graph, sample, torch.stack(stream.gt_scales).double(), self.args.stage2)
-            delta = raw.translation[:, :2] - sample['absolute_poses'][:1, :2, 3]
-        losses.update(terms, window_loss=losses['total'], total=losses['total'] + extra)
-        self.rollout_info.update(stream_window=stream.index, graph_edge_source=graph.edge_source,
-                                 graph_windows=len(graph.solved))
-        stream.advance(current, canonical, z, x0, self.rollout_info)
-        graph.truncate()
-        losses.update({k: v.detach() for k, v in zip(CONF_KEYS, raw.conf[0])})
-        losses['xy_anchor_error_m'] = delta.detach().norm()
+        if stream is not None:
+            self.rollout_info.update(stream_window=stream.index, stream_overlap=stream.overlap,
+                                     xy_prior_error_m=stream.prior_error_m,
+                                     inherited_tiles=sum(k in stream.memory.hidden for k in encoded['ids']))
+            with torch.no_grad():
+                model.satellite_encoder.remember(encoded, sat.detach(), mask)
+                current = observe(pred, sample['satellite_crop'], canonical)
+                stream.advance(current, canonical, z, x0, self.rollout_info)
+                losses['xy_anchor_error_m'] = (current.xyz[0, :2] - sample['absolute_poses'][0, :2, 3]).norm()
         return losses
 
 
@@ -211,23 +187,33 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
     old = state['args']
-    if args.stage2 is None:
-        args.stage2 = old.get('stage2', 'graph')
     if args.noise_steps is None:
         args.noise_steps = old.get('noise_steps', 0)
     if old['canonical_options'] != args.canonical_options:
         raise ValueError('Canonical settings changed. Initialize with --checkpoint instead of --resume.')
-    if not any(k.startswith('confidence.absolute.') for k in state['model']):
-        raise ValueError('Use --checkpoint to initialize from older weights. The optimizer has changed.')
-    model.load_state_dict(state['model'])
+    load_model_weights(model, state['model'])
+    # Older runs saved a separate optimizer group for the removed heads.
+    saved = state['optimizer']
+    for i, group in enumerate(saved['param_groups']):
+        if group['name'] == 'confidence':
+            for param_id in group['params']:
+                saved['state'].pop(param_id, None)
+            saved['param_groups'].pop(i)
+            for key in ('base_lrs', '_last_lr', 'lr_lambdas'):
+                state['scheduler'][key].pop(i)
+            break
     criterion.load_state_dict(state['criterion'])
-    optimizer.load_state_dict(state['optimizer'])
+    optimizer.load_state_dict(saved)
     scheduler.load_state_dict(state['scheduler'])
     rng = state['rank_rng'][rank]
     torch.set_rng_state(rng['torch'])
     random.setstate(rng['python'])
     torch.cuda.set_rng_state(rng['cuda'])
-    return int(state['step']), state.get('best_score', float('inf'))
+    # Previous streaming runs ranked graph-optimized trajectories.
+    best = state.get('best_score', float('inf'))
+    if 'stage2' in old and state['step'] > args.noise_steps:
+        best = float('inf')
+    return int(state['step']), best
 
 
 def configure_trainable(model):
@@ -236,7 +222,7 @@ def configure_trainable(model):
     sat = model.satellite_encoder
     for module in (sat.output_projection, sat.view_token, sat.history_proj, model.refiner,
                    model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
-                   model.ray_head, model.depth_head, model.camera_head, model.matching_head, model.confidence):
+                   model.ray_head, model.depth_head, model.camera_head, model.matching_head):
         module.requires_grad_(True)
 
 
@@ -247,7 +233,6 @@ def make_args():
         parser.add_argument('--' + name)
     for name in ('steps', 'noise-steps', 'validate-every', 'seed', 'num-workers', 'log-every'):
         parser.add_argument('--' + name, type=int)
-    parser.add_argument('--stage2', choices=('graph', 'r3'))
     cli, _ = parser.parse_known_args()
     config = json.loads(Path(cli.config).read_text())
     parser.set_defaults(**config['paths'], **config['train'], **config['validation'])
@@ -258,11 +243,9 @@ def make_args():
     args.satellite_crop = dict(config['satellite_crop'], tile_size=args.model['tile_size'])
     if args.noise_steps < 0:
         parser.error('--noise-steps must be non-negative')
-    if args.stage2 not in ('graph', 'r3'):
-        parser.error('stage2 must be graph or r3')
     if args.resume:
         # Unspecified CLI values are restored with the optimizer.
-        args.stage2, args.noise_steps = cli.stage2, cli.noise_steps
+        args.noise_steps = cli.noise_steps
     if args.stream_windows < 2:
         parser.error('Stage 2 requires at least two windows')
     if type(args.min_train_overlap) is not int or not 1 <= args.min_train_overlap < WINDOW_SIZE:
@@ -288,7 +271,6 @@ def build_optimizer(model, args):
         group('satellite_height', args.height_lr, model.satellite_height_head),
         group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates),
         group('matching_head', args.qkv_lr, model.matching_head),
-        group('confidence', args.alignment_lr, model.confidence),
     ]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay, fused=params[0].is_cuda)
     return optimizer, params

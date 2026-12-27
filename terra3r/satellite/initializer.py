@@ -63,19 +63,14 @@ class PriorAssistedInitializer:
             raise ValueError('Prior noise limits must be finite and non-negative')
         self.initial_padding_m = self.xy_noise_max_m if initial_padding_m is None else initial_padding_m
 
-    def sample_xy_offset(self, max_m):
-        """Draw a metric displacement uniformly over a disk."""
-        u, v = torch.rand(2, generator=self.generator, dtype=torch.float64).tolist()
-        radius = max_m * math.sqrt(u)
-        angle = math.tau * v
-        return torch.tensor((radius * math.cos(angle), radius * math.sin(angle)),
-                            device=self.manager.image.device, dtype=torch.float64)
-
-    def initialize(self, prior: InitialPosePrior, image_hw) -> tuple[SatelliteCrop | None, InitialPosePrior]:
+    def initialize(self, prior: InitialPosePrior, image_hw, *, validation=False) -> tuple[SatelliteCrop | None, InitialPosePrior]:
         xy = torch.as_tensor(prior.xy, device=self.manager.image.device, dtype=torch.float64)
-        xy = xy + self.sample_xy_offset(self.xy_noise_max_m)
-        yaw_noise, roll_noise, pitch_noise, height_noise = torch.rand(
-            4, generator=self.generator, dtype=torch.float64).tolist()
+        u, v, yaw_noise, roll_noise, pitch_noise, height_noise = torch.rand(
+            6, generator=self.generator, dtype=torch.float64).tolist()
+        # Equal probability per metre during training. Preserve the seeded validation priors.
+        radius = self.xy_noise_max_m * (math.sqrt(u) if validation else u)
+        angle = math.tau * v
+        xy = xy + xy.new_tensor((radius * math.cos(angle), radius * math.sin(angle)))
         heading = prior.heading + (2 * yaw_noise - 1) * self.heading_noise_max
         roll = prior.roll + (2 * roll_noise - 1) * self.tilt_noise_max
         pitch = prior.pitch + (2 * pitch_noise - 1) * self.tilt_noise_max

@@ -21,11 +21,6 @@ from .streaming import training_clips, validation_windows, validate_stream
 from .validation import run_validation
 
 
-def module_grad_norm(module):
-    norms = [p.grad.detach().float().norm() for p in module.parameters() if p.grad is not None]
-    return torch.stack(norms).norm() if norms else 0.
-
-
 def peak_memory(device, world_size):
     peak = torch.cuda.max_memory_allocated(device)
     peaks = [peak]
@@ -93,7 +88,7 @@ def main():
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
-                        update_unit='window', trainable=f'regression_matching_then_{args.stage2}')
+                        update_unit='window', trainable='regression_matching_then_streaming')
         (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
 
     module = TrainingStep(model, criterion, args)
@@ -132,11 +127,6 @@ def main():
         losses['total'].backward()
         if measure:
             events[2].record()
-            if streaming:
-                edge = float(module_grad_norm(model.confidence.edge))
-                absolute = float(module_grad_norm(model.confidence.absolute))
-                module.rollout_info.update(edge_grad_norm=edge, absolute_grad_norm=absolute,
-                                           conf_grad_norm=math.hypot(edge, absolute))
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -151,7 +141,7 @@ def main():
             speed = processed * world_size / (now - last_time)
             last_time, processed = now, 0
             metrics = training_metrics(losses, optimizer, events)
-            write_log(dict(split='train', step=number, stage=f'stage2_{args.stage2}' if streaming else 'stage1_regression_matching',
+            write_log(dict(split='train', step=number, stage='stage2_streaming' if streaming else 'stage1_regression_matching',
                            windows_per_second=speed, data_time_ms=data_ms,
                            solver_calls=args.solver_calls, grad_norm=float(grad_norm),
                            **metrics, **module.rollout_info, **peaks))

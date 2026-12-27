@@ -114,11 +114,6 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     initial_pixels = project_to_satellite(canonical['cameras'], initial)
     initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
     initial_metrics = first_camera_metrics(sample, initial_pixels[0], predicted[0])
-    if 'xy_conf' in state and 'refined_first_camera_xy_error_m' in initial_metrics:
-        sigma = float(state['xy_conf'].detach().rsqrt())
-        error = initial_metrics['refined_first_camera_xy_error_m']
-        # 95th percentile of the radial error for isotropic 2D Gaussian noise.
-        initial_metrics.update(xy_sigma_m=sigma, xy_coverage95=float(error <= 2.447747 * sigma))
     if initial_mask.any():
         initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
         initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])

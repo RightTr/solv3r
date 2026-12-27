@@ -16,8 +16,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
-from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state, window_features
-from terra3r.pose_graph import CONF_KEYS, Sim3Graph, observe
+from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state, observe, window_features
+from terra3r.pose_graph import Sim3Graph
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
@@ -115,7 +115,7 @@ class Terra3rStreaming:
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.options)
         raw = observe(output, candidate, canonical)
         xy = raw.xyz[:, :2].cpu()
-        previous, current = self.graph.push(raw, self.model.confidence.edge)
+        previous, current = self.graph.push(raw)
         next_prior, self.footprint = next_window_state(current, canonical, prior)
         self.feature_tail = features[-k:].clone()
         prefix = (len(self.graph.solved) - 1) * WINDOW_STEP
@@ -151,11 +151,6 @@ class Terra3rStreaming:
                       graph_z_reference='first_camera', graph_rotations=rotations.tolist(),
                       graph_scales_m=scales.exp().tolist(),
                       graph_scale_basis='window')
-        record.update({key: float(state[key]) for key in CONF_KEYS})
-        if self.graph.edges:
-            edge = self.graph.edges[-1]
-            wt, wr = edge.sqrt_info[[0, 3]].tolist()
-            record.update(edge_translation_canonical_sigma=1 / wt, edge_rotation_rad_sigma=1 / wr)
         record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                       encoded_tiles=self.tile_memory.encoded_last,
                       cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)

@@ -57,16 +57,14 @@ With consecutive input frames their first three windows cover frames
 Both stages use 16 solver calls per window, frozen DINO encoders and a
 frozen base solver. Stage 2 retains the optimizer state and uses a fixed
 learning rate of `train.stage2_lr` (default `1e-5`) for every parameter group.
-Matching supervision stays active in both stages with weight
-0.1. Neither confidence head receives matching descriptors, scores or labels.
+Both stages use the same geometry, alignment, height and matching losses.
+The matching loss has weight 0.1.
 
-- Stage 1 (steps 1–20,000) trains geometry, alignment, height and matching
-  on independent eight-frame windows with noisy priors. It skips the graph
-  and confidence heads. Validation uses up to 36 windows and ranks checkpoints
-  by total loss.
-- Stage 2 (steps 20,001–80,000) retains the same losses and learns confidence
-  on streaming clips using the selected objective. Later windows inherit the
-  predicted pose, with at most one extra XY perturbation per clip.
+- Stage 1 (steps 1–20,000) learns to correct noisy priors on independent
+  eight-frame windows. Validation ranks checkpoints by total loss on up to
+  36 windows.
+- Stage 2 (steps 20,001–80,000) runs streaming clips. Later windows inherit
+  the network prediction directly, without additional perturbations.
   Checkpoint ranking restarts with streaming XY error.
 
 Set `--noise-steps` to change the transition or use `--noise-steps 0` to
@@ -93,12 +91,9 @@ Only the required frames are loaded. The training log records the incoming
 overlap as `stream_overlap`, with zero on the first window. Each window triggers one
 backward pass and optimizer step. Shared frames retain
 frozen UAV features and solver residuals. The history projection learns from the second window
-onward. Between updates we detach the solver state, tile memory, graph nodes
-and edges. In graph mode each new measurement triggers a joint solution of
-the active prefix, growing from one to five windows. Loss gradients reach
-the newest window and incoming edge. Checkpoints are saved every 250 updates
-and at validation. Streaming validation uses the same five-window graph in
-both modes.
+onward. Between updates the solver state, tile memory and pose predictions
+are detached. Training and validation both propagate the raw network pose.
+Checkpoints are saved every 250 updates and at validation.
 A crop that leaves the map ends the clip early. Step counts, scheduling
 and validation intervals count optimizer updates.
 
@@ -109,84 +104,36 @@ XY without post-alignment, overlap revisions and displacement RMSE at window
 boundaries. The best streaming checkpoint minimizes the mean of per-scene
 XY errors across complete runs.
 
-### Confidence-weighted Sim(3) pose graph
+Use `--resume` to restore the optimizer and the saved transition step.
+The loader discards obsolete confidence weights and their optimizer slots.
+When resuming an older Stage 2 run, checkpoint ranking restarts because the
+validation score now measures raw streaming predictions.
 
-Each window has one shared Sim(3) transform. With `--stage2 graph` (default),
-the optimized trajectory loss uses all camera positions (weight 0.1) and
-frame-to-frame displacements (weight 1) in the current window.
+### Inference-only Sim(3) pose graph
 
-With `--stage2 r3`, training collects constraints and skips the graph solve.
-Only the new anchor and its
-incoming edge receive confidence supervision. The Gaussian negative
-log-likelihood for each valid residual component is
-`0.5 * (c * error)**2 - log(c)` up to a constant. Here `c`
-is the graph residual multiplier, the square root of anchor precision or
-the edge inverse sigma. Both terms detach the residual so NLL gradients
-flow through `c` only. The loss averages anchor and edge components
-separately and adds 0.01 times the sum of both means to the window loss.
-Anchors cover XY, yaw, tilt and log scale. Edges cover canonical translation
-and rotation. Both modes run the same graph at validation and inference.
+Standalone streaming inference uses one shared Sim(3) per window.
+The graph divides each residual by a fixed standard deviation defined in
+`terra3r/pose_graph.py`.
 
-To compare modes from one Stage 1 checkpoint with the same optimizer state,
-use separate output directories and the original GPU count.
+| Residual | Standard deviation |
+| --- | --- |
+| Absolute XY per axis | 10 m |
+| Absolute yaw | 0.2 rad |
+| Absolute up vector per component | 0.2 |
+| Absolute log scale | 1 |
+| Relative translation per axis | 0.001 canonical units |
+| Relative rotation per axis | 0.0012 rad |
+| Relative log scale | 0.02 |
 
-```bash
-base=experiments/terra3r_from0/stage1_step_020000.pt
-GPUS=1 bash train/run.sh --resume "$base" --stage2 graph --output experiments/terra3r_graph
-GPUS=1 bash train/run.sh --resume "$base" --stage2 r3 --output experiments/terra3r_r3
-```
-
-Use `--resume` to continue either stage with the saved transition step
-and objective unless explicitly overridden.
-Use `--checkpoint` to initialize from compatible older weights. Missing
-confidence heads start at their initial uncertainties and need training.
-
-The absolute confidence MLP projects each camera token to 128 features
-and averages across frames. A second projection maps the final SAH view
-token to 128 features. Concatenation, LayerNorm and a shared MLP produce
-four log variances. No matching descriptors enter the confidence head.
-XY and tilt each use two degrees of freedom. The tilt residual is the
-difference of unit up vectors. Yaw and log scale each use one degree of
-freedom. The predicted pixel scale times GSD is compared in log space
-with the first camera's median GT surface distance. Initial standard
-deviations are 10 m per horizontal axis, 1 in log scale, 0.2 rad for yaw
-and 0.2 for tilt. In graph mode both confidence heads learn solely through
-the differentiable graph solve and its trajectory loss. Gradients also reach
-the shared features. The learned weights balance competing constraints.
-Their implied sigmas require independent calibration before probabilistic use.
-
-Validation reports `xy_coverage95`, the fraction of raw first-camera anchor
-errors within 2.448 times the effective per-axis sigma. This diagnostic
-does not guarantee 95% coverage. Streaming JSON
-records [error, sigma] in metres for each window under `anchor_error_sigma_m`.
-
-Adjacent chunks share one rigid camera measurement. The graph maps the
-new chunk j into chunk i with a unit scale ratio, averages rotations in
-tangent space and computes the mean offset between shared camera centers.
-A soft prior penalizes `(log(s_j) - log(s_i)) / 0.02`. Both absolute scales
-remain free to change. There is no per-edge prediction of relative scale.
-
-Following [R³](https://arxiv.org/abs/2605.26519), a pairwise MLP reads the
-two camera tokens for each shared frame and separates translation and
-rotation reliability. It takes geometric disagreement and the actual fraction of shared frames.
-After mean pooling, the head predicts two log variances. We use a grouped
-diagonal approximation to the pose information matrix in
-[VGGT-μ](https://arxiv.org/abs/2611.36151). Each group shares one precision
-across its three axes. Initial standard deviations are 0.001 in canonical
-translation units and 0.01 rad for rotation. The camera tokens include
-satellite cross-attention updates. The solver treats the anchor and edge
-factors separately and ignores their cross-covariance.
-
-Training logs compare per-axis RMS errors at GT chunk transforms with
-the effective sigmas of both edge groups. These diagnostics run without
-gradients and do not contribute to the loss.
-Streaming writes `edge_translation_canonical_sigma` and
-`edge_rotation_rad_sigma` starting with the second chunk.
+For each pair of adjacent windows, the two shared cameras determine a rigid
+transform. The solver averages rotations in tangent space and translations
+in canonical coordinates. Scale smoothness penalizes the difference between
+adjacent log scales.
 
 The graph fixes the first camera at Z = 0.
 The first chunk already satisfies its anchor. Each following chunk starts
-at the height predicted by the relative transform. Two differentiable
-damped Gauss–Newton iterations refine all active nodes jointly.
+at the height predicted by the relative transform. Two damped
+Gauss–Newton iterations refine all active nodes jointly.
 Online inference uses up to `train.stream_windows` nodes (default five).
 Once full, the oldest node finalizes its first six cameras and
 provides a fixed boundary for the next solve. The newest window owns shared
@@ -194,18 +141,14 @@ frames. At end of stream all remaining poses and clouds are finalized.
 The revised pose and footprint drive the next crop. With no absolute
 elevation observation, vertical drift can accumulate over long sequences.
 
-Training supervises the optimized camera XYZ positions and frame-to-frame
-displacements. Ground-truth Z is relative to
-the first frame of the clip. The graph receives no ground-truth heights.
 `windows.jsonl` includes `graph_xyz_m` with Z relative to
 the first camera, `graph_rotations` (camera to world), `graph_frame_ids`,
 and `graph_scales_m` in the same frame order. Each chunk's scale is
-repeated for its cameras at export. Each window records four shared confidence values. The CSV and
+repeated for its cameras at export. The CSV and
 point clouds use the same final transforms.
 
 Tiled training targets about 20 GiB per GPU on 24 GiB cards (`train.gpu_target_gib`).
-Each GPU uses its available activation budget for the current window in both
-Graph and R³ training. Run one experiment per GPU to give each the full budget.
+Each GPU uses its available activation budget for the current window. Run one experiment per GPU to give each the full budget.
 The solver reserves space for decoding, backward
 recomputation and recurrent states. It estimates the first call from the state
 size, then uses measured allocation growth. Each call can retain its full
@@ -227,9 +170,11 @@ jointly to valid patches, upsamples overlapping tile batches without crop-relati
 channels and blends the heights along tile boundaries.
 
 Training perturbs the first ground-truth camera pose of each clip for the
-initial crop and SAH initialization. XY offsets are uniform over a disk
-centred on that camera. The radius limit is `satellite_crop.xy_noise_max_m`
-(default 20 m). Heading, roll, pitch and relative height errors are sampled
+initial crop and SAH initialization. XY distance is uniform from zero to
+`satellite_crop.xy_noise_max_m` (default 20 m), with an independent uniform
+direction. At the default limit each 5 m distance band has probability 25%.
+Validation retains its original seeded, uniform-area offsets for comparison
+with earlier runs. Heading, roll, pitch and relative height errors are sampled
 independently from symmetric uniform distributions. The default limits are
 ±20° for heading, ±10° each for roll and pitch, and ±20% for height above
 ground. Set any limit to zero to disable that error. The same noisy orientation drives
@@ -244,14 +189,9 @@ height and scale targets use the same GSD. Training logs record it as
 (0.20 m/px) by default.
 
 Later training windows inherit the predicted pose and footprint from the
-previous window (raw in R³ mode, optimized in graph mode). With probability
-0.5, one randomly chosen later window gets an XY shift uniform over a disk of radius
-`train.stream_xy_noise_max_m` (5 m by default) and applies it to both the
-footprint and camera prior. Orientation and height receive no additional noise.
-Labels project clean ground truth into the sampled crop. Stage 2 logs the
-injected distance as `xy_noise_m`, total prior error as `xy_prior_error_m`
-and the resulting error as `xy_anchor_error_m`. Streaming validation fixes
-the first prior and propagates predictions without further perturbations.
+previous window. Labels project clean ground truth into the sampled crop.
+Stage 2 logs the incoming XY error as `xy_prior_error_m` and the error
+after correction as `xy_anchor_error_m`.
 
 For each frame, the ray decoder supplies the camera token and mean spatial
 token at the midpoint and final layer. Both heads also receive the predicted
@@ -305,7 +245,7 @@ camera. `sat_relative_point_3d` uses point offsets from the same origin
 across all frames. Both use GT heading with predicted scale and gravity,
 so neither sends gradients to the SAH translation or yaw outputs.
 Validation metrics, streaming and the pose graph still use the full
-predicted transform. The Stage 2 graph objective is separate.
+predicted transform.
 
 The absolute-position model from commit `9e03c3c` uses different matching
 and alignment heads. Use that revision to evaluate its checkpoints.

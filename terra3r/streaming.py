@@ -1,8 +1,12 @@
 """Window indexing, frozen feature reuse and pose propagation shared by training and inference."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import math
 
 import torch
+from torch.nn import functional as F
 
+from .network.cameras import pose_enc_to_extri_intri
+from .network.sah import chunk_axes
 from .satellite.initializer import roll_pitch_from_up
 
 
@@ -23,6 +27,50 @@ def chunk_indices(count):
     """Yield complete eight-frame windows."""
     for start in range(0, count - WINDOW_SIZE + 1, WINDOW_STEP):
         yield list(range(start, start + WINDOW_SIZE))
+
+
+@dataclass
+class Window:
+    """One shared Sim(3) for all cameras in a chunk."""
+    translation: torch.Tensor
+    rotation: torch.Tensor
+    log_scale: torch.Tensor
+    centers: torch.Tensor
+    orientations: torch.Tensor
+
+    def with_z(self, z):
+        return replace(self, translation=torch.cat((self.translation[:, :2], z.reshape(1, 1)), -1))
+
+    def transform(self, points):
+        """Apply the chunk transform to any subset of camera centers or points."""
+        rotated = points.to(self.rotation) @ self.rotation[0].T
+        return self.translation[0] + self.log_scale[0].exp() * rotated
+
+    @property
+    def xyz(self):
+        return self.transform(self.centers)
+
+    @property
+    def rotations(self):
+        return self.rotation @ self.orientations
+
+
+def observe(output, crop, canonical):
+    phi = output['geo_state']['phi']
+    affine = crop.pixel_to_global[:2].to(device=phi.device, dtype=torch.double)
+    rotation = chunk_rotation(phi, affine[:, :2] / crop.gsd)
+    log_scale = phi[5:6].double() + math.log(crop.gsd)
+    cameras = canonical['cameras']
+    orientations = pose_enc_to_extri_intri(output['pose_enc'].float())[0][:, :3, :3]
+    xy = affine[:, :2] @ phi[6:8].double() + affine[:, 2]
+    return Window(F.pad(xy, (0, 1)).reshape(-1, 3), rotation, log_scale,
+                  cameras.double(), orientations.double())
+
+
+def chunk_rotation(phi, raster_to_map):
+    """Map the chunk's reconstruction basis into the physical map basis."""
+    axes = chunk_axes(phi.to(raster_to_map))
+    return torch.cat((raster_to_map @ axes[:2], axes[2:]))[None]
 
 
 @torch.no_grad()
