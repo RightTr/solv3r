@@ -8,10 +8,10 @@ import torch.nn.functional as F
 
 from terra3r.loss.geometry import _relative_poses, _rotation_error
 from terra3r.network.sah import satellite_projection
-from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry, pixel_grid
+from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry, pixel_grid, valid_depth
 from tqdm.auto import tqdm
 
-from .terra3r_utils import decode_supervised, move, satellite_inputs, uav_inputs
+from .terra3r_utils import move, run_window, window_inputs
 
 
 def satellite_ablation_inputs(dataset, sample, patch_size, seed):
@@ -97,11 +97,9 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     truth = sample['satellite_camera_pixels'].float()
     # A valid camera can lie outside its observed ground footprint.
     mask = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
-    depth_valid = torch.isfinite(sample['depth']) & (sample['depth'] > 0)
-    if 'depth_mask' in sample:
-        depth_valid &= sample['depth_mask'].bool()
+    depth_valid = valid_depth(sample['depth'], sample.get('depth_mask'))
     point_coverage = sample['satellite_point_mask'].bool() & depth_valid
-    coverage = {
+    result = {
         'camera_inside_dop_fraction': float(sample['camera_mask'].float().mean()),
         'point_inside_dop_fraction': float(point_coverage.sum() / depth_valid.sum().clamp_min(1)),
         # Per-frame coverage catches windows where the first-frame prior crop
@@ -113,24 +111,22 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
     initial = sample['alignment_init']
     initial_pixels = satellite_projection(initial)(canonical['cameras'])
     initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
-    initial_metrics = first_camera_metrics(sample, initial_pixels[0], predicted[0])
+    result.update(first_camera_metrics(sample, initial_pixels[0], predicted[0]))
+    gsd = sample['satellite_gsd']
     if initial_mask.any():
-        initial_delta = initial_pixels[initial_mask] - truth[initial_mask]
-        initial_metrics['initial_camera_xy_error_m'] = float(initial_delta.norm(dim=-1).mean() * sample['satellite_gsd'])
+        delta = initial_pixels[initial_mask] - truth[initial_mask]
+        result['initial_camera_xy_error_m'] = float(delta.norm(dim=-1).mean() * gsd)
     if not mask.any():
-        return {**coverage, **initial_metrics}
-    pixel_delta = predicted[mask] - truth[mask]
-    error = pixel_delta.norm(dim=-1)
-    refined_error_m = float(error.mean() * sample['satellite_gsd'])
-    result = {**coverage, **initial_metrics, 'camera_xy_error_px': float(error.mean()),
-              'refined_camera_xy_error_m': refined_error_m,
-              'camera_trajectory_satellite_xy_rmse_m': float(
-                  pixel_delta.square().sum(-1).mean().sqrt() * sample['satellite_gsd'])}
-    if 'initial_camera_xy_error_m' in initial_metrics:
-        improvement = initial_metrics['initial_camera_xy_error_m'] - refined_error_m
+        return result
+    delta = predicted[mask] - truth[mask]
+    error = delta.norm(dim=-1).mean()
+    result.update(camera_xy_error_px=float(error), refined_camera_xy_error_m=float(error * gsd),
+                  camera_trajectory_satellite_xy_rmse_m=float(delta.square().sum(-1).mean().sqrt() * gsd))
+    if 'initial_camera_xy_error_m' in result:
+        improvement = result['initial_camera_xy_error_m'] - result['refined_camera_xy_error_m']
         result.update(alignment_improvement_m=improvement,
                       alignment_correction_success=float(improvement > 0),
-                      correction_translation_m=float((phi[6:8] - initial[6:8]).norm() * sample['satellite_gsd']))
+                      correction_translation_m=float((phi[6:8] - initial[6:8]).norm() * gsd))
     ray_centers = pred['rays'].detach().float()[..., 3:].mean(dim=(1, 2))
     ray_centers = (ray_centers - canonical['origin']) / canonical['scale']
     result['camera_ray_center_gap_canonical'] = float(
@@ -173,32 +169,26 @@ def average_metrics(rows):
 def _poses_and_scales(outputs, targets, canonical_options=None):
     encoding = outputs['pose_enc'].float()
     gt = targets['poses'].float()
-    n = encoding.shape[0]
-    mask = torch.isfinite(encoding[:, :7]).all(-1) & (torch.nan_to_num(encoding[:, 3:7]).norm(dim=-1) > 1e-8)
-    mask = mask & torch.isfinite(gt[:, :3, :4]).all(dim=(-1, -2))
-    safe_encoding = torch.nan_to_num(encoding)
-    safe_encoding = torch.where(mask[:, None], safe_encoding,
-                                safe_encoding.new_tensor([0., 0., 0., 0., 0., 0., 1.] + [0.] * (encoding.shape[-1] - 7)))
-    pred = pose_enc_to_extri_intri(safe_encoding)[0]
-    eye = torch.eye(4, device=gt.device, dtype=gt.dtype)
-    gt = torch.where(mask[:, None, None], torch.nan_to_num(gt), eye)
-    if n < 2 or not mask[0] or mask.sum() < 2:
+    mask = torch.isfinite(encoding[:, :7]).all(-1) & (encoding[:, 3:7].norm(dim=-1) > 1e-8)
+    mask &= torch.isfinite(gt[:, :3, :4]).all(dim=(-1, -2))
+    if len(mask) < 2 or not mask[0] or mask.sum() < 2:
         return None
+    # Preserve frame indices for adjacent-pair metrics, replacing invalid poses with identity.
+    identity = encoding.new_tensor([0., 0., 0., 0., 0., 0., 1.])
+    safe_encoding = torch.where(mask[:, None], encoding[:, :7], identity)
+    pred = pose_enc_to_extri_intri(safe_encoding)[0]
+    gt = torch.where(mask[:, None, None], torch.nan_to_num(gt), torch.eye(4, device=gt.device, dtype=gt.dtype))
     depth = targets['depth'][0].float()
     intr = targets['K'][0].float()
-    valid = torch.isfinite(depth) & (depth > 0)
-    if 'depth_mask' in targets:
-        valid = valid & targets['depth_mask'][0].bool()
+    valid = valid_depth(depth, targets['depth_mask'][0] if 'depth_mask' in targets else None)
     if not torch.isfinite(intr).all():
         return None
     inverse, info = torch.linalg.inv_ex(intr)
     if info != 0:
         return None
-    h, w = depth.shape
-    pixels = pixel_grid(depth)
-    rays = torch.einsum('ij,hwj->hwi', inverse, pixels)
+    rays = torch.einsum('ij,hwj->hwi', inverse, pixel_grid(depth))
     points = (rays * torch.where(valid, depth, 0.)[..., None]) @ gt[0, :3, :3].T + gt[0, :3, 3]
-    points = torch.where(valid[..., None], points, torch.full_like(points, float('nan')))
+    points = points.masked_fill(~valid[..., None], float('nan'))
     # Canonical scale only samples the first view.
     options = canonical_options or {}
     try:
@@ -240,7 +230,7 @@ def _aligned_centers(p, q, *, similarity=False):
 @torch.autocast(device_type='cpu', enabled=False)
 def se3_xy_trajectory_error(outputs, targets):
     """Rigidly align camera centers in 3D, then report horizontal RMSE in meters."""
-    predicted = pose_enc_to_extri_intri(outputs['pose_enc'].detach().float())[0][:, :3, 3]
+    predicted = outputs['pose_enc'][:, :3].detach().float()
     truth = targets['absolute_poses'].double()[:, :3, 3]
     truth = (truth - truth[0]).float()
     valid = torch.isfinite(predicted).all(-1) & torch.isfinite(truth).all(-1)
@@ -280,13 +270,10 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
     return metrics
 
 
-def _evaluate_window(model, criterion, sample, uav, calls, canonical):
+def _evaluate_window(model, criterion, sample, inputs, calls, canonical):
     """Decode once after the configured solver iterations."""
-    x0, pos, _, _ = uav
-    encoded, mask = satellite_inputs(model, sample)
     cross = {}
-    z, sat, coords = model.solve(x0, pos, encoded, mask, calls, cross_metrics=cross)
-    pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
+    pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross)[0]
     losses = criterion(pred, sample)
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
             **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),
@@ -300,7 +287,7 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     for sample in tqdm(loader, desc='Validation', unit='window', leave=False):
         sample = move(sample, device)
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            records.append(_evaluate_window(model, criterion, sample, uav_inputs(model, sample),
+            records.append(_evaluate_window(model, criterion, sample, window_inputs(model, sample),
                                             args.solver_calls, args.canonical_options))
 
     report = dict(step=step, results=[])

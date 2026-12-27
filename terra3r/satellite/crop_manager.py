@@ -41,6 +41,7 @@ class SatelliteCrop:
 
     context: torch.Tensor  # One extra tile around the mosaic for DINO.
     context_valid: torch.Tensor
+    request: tuple = ()  # Original footprint before fixed-grid tile selection.
 
     def pixels_to_global(self, pixels): return _transform(pixels, self.pixel_to_global)
     def global_to_pixels(self, xy): return _transform(xy, self.global_to_pixel)
@@ -98,14 +99,6 @@ class SatelliteCropManager:
         valid = ((pixels >= 0) & (pixels <= pixels.new_tensor((sw - 1, sh - 1)))).all(-1)
         if support is not None: valid &= _sample(support[None], pixels)[0] >= 1 - 1e-6
         return _sample(image, pixels), valid
-
-    def _make_crop(self, rgb, valid, center_xy, heading_rad, gsd, p2g, crop_id, ids, slots, context, context_valid):
-        h, w = valid.shape
-        identifier = self._next_crop_id if crop_id is None else int(crop_id)
-        self._next_crop_id = max(self._next_crop_id, identifier + 1)
-        center = torch.as_tensor(center_xy, device=self.image.device, dtype=torch.float64).clone()
-        return SatelliteCrop(rgb, valid, center, float(heading_rad), (w * gsd, h * gsd), gsd,
-                             p2g, torch.linalg.inv(p2g), identifier, ids, slots, context, context_valid)
 
     def crop(self, center_xy, heading_rad, size_m, *, crop_id=None):
         """Select fixed-grid tiles by the fraction covered by the rotated crop."""
@@ -171,7 +164,11 @@ class SatelliteCropManager:
         slots = tuple((r - y0) * cols + c - x0 for r, c in ids)
         center = origin + (origin.new_tensor([x0 + cols / 2, y0 + rows / 2]) * side) @ axes.T
         p2g = self._pixel_to_global(center, angle, gsd, rows * n, cols * n)
-        return self._make_crop(rgb, valid, center, angle, gsd, p2g, crop_id, ids, slots, context, context_valid)
+        identifier = self._next_crop_id if crop_id is None else int(crop_id)
+        self._next_crop_id = max(self._next_crop_id, identifier + 1)
+        return SatelliteCrop(rgb, valid, center, angle, (cols * n * gsd, rows * n * gsd), gsd,
+                             p2g, torch.linalg.inv(p2g), identifier, ids, slots, context, context_valid,
+                             (center_xy, heading_rad, size_m))
 
     def _points(self, points, message):
         points = torch.as_tensor(points, device=self.image.device, dtype=torch.float64).reshape(-1, 2)

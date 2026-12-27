@@ -16,13 +16,11 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
-from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state, observe, window_features
+from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state
 from terra3r.pose_graph import Sim3Graph
-from terra3r.network.satellite_enc import TileMemory
-from terra3r.network.cameras import canonicalize_geometry
-from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample
+from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
 from terra3r.satellite.geotiff import GeoTIFFCropManager
-from train.terra3r_utils import load_model_weights, predict
+from train.terra3r_utils import load_model_weights, WindowInference
 
 
 def load_inference_model(weights, config):
@@ -67,22 +65,16 @@ class CropOutsideMap(ValueError):
     """The predicted footprint has left the available satellite imagery."""
 
 
-class Terra3rStreaming:
+class Terra3rStreaming(WindowInference):
     """Carry overlapping UAV states and fixed-grid satellite states across windows."""
 
     def __init__(self, model, manager, prior, *, calls=16,
                  canonical_options=None, infer=None,
                  initial_crop=None, tile_cache=None, initial_padding_m=None, graph_windows=5):
-        self.model, self.manager, self.prior = model, manager, prior
-        self.calls = calls
-        self.initial_crop = initial_crop
-        self.tile_memory = TileMemory(directory=tile_cache)
-        self.overlap_offset = None
-        self.options = canonical_options or {}
+        super().__init__(model, calls, canonical_options, infer, tile_cache)
+        self.manager, self.prior, self.initial_crop = manager, prior, initial_crop
         self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
-        self.infer = infer or predict
         self.graph = Sim3Graph(graph_windows)
-        self.feature_tail = None
         self.pending_ids = []
         self.raw_trajectory = {}
         self.xyz = {}
@@ -99,8 +91,6 @@ class Terra3rStreaming:
         k = OVERLAP
         if len(frame_ids) != WINDOW_SIZE or len(images) != WINDOW_SIZE or (self.windows and frame_ids[:k] != self.overlap_ids):
             raise ValueError(f'Expected {WINDOW_SIZE} frames with {k} shared frame IDs')
-        if features is None:
-            features = window_features(self.model, images, self.feature_tail)
         candidate, prior = self.initial_crop, self.prior
         if self.windows:
             candidate = self.manager.crop_from_points(self.footprint, prior.heading, center_xy=prior.xy)
@@ -108,22 +98,16 @@ class Terra3rStreaming:
             candidate, prior = self.initializer.initialize(prior, images.shape[-2:])
         if candidate is None or not candidate.valid_mask.any():
             raise CropOutsideMap('chunk crop is entirely outside the DOP')
-        sample = crop_sample(images, candidate, prior, self.model.patch_size)
-        sample.update(overlap_offset=self.overlap_offset, uav_features=features, tile_memory=self.tile_memory)
         reused = [key for key in candidate.tile_ids if key in self.tile_memory.hidden]
-        output = self.infer(self.model, sample, self.calls)
-        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.options)
-        raw = observe(output, candidate, canonical)
+        sample, output, canonical, raw = self.infer_window(images, candidate, prior, features)
         xy = raw.xyz[:, :2].cpu()
         previous, current = self.graph.push(raw)
         next_prior, self.footprint = next_window_state(current, canonical, prior)
-        self.feature_tail = features[-k:].clone()
         prefix = (len(self.graph.solved) - 1) * WINDOW_STEP
         ids = self.pending_ids[len(self.pending_ids) - prefix:] + frame_ids
         self.pending_ids = ids[:-k]
         updated = self.graph.track(lambda node: node.xyz).cpu()
         self.xyz.update(zip(ids, updated, strict=True))
-        self.overlap_offset = output.get('overlap_offset')
         errors = [(xy[i] - self.raw_trajectory[frame]).norm().item()
                   for i, frame in enumerate(frame_ids) if frame in self.raw_trajectory]
         self.raw_trajectory.update(zip(frame_ids, xy, strict=True))

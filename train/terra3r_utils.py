@@ -12,10 +12,12 @@ from safetensors.torch import load_file
 
 from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
-from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, observe, window_features
+from terra3r.network.satellite_enc import TileMemory
+from terra3r.satellite.initializer import crop_sample
+from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_height_v5'
+_ARCHITECTURE = 'terra_ortho_rope_v6'
 
 
 def remap_checkpoint(state_dict):
@@ -71,7 +73,7 @@ def load_base(model, path):
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
-def uav_inputs(model, sample):
+def window_inputs(model, sample):
     images = sample['rgb']
     h, w = images.shape[-2:]
     features = sample.get('uav_features')
@@ -82,46 +84,63 @@ def uav_inputs(model, sample):
             stream.feature_tail = features[stream.next_step:].clone()
     x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
     pos = model.rope_positions(len(images), h, w, images.device)
-    return x0, pos, h, w
+    return x0, pos, *satellite_inputs(model, sample)
 
 
 def satellite_inputs(model, sample):
     encoder = model.satellite_encoder
-    sat = encoder(sample['satellite'].shape[-2:], sample['satellite_context'],
-                  tuple(map(tuple, sample['tile_ids'])), sample['tile_slots'], sample.get('tile_memory'))
-    return sat, encoder.tile_mask(sat, sample['satellite_patch_mask'])
+    encoded = encoder(sample['satellite'].shape[-2:], sample['satellite_context'],
+                      tuple(map(tuple, sample['tile_ids'])), sample['tile_slots'], sample.get('tile_memory'))
+    mask = encoder.tile_mask(encoded, sample['satellite_patch_mask'])
+    return encoded, mask
 
 
-def warm_start(x0, offset):
-    """Transfer residuals onto the new window's reference and camera tokens."""
-    if offset is None:
-        return x0
-    z = x0.clone()
-    z[:len(offset)] += offset
-    return z
+def run_window(model, sample, inputs, steps, *, offset=None, supervised=False, cache=None, cross_metrics=None,
+               alignment_only=False):
+    """Share the solver and alignment readout across training, validation and inference."""
+    x0, pos, encoded, mask = inputs
+    # Transfer residuals onto the new reference and camera tokens.
+    initial = x0
+    if offset is not None:
+        initial = x0.clone()
+        initial[:len(offset)] += offset
+    z, sat, coords = model.solve(x0, pos, encoded, mask, steps, initial_z=initial,
+                                 cross_metrics=cross_metrics, cache=cache)
+    if not supervised and not alignment_only:
+        model.satellite_encoder.remember(encoded, sat, mask)
+    pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
+                                sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
+                                alignment_only=alignment_only)
+    if supervised:
+        pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
+    elif 'overlap_offset' in sample:
+        pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
+    return pred, z, sat
 
 
 def predict(model, sample, steps=16):
-    """Run UAV geometry and predict satellite alignment."""
-    x0, pos, h, w = uav_inputs(model, sample)
-    encoded, mask = satellite_inputs(model, sample)
-    initial_z = warm_start(x0, sample.get('overlap_offset'))
-    z, sat, coords = model.solve(x0, pos, encoded, mask, steps, initial_z=initial_z)
-    model.satellite_encoder.remember(encoded, sat, mask)
-    output = model.decode_aligned(z, pos, sat, coords, encoded, mask,
-                                  sample['alignment_init'], sample['agl_px'], (h, w))
-    if 'overlap_offset' in sample:
-        output['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
-    return output
+    return run_window(model, sample, window_inputs(model, sample), steps, offset=sample.get('overlap_offset'))[0]
 
 
-def decode_supervised(model, sample, uav, encoded, mask, coords, z, sat):
-    """Decode the same alignment and matching descriptors for both losses and validation."""
-    x0, pos, h, w = uav
-    pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
-                                sample['alignment_init'], sample['agl_px'], (h, w))
-    pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
-    return pred
+class WindowInference:
+    """Manage the overlap and tile cache for fixed-stride streaming."""
+    def __init__(self, model, calls, canonical_options, infer=None, tile_cache=None):
+        self.model, self.calls = model, calls
+        self.options = canonical_options or {}
+        self.infer = infer or predict
+        self.tile_memory = TileMemory(directory=tile_cache)
+        self.feature_tail = self.overlap_offset = None
+
+    def infer_window(self, images, crop, prior, features=None):
+        if features is None:
+            features = window_features(self.model, images, self.feature_tail)
+        sample = crop_sample(images, crop, prior, self.model.patch_size)
+        sample.update(tile_memory=self.tile_memory, uav_features=features, overlap_offset=self.overlap_offset)
+        output = self.infer(self.model, sample, self.calls)
+        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.options)
+        self.feature_tail = features[-OVERLAP:].clone()
+        self.overlap_offset = output.get('overlap_offset')
+        return sample, output, canonical, observe(output, crop, canonical)
 
 
 class TrainingStep(torch.nn.Module):
@@ -138,28 +157,37 @@ class TrainingStep(torch.nn.Module):
             excess = peak_bytes / 2**30 - (self.target_gib - 1)
             self.margin_gib = min(self.target_gib, max(0., self.margin_gib + max(-1., excess)))
 
-    def forward(self, sample):
+    def paired_alignment(self, sample, x0, pos, calls):
+        # Reuse UAV features and warm start, but never mix hidden states from different tile grids.
+        other = crop_sample(sample['rgb'], sample['paired_crop'], sample['paired_prior'], self.model.patch_size)
+        inputs = (x0, pos, *satellite_inputs(self.model, other))
+        cache = ActivationCache(x0.device, 0, calls, 0.)
+        return run_window(self.model, other, inputs, calls, offset=sample.get('overlap_offset'),
+                          cache=cache, alignment_only=True)[0]
+
+    def forward(self, sample, step=None):
         ids = sample['frame_ids']
         self.rollout_info = dict(first_frame=int(ids[0]), frame_step=int(ids[1] - ids[0]),
                                  satellite_gsd=float(sample['satellite_gsd']))
         device = next(self.model.parameters()).device
         sample = move(sample, device)
         model, stream = self.model, sample.get('stream')
-        uav = uav_inputs(model, sample)
-        x0, pos, _, _ = uav
-        encoded, mask = satellite_inputs(model, sample)
+        inputs = window_inputs(model, sample)
+        x0, pos, encoded, mask = inputs
         calls = self.args.solver_calls
+        paired = self.paired_alignment(sample, x0, pos, calls) if 'paired_crop' in sample else None
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
-        cache = ActivationCache(x0.device, state_bytes, calls,
-                                self.target_gib - self.margin_gib if self.target_gib else None)
-        initial_z = warm_start(x0, sample.get('overlap_offset'))
-        z, sat, coords = model.solve(x0, pos, encoded, mask, calls, initial_z=initial_z, cache=cache)
-        self.rollout_info.update(active_tiles=len(encoded['ids']),
-                                 solver_cache_gib=round(cache.budget / 2**30, 3), cached_calls=cache.cached,
-                                 attention_cache_calls=cache.attention_calls, checkpointed_calls=calls-cache.cached)
-        pred = decode_supervised(model, sample, uav, encoded, mask, coords, z, sat)
+        cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
+        pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
+                                  offset=sample.get('overlap_offset'))
+        self.rollout_info.update(active_tiles=len(encoded['ids']), solver_cache_gib=round(cache.budget / 2**30, 3),
+                                 cached_calls=cache.cached, attention_cache_calls=cache.attention_calls,
+                                 checkpointed_calls=calls-cache.cached)
         canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
-        losses = self.criterion(pred, sample, canonical=canonical)
+        end = self.args.noise_steps
+        weight = 1. if step is None or step >= end else 0.1 + 0.9 * (step - 1) / (end - 1)
+        self.rollout_info.update(projection_weight=weight, dual_gsd=paired is not None)
+        losses = self.criterion(pred, sample, canonical=canonical, projection_weight=weight, paired=paired)
         if stream is not None:
             self.rollout_info.update(stream_window=stream.index, stream_overlap=stream.overlap,
                                      xy_prior_error_m=stream.prior_error_m,

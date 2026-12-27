@@ -6,7 +6,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
-from terra3r.network.cameras import pixel_grid
+from terra3r.network.cameras import pixel_grid, unproject_depth, valid_depth
 from .movingdrone import MovingDroneDataset
 from terra3r.satellite import SatelliteCropManager
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer, crop_sample, roll_pitch_from_up
@@ -19,13 +19,10 @@ def target_points(targets):
         if 'point_mask' in targets:
             valid = valid & targets['point_mask'].bool()
         return points, valid
-    depth, intr, pose = targets['depth'].double(), targets['K'].double(), targets['absolute_poses'].double()
-    pixels = pixel_grid(depth)
-    rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(intr), pixels)
-    valid = torch.isfinite(depth) & (depth > 0)
-    if 'depth_mask' in targets:
-        valid = valid & targets['depth_mask'].bool()
-    local = rays * torch.where(valid, depth, torch.zeros_like(depth))[..., None]
+    pose = targets['absolute_poses'].double()
+    depth = targets['depth'].double()
+    valid = valid_depth(depth, targets.get('depth_mask'))
+    local, _, _ = unproject_depth(depth, targets['K'].double(), valid, pixel_grid(depth))
     points = torch.einsum('nij,nhwj->nhwi', pose[:, :3, :3], local) + pose[:, None, None, :3, 3]
     return points, valid & torch.isfinite(points).all(-1)
 
@@ -49,24 +46,22 @@ class TerraDataset(Dataset):
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
                  tile_size=252, tile_gsd=.2, tile_angle_deg=0.,
-                 initial_padding_m=None, tile_min_coverage=0., tile_gsd_range=None):
+                 initial_padding_m=None, tile_min_coverage=0., tile_gsd_range=None, dual_gsd_probability=0.):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size)
-        self.tile_gsd = tile_gsd
-        self.tile_gsd_range = tile_gsd_range
-        self.tile_options = dict(tile_size=tile_size, tile_angle_deg=tile_angle_deg,
-                                 tile_min_coverage=tile_min_coverage)
-        self.crop_max_side = int(crop_max_side)
-        self.crop_expansion_ratio, self.crop_padding_m = float(crop_expansion_ratio), float(crop_padding_m)
-        self.initial_padding_m = initial_padding_m
+        self.tile_gsd, self.tile_gsd_range = tile_gsd, tile_gsd_range
+        self.tile_options = dict(tile_size=tile_size, tile_angle_deg=tile_angle_deg, tile_min_coverage=tile_min_coverage,
+                                 expansion_ratio=float(crop_expansion_ratio), padding_m=float(crop_padding_m),
+                                 max_side=int(crop_max_side))
+        self.dual_gsd_probability = dual_gsd_probability
+        self.training_noise_weights = None
+        self.prior_options = dict(xy_noise_max_m=float(xy_noise_max_m), heading_noise_max_deg=float(heading_noise_max_deg),
+                                  tilt_noise_max_deg=float(tilt_noise_max_deg), initial_padding_m=initial_padding_m,
+                                  agl_relative_noise_max=float(agl_relative_noise_max))
         self.full_dop_cache_size = int(full_dop_cache_size)
         self.crop_seed = None if crop_seed is None else int(crop_seed)
-        self.xy_noise_max_m = float(xy_noise_max_m)
-        self.heading_noise_max_deg = float(heading_noise_max_deg)
-        self.agl_relative_noise_max = float(agl_relative_noise_max)
         self.ground_z = float(ground_z)
-        self.tilt_noise_max_deg = float(tilt_noise_max_deg)
         self._dop_cache = OrderedDict()
 
     def __len__(self):
@@ -113,7 +108,8 @@ class TerraDataset(Dataset):
             if training:
                 return None
             raise RuntimeError('Noisy-prior crop initialization failed')
-        self.supervise_crop(sample, manager, crop, noisy_prior, full_map=full_map)
+        self.supervise_crop(sample, manager, crop, noisy_prior, full_map=full_map,
+                            pair_seed=sample_seed if training else None)
         return sample, manager, noisy_prior
 
     def initial_crop(self, sample, sample_seed, *, training=False):
@@ -123,7 +119,11 @@ class TerraDataset(Dataset):
         roll, pitch = roll_pitch_from_up(pose[2, :3])
         prior = InitialPosePrior(pose[:2, 3], heading, roll, pitch,
                                  max(float(pose[2, 3]) - self.ground_z, 1e-3), sample['K'][0])
-        crop, prior = initializer.initialize(prior, sample['rgb'].shape[-2:], validation=not training)
+        mode = 'all'
+        if training and self.training_noise_weights:
+            modes = ('xy', 'yaw', 'agl', 'tilt', 'all', 'clean')
+            mode = Random(f'noise:{sample_seed}').choices(modes, self.training_noise_weights)[0]
+        crop, prior = initializer.initialize(prior, sample['rgb'].shape[-2:], validation=not training, mode=mode)
         return initializer.manager, crop, prior
 
     def crop_initializer(self, sample, sample_seed):
@@ -140,22 +140,28 @@ class TerraDataset(Dataset):
         gsd = self.tile_gsd
         if self.tile_gsd_range is not None:
             gsd = Random(f'gsd:{sample_seed}').uniform(*self.tile_gsd_range)
-        manager = SatelliteCropManager(source, pixel_to_global, patch_size=14, tile_gsd=gsd,
-                                       expansion_ratio=self.crop_expansion_ratio, padding_m=self.crop_padding_m,
-                                       max_side=self.crop_max_side, **self.tile_options)
-        return PriorAssistedInitializer(
-            manager, seed=sample_seed, xy_noise_max_m=self.xy_noise_max_m,
-            heading_noise_max_deg=self.heading_noise_max_deg, tilt_noise_max_deg=self.tilt_noise_max_deg,
-            agl_relative_noise_max=self.agl_relative_noise_max, ground_z=self.ground_z,
-            initial_padding_m=self.initial_padding_m)
+        manager = SatelliteCropManager(source, pixel_to_global, tile_gsd=gsd, **self.tile_options)
+        return PriorAssistedInitializer(manager, seed=sample_seed, ground_z=self.ground_z, **self.prior_options)
 
-    def supervise_crop(self, sample, manager, crop, noisy_prior, *, full_map=False):
+    def supervise_crop(self, sample, manager, crop, noisy_prior, *, full_map=False, pair_seed=None):
         pose = sample['absolute_poses'][0]
         sample.update(crop_sample(sample['rgb'], crop, noisy_prior, manager.patch_size))
         sample['agl_gt_px'] = (pose[2, 3] - self.ground_z).float().clamp_min(1e-3) / crop.gsd
         sample['satellite_gsd'] = torch.tensor(crop.gsd, dtype=torch.float32)
         sample['satellite_axes_xy'] = (crop.global_to_pixel[:2, :2] * crop.gsd).float()
         sample['satellite_origin_xy'] = crop.pixels_to_global(torch.zeros(2))
+
+        # Resample the same requested footprint from the source DOP, never from the first mosaic.
+        if (pair_seed is not None and self.tile_gsd_range and
+                Random(f'pair:{pair_seed}').random() < self.dual_gsd_probability):
+            low, high = self.tile_gsd_range
+            # A half-range shift preserves the uniform marginal and separates the two scales.
+            other_gsd = crop.gsd + (high - low) * (.5 if crop.gsd < (low + high) / 2 else -.5)
+            other = SatelliteCropManager(manager.image, manager.pixel_to_global, tile_gsd=other_gsd, **self.tile_options)
+            paired = other.crop(*crop.request)
+            if paired is not None and other_gsd != crop.gsd:
+                sample['paired_crop'] = paired
+                sample['paired_prior'] = noisy_prior
 
         points, valid = target_points(sample)
         point_pixels = crop.global_to_pixels(points[..., :2])

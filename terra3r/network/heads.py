@@ -112,15 +112,19 @@ class DecoderHead(nn.Module):
             mid = x
         return (mid, x) if return_mid else x
 
+    def geometry_tokens(self, x, pos, patch_start_idx):
+        mid, features = self.tokens(x, pos, return_mid=True)
+        # Keep the camera token separate from spatial pooling. Skip all registers.
+        geometry = torch.cat((mid[:, 0], mid[:, patch_start_idx:].mean(1),
+                              features[:, 0], features[:, patch_start_idx:].mean(1)), dim=-1)
+        return features, geometry
+
     def forward(self, x, H, W, patch_start_idx=0, pos=None, *, return_geometry=False):
         """Decode dense outputs and optionally pool per-frame geometry for alignment."""
         B = x.shape[0]
         ph, pw = H // self.patch_size, W // self.patch_size
         if return_geometry:
-            mid, features = self.tokens(x, pos, return_mid=True)
-            # Keep the camera token separate from spatial pooling. Skip all registers.
-            geometry = torch.cat((mid[:, 0], mid[:, patch_start_idx:].mean(1),
-                                  features[:, 0], features[:, patch_start_idx:].mean(1)), dim=-1)
+            features, geometry = self.geometry_tokens(x, pos, patch_start_idx)
         else:
             features = self.tokens(x, pos)
         x = self.norm(features)[:, patch_start_idx:]

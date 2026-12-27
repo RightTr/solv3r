@@ -8,11 +8,9 @@ import torch
 from torch.utils.data import DataLoader, DistributedSampler, Subset
 
 from dataloader import TerraDataset
-from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state, observe, window_features
+from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state
 from terra3r.network.satellite_enc import TileMemory
-from terra3r.network.cameras import canonicalize_geometry
-from terra3r.satellite.initializer import crop_sample
-from .terra3r_utils import predict
+from .terra3r_utils import WindowInference
 
 
 def training_starts(seed, windows, min_overlap):
@@ -58,7 +56,7 @@ class StreamClip:
             poses = sample['absolute_poses']
             sample['poses'] = (torch.linalg.inv(poses[:1]) @ poses).float()
             self.prior_error_m = float((self.prior.xy - poses[0, :2, 3]).norm())
-            dataset.supervise_crop(sample, manager, crop, self.prior)
+            dataset.supervise_crop(sample, manager, crop, self.prior, pair_seed=(seed, i))
             sample.update(stream=self, tile_memory=self.memory, overlap_offset=self.offset)
             yield sample
 
@@ -70,10 +68,10 @@ def loader_options(args):
     return options
 
 
-def window_dataset(args, paths, stride, frames=WINDOW_SIZE, *, tile_gsd_range=None):
+def window_dataset(args, paths, stride, frames=WINDOW_SIZE, *, tile_gsd_range=None, dual_gsd_probability=0.):
     return TerraDataset(paths, frames=frames, stride=stride, image_size=args.image_size,
                         crop_max_side=args.crop_max_side, crop_seed=args.seed,
-                        tile_gsd_range=tile_gsd_range, **args.satellite_crop)
+                        tile_gsd_range=tile_gsd_range, dual_gsd_probability=dual_gsd_probability, **args.satellite_crop)
 
 
 def validation_windows(args):
@@ -90,7 +88,13 @@ def training_clips(args, start):
     windows = args.stream_windows if streaming else 1
     frames = WINDOW_SIZE + (WINDOW_SIZE - args.min_train_overlap) * (windows - 1)
     dataset = window_dataset(args, paths, args.stride, frames,
-                             tile_gsd_range=getattr(args, 'tile_gsd_range', None))
+                             tile_gsd_range=getattr(args, 'tile_gsd_range', None),
+                             dual_gsd_probability=getattr(args, 'dual_gsd_probability', 0.))
+    # XY, yaw, AGL, tilt, all, clean. Each loader covers one phase, including on resume.
+    if streaming:
+        dataset.training_noise_weights = (5, 5, 5, 5, 75, 5)
+    else:
+        dataset.training_noise_weights = (15, 15, 10, 10, 40, 10)
     # Stage 2 shares the map and tile memory across windows on the host.
     source = dataset.dataset if streaming else dataset
     sampler = DistributedSampler(source, seed=args.seed)
@@ -140,8 +144,7 @@ def validate_stream(model, args, step, output, write_log):
         truth = torch.stack([torch.as_tensor(poses[k][0][:3, 3]) for k in ids])
         initial_error = float((prior.xy - truth[0, :2]).norm())
         changes, windows = [], []
-        memory = TileMemory()
-        tail = offset = None
+        runner = WindowInference(model, args.solver_calls, args.canonical_options)
         images = sample['rgb']
         for j, group in enumerate(chunk_indices(len(ids))):
             if j:
@@ -151,13 +154,7 @@ def validate_stream(model, args, step, output, write_log):
                 fresh = [ids[k] for k in group[OVERLAP:]]
                 images = torch.cat((images[WINDOW_STEP:], dataset.dataset.load_images(sequence, fresh)))
             with torch.autocast('cuda', dtype=torch.bfloat16):
-                batch = crop_sample(images.cuda(), crop, prior, model.patch_size)
-                features = window_features(model, batch['rgb'], tail)
-                batch.update(tile_memory=memory, uav_features=features, overlap_offset=offset)
-                pred = predict(model, batch, args.solver_calls)
-                tail, offset = features[-OVERLAP:].clone(), pred['overlap_offset']
-                canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **args.canonical_options)
-                current = observe(pred, crop, canonical)
+                batch, pred, canonical, current = runner.infer_window(images.cuda(), crop, prior)
                 prior, footprint = next_window_state(current, canonical, prior)
                 xyz = current.xyz.cpu()
             if windows:

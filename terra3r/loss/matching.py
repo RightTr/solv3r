@@ -2,6 +2,8 @@
 import torch
 import torch.nn.functional as F
 
+from ..network.cameras import valid_depth
+
 
 @torch.no_grad()
 def matching_labels(targets, patch_size):
@@ -13,9 +15,7 @@ def matching_labels(targets, patch_size):
     depth = targets['depth'].float()
     uv = targets['satellite_point_pixels'].float()
     valid = targets['satellite_point_mask'].bool() & torch.isfinite(uv).all(-1)
-    valid &= torch.isfinite(depth) & (depth > 0)
-    if 'depth_mask' in targets:
-        valid &= targets['depth_mask'].bool()
+    valid &= valid_depth(depth, targets.get('depth_mask'))
     mask = F.unfold(valid[:, None].float(), patch_size, stride=patch_size)
     values = F.unfold(torch.where(valid, depth, 0.)[:, None], patch_size, stride=patch_size)
     count = mask.sum(1).clamp_min(1)

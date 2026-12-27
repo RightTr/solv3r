@@ -13,6 +13,7 @@
     "stride": 6,
     "max_frame_step": 5,
     "tile_gsd_range": [0.15, 0.30],
+    "dual_gsd_probability": 0.15,
     "image_size": [
       252,
       448
@@ -48,9 +49,11 @@
   "loss": {
     "alignment_weights": {
       "first_agl": 0.5,
-      "first_xy_yaw": 1.0,
+      "first_xy": 1.0,
+      "first_yaw": 0.5,
       "relative_camera_xy": 1.0,
-      "point_3d": 1.0
+      "point_3d": 1.0,
+      "gsd_consistency": 0.1
     },
     "geometry_weights": {
       "point_weight": 10.0,

@@ -1,4 +1,5 @@
 """First-camera localization, relative XY and map-plane heights in crop pixels."""
+import math
 import torch
 import torch.nn.functional as F
 
@@ -22,15 +23,25 @@ def _first_yaw(outputs, targets):
         return F.normalize(targets['satellite_axes_xy'].float() @ (to_world[:2] @ ref), dim=0)
 
 
-def _first_pose_loss(phi, xy, yaw, delta):
-    # RMS projection error of the two endpoints xy ± SAH_XY_UNIT * yaw.
-    # Symmetry prevents a heading error from shifting the camera centre.
-    residual = torch.cat((phi[6:8] - xy, SAH_XY_UNIT * (phi[3:5] - yaw)))
-    error = residual.norm()
-    return _pixel_loss(error, torch.zeros_like(error), delta)
+def gsd_consistency(outputs, paired, targets):
+    """Compare physical scale, camera-frame gravity and map XY across two pixel grids."""
+    a, b = targets['satellite_crop'], targets['paired_crop']
+    phi, other = outputs['geo_state']['phi'], paired['geo_state']['phi']
+    scale = (phi[5] - other[5] - math.log(b.gsd / a.gsd)).abs()
+    gravity = (outputs['frame_gravity_camera'] - paired['frame_gravity_camera']).norm(dim=-1).mean()
+
+    def map_xy(crop, xy):
+        transform = crop.pixel_to_global.to(xy.device)
+        return transform[:2, :2] @ xy.double() + transform[:2, 2]
+
+    delta = (map_xy(a, phi[6:8]) - map_xy(b, other[6:8])).float()
+    unit_m = SAH_XY_UNIT * math.sqrt(a.gsd * b.gsd)
+    xy = F.smooth_l1_loss(delta / unit_m, torch.zeros_like(delta), beta=.01)
+    return scale, gravity, xy
 
 
-def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None):
+def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None,
+                   projection_weight=1., paired=None):
     """Only the first camera supervises the shared XY and yaw."""
     weights = weights or {}
     phi = activate_phi(outputs['geo_state']['phi'])
@@ -55,11 +66,13 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     point_gt = torch.cat((xy, height[:, None]), -1)
     with torch.autocast(device_type=phi.device.type, enabled=False):
         cameras = scale * (canonical['cameras'][1:][valid].float() @ axes[:2].T)
-        points = scale * (canonical['points'][mask].float() @ axes.T)
+        local = canonical['points'][mask].float()
+        points = scale * (local @ axes.T)
         points[:, 2] += agl_px
     losses = {
         'first_agl': F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1),
-        'first_xy_yaw': _first_pose_loss(phi, origin, yaw, delta),
+        'first_xy': F.smooth_l1_loss(phi[6:8] / SAH_XY_UNIT, origin / SAH_XY_UNIT, beta=delta),
+        'first_yaw': (phi[3:5] - yaw).norm(),
         'relative_camera_xy': _pixel_loss(cameras, relative_gt[valid], delta),
         'point_3d': _pixel_loss(points, point_gt, delta),
     }
@@ -69,7 +82,14 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     metrics['refined_agl_error_m'] = error_px * gsd
     metrics['agl_rel_error'] = error_px / gt_agl_px
     metrics['point_height_mae_m'] = (points[:, 2].detach() - height).abs().sum() * gsd / max(height.numel(), 1)
-    metrics['sat_total'] = sum(weights.get(name, 1.) * loss for name, loss in losses.items())
+    direct = sum(weights.get(k, 1.) * losses[k] for k in ('first_xy', 'first_yaw', 'first_agl'))
+    projected = sum(weights.get(k, 1.) * losses[k] for k in ('relative_camera_xy', 'point_3d'))
+    total = direct + projection_weight * projected
+    if paired is not None:
+        scale_gap, gravity_gap, xy_gap = gsd_consistency(outputs, paired, targets)
+        metrics.update(gsd_scale=scale_gap, gsd_gravity=gravity_gap, gsd_xy=xy_gap)
+        total = total + weights.get('gsd_consistency', .1) * (scale_gap + gravity_gap + xy_gap)
+    metrics['sat_total'] = total
     return metrics
 
 

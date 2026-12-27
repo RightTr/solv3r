@@ -60,18 +60,12 @@ class HeightCorrection(nn.Module):
     def __init__(self, dim):
         super().__init__()
         self.visual = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 64))
-        self.prior = nn.Linear(2, 64, bias=False)
         self.delta = nn.Linear(64, 1)
         nn.init.zeros_(self.delta.weight)
         nn.init.zeros_(self.delta.bias)
 
-    def forward(self, view, agl_px, log_scale, reference_up):
-        # AGL and median first-view range are both measured in crop pixels.
-        # The tilt cosine distinguishes vertical height from slant range.
-        relative = agl_px.detach().log() - log_scale.detach().squeeze()
-        geometry = torch.stack((relative, -reference_up.detach()[2]))
-        features = self.visual(view) + self.prior(geometry)
-        raw = self.delta(F.gelu(features)).float().squeeze()
+    def forward(self, view, agl_px):
+        raw = self.delta(F.gelu(self.visual(view))).float().squeeze()
         delta_log = _MAX_LOG_AGL_STEP * torch.tanh(.5 * raw / _MAX_LOG_AGL_STEP)
         return agl_px * delta_log.exp()
 
@@ -92,7 +86,7 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, log_scale):
+    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px):
         prior = prior.reshape(8).float()
         camera, direction = prior[6:8], prior[3:5]
         ray_xy, cosine = _optical_ray(prior[:3], reference_up)
@@ -113,7 +107,7 @@ class SatelliteAlignmentHead(nn.Module):
                 # Half steps keep two small updates close to a single full correction.
                 features = readout[0, 0].float()
                 delta = .5 * self.delta_head(features).tanh()
-                agl_px = self.agl_head(features, agl_px, log_scale, reference_up)
+                agl_px = self.agl_head(features, agl_px)
                 camera = camera + rotate_xy(delta[:2] * SAH_XY_UNIT, direction.detach())
                 c, s = delta[2].cos(), delta[2].sin()
                 direction = F.normalize(rotate_xy(torch.stack((c, s)), direction), dim=0)

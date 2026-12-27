@@ -38,21 +38,14 @@ class DinoV2Encoder(nn.Module):
         return self((images - self._mean) / self._std)
 
     def interpolate_pos_encoding(self, x, h, w):
-        previous_dtype = x.dtype
-        npatch = x.shape[1] - 1
-        N = self.pos_embed.shape[1] - 1
-        if npatch == N and h == w:
+        cls, patches = self.pos_embed[:, :1], self.pos_embed[:, 1:]
+        if x.size(1) == self.pos_embed.size(1) and h == w:
             return self.pos_embed
-        pos_embed = self.pos_embed.float()
-        class_pos_embed = pos_embed[:, 0]
-        patch_pos_embed = pos_embed[:, 1:]
-        dim = x.shape[-1]
-        h0, w0 = h // self.patch_size, w // self.patch_size
-        M = int(math.sqrt(N))
-        patch_pos_embed = nn.functional.interpolate(patch_pos_embed.reshape(1, M, M, dim).permute(0, 3, 1, 2),
-                                                    mode="bicubic", antialias=self.interpolate_antialias, size=(h0, w0))
-        patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
-        return torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1).to(previous_dtype)
+        side = math.isqrt(patches.size(1))
+        grid = patches.float().unflatten(1, (side, side)).movedim(-1, 1)
+        grid = nn.functional.interpolate(grid, size=(h // self.patch_size, w // self.patch_size),
+                                         mode="bicubic", antialias=self.interpolate_antialias)
+        return torch.cat((cls.float(), grid.movedim(1, -1).flatten(1, 2)), 1).to(x.dtype)
 
     def forward(self, x):
         _, _, h, w = x.shape

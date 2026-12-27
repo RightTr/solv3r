@@ -80,14 +80,21 @@ class Terra3RNetwork(nn.Module):
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw):
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, alignment_only=False):
         """Jointly refine XY, yaw and AGL using fixed solver tokens."""
-        output = self.decode(z, *image_hw, pos)
+        if alignment_only:
+            # The second GSD needs only camera/geometry tokens, never dense rays, depth or DSM.
+            features, geometry = self.ray_head.geometry_tokens(z, pos, self.patch_start_idx)
+            output = self.decode_geometry(geometry, self.camera_head(features[:, 0]))
+        else:
+            output = self.decode(z, *image_hw, pos)
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
         xy, yaw, agl = self.alignment_head(sat[:, :1], patches, positions, valid,
-                                           prior, output['reference_up'], agl_px, output['log_scale'])
+                                           prior, output['reference_up'], agl_px)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
+        if alignment_only:
+            return dict(geo_state={'phi': phi}, frame_gravity_camera=output['frame_gravity_camera'])
         # Only the satellite height decoder uses the local DINO skip.
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
         height = self.satellite_height_head.tiled_height(

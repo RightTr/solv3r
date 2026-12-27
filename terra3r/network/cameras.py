@@ -94,6 +94,18 @@ def pixel_grid(depth):
     return torch.stack((x, y, torch.ones_like(x)), -1)
 
 
+def valid_depth(depth, mask=None):
+    valid = torch.isfinite(depth) & (depth > 0)
+    return valid if mask is None else valid & mask.bool()
+
+
+def unproject_depth(depth, intrinsics, valid, pixels):
+    """Return camera-space GT and rays in the caller's precision."""
+    depth = torch.where(valid, depth, 0.)
+    rays = torch.einsum('nij,hwj->nhwi', torch.linalg.inv(intrinsics), pixels).contiguous()
+    return rays * depth[..., None], rays, depth
+
+
 def cameras_from_pose_enc(pose_enc, hw):
     """Pose encoding -> CPU homogeneous camera poses and pixel intrinsics."""
     extrinsics, intrinsics = pose_enc_to_extri_intri(pose_enc[None].detach().float().cpu(), hw)

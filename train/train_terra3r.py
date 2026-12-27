@@ -103,7 +103,7 @@ def main():
     for step in progress:
         number = step + 1
         streaming = step >= args.noise_steps
-        if step == start or step == args.noise_steps:
+        if step in (start, args.noise_steps):
             clips = training_clips(args, step)
         if step == args.noise_steps:
             best_score = float('inf')
@@ -120,7 +120,7 @@ def main():
             events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
             events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            losses = train(sample)
+            losses = train(sample, step=number)
         processed += 1
         if measure:
             events[1].record()
