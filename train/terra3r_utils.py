@@ -17,7 +17,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_projection_rope_v7'
+_ARCHITECTURE = 'terra_ortho_matching_projection_rope_v10'
 
 
 def remap_checkpoint(state_dict):
@@ -46,19 +46,26 @@ def keep_frozen_eval(model):
     model.satellite_encoder.backbone.eval()
 
 
-def load_model_weights(model, weights):
-    """Import matching weights, allowing a fresh height head on older checkpoints."""
+def load_model_weights(model, weights, *, warm_start=False):
+    """Allow complete new SAH modules to start from scratch only when training."""
     missing, _ = model.load_state_dict(weights, strict=False)
-    if missing:
-        height = {'alignment_head.agl_head.' + k for k in model.alignment_head.agl_head.state_dict()}
-        if set(missing) != height:
-            raise RuntimeError(f'Missing checkpoint weights: {missing}')
+    if not missing:
+        return
+    if warm_start:
+        # v7 lacks all three additions. Earlier checkpoints may also lack the height head.
+        keys = model.alignment_head.state_dict()
+        added = {'alignment_head.' + k for k in keys
+                 if k == 'match_scale' or k.startswith(('position_mlp.', 'spatial_blocks.'))}
+        height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
+        if set(missing) in (added, added | height):
+            return
+    raise RuntimeError(f'Missing checkpoint weights: {missing}')
 
 
 def load_base(model, path):
     if Path(path).suffix == '.pt':
         saved = torch.load(path, map_location='cpu', weights_only=False)
-        load_model_weights(model, saved['model'])
+        load_model_weights(model, saved['model'], warm_start=True)
         return
     state = remap_checkpoint(load_file(str(path)))
     expected = {key for key in model.state_dict() if key.startswith(
@@ -108,11 +115,15 @@ def run_window(model, sample, inputs, steps, *, offset=None, supervised=False, c
                                  cross_metrics=cross_metrics, cache=cache)
     if not supervised and not alignment_only:
         model.satellite_encoder.remember(encoded, sat, mask)
+    # The primary loss supervises all frames. SAH always reads only frame zero.
+    frames = len(z) if supervised else 1
+    with torch.set_grad_enabled(supervised and torch.is_grad_enabled()):
+        matching = model.decode_matching(z[:frames], sat, x0[:frames], encoded, coords)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                alignment_only=alignment_only)
+                                matching=matching, alignment_only=alignment_only)
     if supervised:
-        pred['geo_state']['matching'] = model.decode_matching(z, sat, x0, encoded, coords)
+        pred['geo_state']['matching'] = matching
     elif 'overlap_offset' in sample:
         pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
     return pred, z, sat

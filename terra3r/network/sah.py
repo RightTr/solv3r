@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch import nn
 from copy import deepcopy
 
+from .block import GatedAttentionBlock
 from .heads import alignment_mlp
 
 
@@ -87,24 +88,53 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
         self.final_frame.attn.rope.sparse = True
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
+        self.spatial_blocks = nn.ModuleList(
+            GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=self.final_frame.attn.rope)
+            for _ in range(2))
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
+        self.match_scale = nn.Parameter(torch.ones(satellite_frame.attn.num_heads))
+        self.position_mlp = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
+        nn.init.normal_(self.position_mlp[-1].weight, std=.01)
+        nn.init.zeros_(self.position_mlp[-1].bias)
+
+    def _attention_bias(self, matching, valid, dtype):
+        """Share detached frame-zero scores across heads, with one learned scale per head."""
+        with torch.no_grad(), torch.autocast(device_type=valid.device.type, enabled=False):
+            logits = matching['uav'][0].float() @ matching['satellite'].float().T
+            logits = F.pad(logits / matching['temperature'], (0, 0, 1, 0))  # No bias for View.
+        bias = self.match_scale[None, :, None, None] * logits
+        return bias.to(dtype).masked_fill_(~valid[:, None, None, :], -torch.inf)
 
     @torch.no_grad()
     def initialize_from(self, satellite_frame, satellite_gates):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, focal, image_hw):
+    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, focal, image_hw, uav, uav_pos,
+                *, matching):
         prior = prior.reshape(8).float()
         direction = prior[3:5]
-        grid_hw = tuple(size / self.patch_size for size in image_hw)
+        grid_hw = tuple(size // self.patch_size for size in image_hw)
         agl_px = agl_px.float().reshape(()).clamp_min(1e-3)
         # One-based (row, column) indices to zero-based pixel centres.
         xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
         key_pos, in_front = _project_keys(xy, prior, reference_up, agl_px, focal, grid_hw)
-        valid = (mask & in_front)[:, None, None, :]
-        readout = self.final_frame(view, self.final_gates, mask=valid, context=spatial, pos=key_pos)
+        # RoPE uses centred patch units. The shared MLP uses fractions of the image.
+        extent = key_pos.new_tensor(grid_hw)
+        query_pos = uav_pos.float() - (extent + 1) / 2
+        coords = torch.cat((query_pos, key_pos), dim=1)
+        local_pe, map_pe = self.position_mlp(coords / extent).split((uav.size(1), spatial.size(1)), dim=1)
+
+        # The leading View has no position or matching bias.
+        positions = F.pad(query_pos, (0, 0, 1, 0))
+        bias = self._attention_bias(matching, mask & in_front, map_pe.dtype)
+        queries = torch.cat((view, uav), dim=1)
+        readout = self.final_frame(queries, self.final_gates, pos=positions, mask=bias,
+                                   context=spatial, projection=(key_pos, map_pe))
+        readout = readout + F.pad(local_pe.to(readout), (0, 0, 1, 0))
+        for block in self.spatial_blocks:
+            readout = block(readout, pos=positions)
         with torch.autocast(device_type=view.device.type, enabled=False):
             features = readout[0, 0].float()
             delta = self.delta_head(features).tanh()

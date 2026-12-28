@@ -80,7 +80,8 @@ class Terra3RNetwork(nn.Module):
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, alignment_only=False):
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, matching,
+                       alignment_only=False):
         """Jointly refine XY, yaw and AGL using fixed solver tokens."""
         if alignment_only:
             # The second GSD needs only camera/geometry tokens, never dense rays, depth or DSM.
@@ -89,8 +90,10 @@ class Terra3RNetwork(nn.Module):
         else:
             output = self.decode(z, *image_hw, pos)
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
-        xy, yaw, agl = self.alignment_head(sat[:, :1], patches, positions, valid, prior,
-                                           output['reference_up'], agl_px, output['reference_focal'], image_hw)
+        xy, yaw, agl = self.alignment_head(
+            sat[:, :1], patches, positions, valid, prior, output['reference_up'], agl_px,
+            output['reference_focal'], image_hw, z[:1, self.patch_start_idx:], pos[:1, self.patch_start_idx:],
+            matching=matching)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
         if alignment_only:
