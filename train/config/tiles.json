@@ -9,7 +9,7 @@
   },
   "train": {
     "steps": 80000,
-    "noise_steps": 20000,
+    "noise_steps": 55000,
     "stride": 6,
     "max_frame_step": 5,
     "tile_gsd_range": [0.15, 0.30],
