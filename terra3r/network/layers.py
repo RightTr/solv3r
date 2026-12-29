@@ -96,7 +96,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_pe=None) -> Tensor | tuple[Tensor, Tensor, Tensor]:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_pe=None) -> Tensor | tuple[Tensor, Tensor, Tensor, Tensor]:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -112,11 +112,19 @@ class Attention(nn.Module):
         def heads(t):
             return t.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-        if value_pe is not None:
-            v = v + value_pe.to(v)
         q, k, v = heads(q), heads(k), heads(v)
         q, k = self.q_norm(q), self.k_norm(k)
-        if context is None and self.rope is not None and pos is not None and self.rope.sparse:
+        if value_pe is not None:
+            # Read visual and shared geometric values with exactly the same weights.
+            # Pad Q/K for fused SDPA without changing the visual dot-product scale.
+            width = value_pe.size(-1)
+            geometry = value_pe.to(v)[:, None].expand(-1, self.num_heads, -1, -1)
+            combined = F.scaled_dot_product_attention(
+                F.pad(q, (0, width)), F.pad(k, (0, width)), torch.cat((v, geometry), dim=-1),
+                attn_mask=mask, scale=self.head_dim ** -0.5)
+            out, readout = combined.split((self.head_dim, width), dim=-1)
+            readout = readout.mean(dim=1, dtype=torch.float32)
+        elif context is None and self.rope is not None and pos is not None and self.rope.sparse:
             # View reads all tokens. Spatial tokens only read one another.
             view = F.scaled_dot_product_attention(q[:, :, :1], k, v, attn_mask=mask)
             q, k = self.rope(q[:, :, 1:], pos[:, 1:], k[:, :, 1:])
@@ -129,7 +137,7 @@ class Attention(nn.Module):
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = self.proj(out.transpose(1, 2).reshape(B, -1, C))
         if value_pe is not None:
-            return out, q, k
+            return out, q, k, readout
         return out
 
 

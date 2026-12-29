@@ -80,7 +80,11 @@ class SatelliteAlignmentHead(nn.Module):
         nn.init.normal_(self.no_match, std=.02)
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
-        self.position_mlp = nn.Sequential(nn.Linear(3, 128), nn.GELU(), nn.Linear(128, embed_dim))
+        # Reserve one geometry channel for the probability of a real match.
+        pe_dim = self.final_frame.attn.head_dim - 1
+        self.position_mlp = nn.Sequential(nn.Linear(3, 128), nn.GELU(), nn.Linear(128, pe_dim))
+        self.map_proj = nn.Linear(pe_dim, embed_dim, bias=False)
+        self.geo_proj = nn.Linear(pe_dim, embed_dim, bias=False)
         nn.init.normal_(self.position_mlp[-1].weight, std=.01)
         nn.init.zeros_(self.position_mlp[-1].bias)
 
@@ -113,12 +117,19 @@ class SatelliteAlignmentHead(nn.Module):
 
         # Visual Q/K stay independent of the prior. The last key has no position.
         context = torch.cat((uav.flatten(0, 1)[None], self.no_match.to(uav)), dim=1)
-        value_pe = F.pad(self.position_mlp(local), (0, 0, 0, 1))
-        tokens, q, k = self.final_frame(spatial, self.final_gates, context=context, value_pe=value_pe)
+        # Real keys carry [PE, 1], the last key carries [0, 0].
+        uav_pe = F.pad(self.position_mlp(local), (0, 1), value=1.)
+        tokens, q, k, readout = self.final_frame(
+            spatial, self.final_gates, context=context, value_pe=F.pad(uav_pe, (0, 0, 0, 1)))
         matching = matching_descriptors(q, k[:, :, :-1], frames, pos) if supervised else None
 
+        # Sum A_ij * (map_PE_i - UAV_PE_j) over real matches only.
+        map_pe = self.position_mlp(map_local)
+        difference = map_pe.float() * readout[..., -1:] - readout[..., :-1]
+        tokens = tokens + self.geo_proj(difference) + self.map_proj(map_pe)
+
         # Only valid map patches participate as keys. View pools the whole map.
-        tokens = torch.cat((view, tokens + self.position_mlp(map_local)), dim=1)
+        tokens = torch.cat((view, tokens), dim=1)
         positions = F.pad(pos, (0, 0, 1, 0))
         valid = F.pad(mask, (1, 0), value=True)[:, None, None, :]
         for block in self.spatial_blocks:

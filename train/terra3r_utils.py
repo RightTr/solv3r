@@ -17,7 +17,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v17'
+_ARCHITECTURE = 'terra_ortho_geometry_v18'
 
 
 def remap_checkpoint(state_dict):
@@ -68,6 +68,9 @@ def load_model_weights(model, weights, *, warm_start=False):
         pe = 'alignment_head.position_mlp.0.weight'
         if pe in weights and weights[pe].shape[1] == 2:
             weights = {**weights, pe: torch.nn.functional.pad(weights[pe], (0, 1))}
+        # v17 projected directly to model width. Reuse its XYZ input layer only.
+        if 'alignment_head.geo_proj.weight' not in weights:
+            weights = {k: v for k, v in weights.items() if not k.startswith('alignment_head.position_mlp.2.')}
         # Older SAHs queried the map with UAV tokens. Preserve visual matching
         # when reversing attention, including the per-head normalization.
         if 'alignment_head.no_match' not in weights:
@@ -91,8 +94,10 @@ def load_model_weights(model, weights, *, warm_start=False):
         added = {'alignment_head.' + k for k in keys
                  if k.startswith(('position_mlp.', 'spatial_blocks.'))}
         height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
-        chunk = {'alignment_head.no_match'}
-        if set(missing) in (chunk, chunk | rays, chunk | rays | added, chunk | rays | added | height):
+        geometry = {'alignment_head.' + k for k in keys
+                    if k.startswith(('position_mlp.2.', 'map_proj.', 'geo_proj.'))}
+        chunk = geometry | {'alignment_head.no_match'}
+        if set(missing) in (geometry, chunk, chunk | rays, chunk | rays | added, chunk | rays | added | height):
             return
     raise RuntimeError(f'Missing checkpoint weights: {missing}')
 
