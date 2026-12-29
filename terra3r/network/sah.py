@@ -7,6 +7,7 @@ from copy import deepcopy
 
 from .block import GatedAttentionBlock
 from .heads import alignment_mlp
+from .matching import matching_descriptors
 
 
 SAH_XY_UNIT = 256.  # crop pixels per unit of the translation readout
@@ -102,18 +103,9 @@ class SatelliteAlignmentHead(nn.Module):
             for _ in range(2))
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
-        self.match_scale = nn.Parameter(torch.ones(satellite_frame.attn.num_heads))
         self.position_mlp = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
         nn.init.normal_(self.position_mlp[-1].weight, std=.01)
         nn.init.zeros_(self.position_mlp[-1].bias)
-
-    def _attention_bias(self, matching, valid, dtype):
-        """Share detached frame-zero scores across heads, with one learned scale per head."""
-        with torch.no_grad(), torch.autocast(device_type=valid.device.type, enabled=False):
-            logits = matching['uav'][0].float() @ matching['satellite'].float().T
-            logits = F.pad(logits / matching['temperature'], (0, 0, 1, 0))  # No bias for View.
-        bias = self.match_scale[None, :, None, None] * logits
-        return bias.to(dtype).masked_fill_(~valid[:, None, None, :], -torch.inf)
 
     @torch.no_grad()
     def initialize_from(self, satellite_frame, satellite_gates):
@@ -121,7 +113,7 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_gates.copy_(satellite_gates)
 
     def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, focal, image_hw, uav, uav_pos,
-                *, matching, reference_K=None):
+                *, supervised=False, reference_K=None):
         prior = prior.reshape(8).float()
         direction = prior[3:5]
         grid_hw = tuple(size // self.patch_size for size in image_hw)
@@ -136,12 +128,13 @@ class SatelliteAlignmentHead(nn.Module):
         coords = torch.cat((query_pos, key_pos), dim=1)
         local_pe, map_pe = self.position_mlp(coords / extent).split((uav.size(1), spatial.size(1)), dim=1)
 
-        # The leading View has no position or matching bias.
+        # Project all supervised patches once. Only the first frame has SAH positions.
         positions = F.pad(query_pos, (0, 0, 1, 0))
-        bias = self._attention_bias(matching, mask & in_front, map_pe.dtype)
-        queries = torch.cat((view, uav), dim=1)
-        readout = self.final_frame(queries, self.final_gates, pos=positions, mask=bias,
-                                   context=spatial, projection=(key_pos, map_pe))
+        queries = torch.cat((view, uav.flatten(0, 1)[None]), dim=1)
+        valid = (mask & in_front)[:, None, None, :]
+        readout, q, k = self.final_frame(queries, self.final_gates, pos=positions, mask=valid,
+                                         context=spatial, projection=(key_pos, map_pe))
+        matching = matching_descriptors(q, k, len(uav), pos) if supervised else None
         readout = readout + F.pad(local_pe.to(readout), (0, 0, 1, 0))
         for block in self.spatial_blocks:
             readout = block(readout, pos=positions)
@@ -152,7 +145,7 @@ class SatelliteAlignmentHead(nn.Module):
             camera = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_UNIT, direction)
             c, s = delta[2].cos(), delta[2].sin()
             direction = F.normalize(rotate_xy(torch.stack((c, s)), direction), dim=0)
-        return camera, direction, agl_px
+        return camera, direction, agl_px, matching
 
 
 def satellite_projection(phi):

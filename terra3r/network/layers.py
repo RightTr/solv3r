@@ -96,7 +96,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, projection=None) -> Tensor:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, projection=None) -> Tensor | tuple[Tensor, Tensor, Tensor]:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -124,12 +124,18 @@ class Attention(nn.Module):
         else:
             if projection is not None:
                 key_pos, value_pe = projection
-                q, k = self.rope(q, pos), self.rope(k, key_pos)
+                # SAH supervises every frame, but only View + frame zero attend to the map.
+                pre_rope = (q, k)
+                q = self.rope(q[:, :, :pos.size(1)], pos)
+                k = self.rope(k, key_pos)
                 v = v + heads(value_pe).to(v)
             elif self.rope is not None and pos is not None:
                 q, k = self.rope(q, pos, k)
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return self.proj(out.transpose(1, 2).reshape(B, -1, C))
+        out = self.proj(out.transpose(1, 2).reshape(B, -1, C))
+        if projection is not None:
+            return out, *pre_rope
+        return out
 
 
 class LayerScale(nn.Module):

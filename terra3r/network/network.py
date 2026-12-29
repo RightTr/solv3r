@@ -14,7 +14,6 @@ from .cameras import pixel_grid, pose_enc_to_extri_intri
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead, alignment_mlp
 from .layers import PatchEmbed, recompute
-from .matching import SatelliteMatchingHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
 from .sah import SatelliteAlignmentHead
@@ -56,7 +55,6 @@ class Terra3RNetwork(nn.Module):
         head_kw['rope'] = None
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
-        self.matching_head = SatelliteMatchingHead(embed_dim)
         # Pi3X conditions DINO patch tokens with a zero-initialized projection of camera-plane XY.
         self.ray_embed = PatchEmbed(patch_size=patch_size, in_chans=2, embed_dim=embed_dim)
         nn.init.zeros_(self.ray_embed.proj.weight)
@@ -90,21 +88,17 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
-    def decode_matching(self, z, sat, coords):
-        descriptors = self.matching_head(z[:, self.patch_start_idx:], sat[0, 1:])
-        descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
-        return descriptors
-
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, matching,
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, supervised=False,
                        intrinsics=None):
         """Jointly refine XY, yaw and AGL using fixed solver tokens."""
         output = self.decode(z, *image_hw, pos, intrinsics=intrinsics)
         reference_K = intrinsics[0] if intrinsics is not None and intrinsics.ndim == 3 else intrinsics
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
-        xy, yaw, agl = self.alignment_head(
+        frames = len(z) if supervised else 1
+        xy, yaw, agl, matching = self.alignment_head(
             sat[:, :1], patches, positions, valid, prior, output['reference_up'], agl_px,
-            output['reference_focal'], image_hw, z[:1, self.patch_start_idx:], pos[:1, self.patch_start_idx:],
-            matching=matching, reference_K=reference_K)
+            output['reference_focal'], image_hw, z[:frames, self.patch_start_idx:], pos[:1, self.patch_start_idx:],
+            supervised=supervised, reference_K=reference_K)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
         # Only the satellite height decoder uses the local DINO skip.
@@ -112,6 +106,8 @@ class Terra3RNetwork(nn.Module):
         height = self.satellite_height_head.tiled_height(
             patches, positions, valid[0], encoded['grid_size'], self.satellite_encoder.side, self.decode_chunk_size)
         output['geo_state'] = dict(phi=phi, agl_px=agl, satellite_height=height[0])
+        if supervised:
+            output['geo_state']['matching'] = matching
         return output
 
     def solver_step(self, z, pos, satellite, satellite_pos, satellite_mask, metrics, uav_inj, sat_inj):

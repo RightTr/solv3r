@@ -26,13 +26,19 @@ class GatedAttentionBlock(nn.Module):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         if context is not None:
             context = self.norm1(context)
-        h = self.ls1(self.attn(self.norm1(x), pos=pos, mask=mask, context=context, projection=projection))
+        h = self.attn(self.norm1(x), pos=pos, mask=mask, context=context, projection=projection)
+        if projection is not None:
+            h, q, k = h
+            x = x[:, :h.size(1)]
+        h = self.ls1(h)
         if gates is None:
             x = x + h
-            return x + self.ls2(self.mlp(self.norm2(x)))
-        x = x + gates[0] * h
-        x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
-        return gates[2] * x
+            x = x + self.ls2(self.mlp(self.norm2(x)))
+        else:
+            x = x + gates[0] * h
+            x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
+            x = gates[2] * x
+        return (x, q, k) if projection is not None else x
 
 
 class SolverBlock(nn.Module):

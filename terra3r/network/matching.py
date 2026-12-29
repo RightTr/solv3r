@@ -1,20 +1,11 @@
-"""Cross-view patch descriptors from the final solver states."""
-import torch
+"""Patch retrieval from the alignment attention's pre-RoPE queries and keys."""
 import torch.nn.functional as F
-from torch import nn
 
 
-class SatelliteMatchingHead(nn.Module):
-    """Project UAV and satellite tokens into a shared matching space."""
-
-    def __init__(self, dim, temperature=.1):
-        super().__init__()
-        self.temperature = temperature
-        self.uav = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
-        self.satellite = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
-
-    def forward(self, uav, satellite):
-        with torch.autocast(device_type=uav.device.type, enabled=False):
-            uav = F.normalize(self.uav(uav.float()), dim=-1)
-            satellite = F.normalize(self.satellite(satellite.float()), dim=-1)
-        return {'uav': uav, 'satellite': satellite, 'temperature': self.temperature}
+def matching_descriptors(q, k, frames, pos, temperature=.1):
+    """Merge heads for cosine retrieval, excluding the leading satellite View query."""
+    uav = q[0, :, 1:].transpose(0, 1).flatten(1).unflatten(0, (frames, -1))
+    satellite = k[0].transpose(0, 1).flatten(1)
+    return dict(uav=F.normalize(uav.float(), dim=-1),
+                satellite=F.normalize(satellite.float(), dim=-1),
+                xy=pos[0].flip(-1).long() - 1, temperature=temperature)

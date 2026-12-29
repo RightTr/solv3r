@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v13'
+_ARCHITECTURE = 'terra_ortho_geometry_v14'
 
 
 def remap_checkpoint(state_dict):
@@ -73,7 +73,7 @@ def load_model_weights(model, weights, *, warm_start=False):
         rays = {'ray_embed.' + k for k in model.ray_embed.state_dict()}
         keys = model.alignment_head.state_dict()
         added = {'alignment_head.' + k for k in keys
-                 if k == 'match_scale' or k.startswith(('position_mlp.', 'spatial_blocks.'))}
+                 if k.startswith(('position_mlp.', 'spatial_blocks.'))}
         height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
         if set(missing) in (rays, rays | added, rays | added | height):
             return
@@ -137,16 +137,10 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
                                  cross_metrics=cross_metrics, cache=cache)
     if not supervised:
         model.satellite_encoder.remember(encoded, sat, mask)
-    # The primary loss supervises all frames. SAH always reads only frame zero.
-    frames = len(z) if supervised else 1
-    with torch.set_grad_enabled(supervised and torch.is_grad_enabled()):
-        matching = model.decode_matching(z[:frames], sat, coords)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                matching=matching, intrinsics=intrinsics)
-    if supervised:
-        pred['geo_state']['matching'] = matching
-    elif 'overlap_offset' in sample:
+                                supervised=supervised, intrinsics=intrinsics)
+    if not supervised and 'overlap_offset' in sample:
         pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
     return pred, z, sat
 
@@ -271,7 +265,7 @@ def configure_trainable(model):
     sat = model.satellite_encoder
     for module in (sat.output_projection, sat.view_token, sat.history_proj, model.refiner,
                    model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
-                   model.ray_embed, model.ray_head, model.depth_head, model.camera_head, model.matching_head):
+                   model.ray_embed, model.ray_head, model.depth_head, model.camera_head):
         module.requires_grad_(True)
 
 
@@ -319,7 +313,6 @@ def build_optimizer(model, args):
         group('alignment', args.alignment_lr, model.alignment_head, model.scale_head, model.gravity_head),
         group('satellite_height', args.height_lr, model.satellite_height_head),
         group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates),
-        group('matching_head', args.qkv_lr, model.matching_head),
         group('ray_embed', args.qkv_lr, model.ray_embed),
     ]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay, fused=params[0].is_cuda)
