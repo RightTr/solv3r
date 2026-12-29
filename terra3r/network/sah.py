@@ -63,7 +63,7 @@ class HeightCorrection(nn.Module):
 
 
 class SatelliteAlignmentHead(nn.Module):
-    """Estimate one alignment from all frames in the chunk."""
+    """Read the entire projected UAV chunk into the satellite grid, then align the map."""
     def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
         super().__init__()
         self.patch_size = patch_size
@@ -75,9 +75,9 @@ class SatelliteAlignmentHead(nn.Module):
         self.spatial_blocks = nn.ModuleList(
             GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=spatial_rope)
             for _ in range(2))
-        self.residual_proj = nn.Linear(2, embed_dim, bias=False)
-        self.height_proj = nn.Linear(1, embed_dim, bias=False)
-        self.temporal = GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, init_values=1.)
+        # A visual alternative for map patches outside the observed footprint.
+        self.no_match = nn.Parameter(torch.empty(1, 1, embed_dim))
+        nn.init.normal_(self.no_match, std=.02)
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
         self.position_mlp = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
@@ -89,46 +89,35 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, view, spatial, pos, mask, prior, agl_px, uav, uav_pos, camera_tokens,
+    def forward(self, view, spatial, pos, mask, prior, agl_px, uav,
                 patch_points, gravity, log_scale, *, supervised=False):
-        frames, patches, dim = uav.shape
+        frames = uav.size(0)
         prior = prior.reshape(8).float()
         direction = prior[3:5]
         agl_px = agl_px.float().reshape(()).clamp_min(1e-3)
 
-        # A common origin keeps the coordinate channels small even on a large mosaic.
+        # Both PEs use crop pixels relative to the prior, in the same heading frame.
         with torch.autocast(device_type=view.device.type, enabled=False):
+            origin = prior[6:8]
             map_xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
-            map_offsets = (map_xy - prior[6:8]) / SAH_XY_UNIT
-            initial = torch.cat((gravity, direction, log_scale, prior[6:8]))
-            projected = satellite_projection(initial)(patch_points)
-            offsets = (projected - prior[6:8]) / SAH_XY_UNIT
-            # Height above the map plane, in the same pixel units as XY.
-            height = (patch_points * gravity).sum(-1, keepdim=True) * log_scale.exp() + agl_px
+            initial = torch.cat((gravity, direction, log_scale, origin))
+            projected = satellite_projection(initial)(patch_points.flatten(0, 1)[None])
+            local = rotate_xy((projected - origin) / SAH_XY_UNIT, direction, inverse=True)
+            map_local = rotate_xy((map_xy - origin) / SAH_XY_UNIT, direction, inverse=True)
 
-        queries = torch.cat((view, uav.flatten(0, 1)[None]), dim=1)
-        readout, q, k, matched = self.final_frame(
-            queries, self.final_gates, mask=mask[:, None, None, :], context=spatial,
-            sah_readout=map_offsets)
-        matching = matching_descriptors(q, k, frames, pos) if supervised else None
+        # Visual Q/K stay independent of the prior. The last key has no position.
+        context = torch.cat((uav.flatten(0, 1)[None], self.no_match.to(uav)), dim=1)
+        value_pe = F.pad(self.position_mlp(local), (0, 0, 0, 1))
+        tokens, q, k = self.final_frame(spatial, self.final_gates, context=context, value_pe=value_pe)
+        matching = matching_descriptors(q, k[:, :, :-1], frames, pos) if supervised else None
 
-        # Express both the lever arm and the correction in the prior heading frame.
-        residual = matched[:, 1:].reshape(frames, patches, 2) - offsets
-        local = rotate_xy(offsets, direction, inverse=True)
-        correction = rotate_xy(residual, direction, inverse=True)
-        tokens = readout[:, 1:].reshape(frames, patches, dim)
-        tokens = tokens + self.position_mlp(local) + self.residual_proj(correction)
-        tokens = tokens + self.height_proj(height / SAH_XY_UNIT)
-
-        # Spatial attention is independent per frame. Only summaries mix across frames.
-        chunk = readout[:, :1]
-        frame_tokens = camera_tokens + chunk
-        tokens = torch.cat((frame_tokens, tokens), dim=1)
-        positions = F.pad(uav_pos, (0, 0, 1, 0))
+        # Only valid map patches participate as keys. View pools the whole map.
+        tokens = torch.cat((view, tokens + self.position_mlp(map_local)), dim=1)
+        positions = F.pad(pos, (0, 0, 1, 0))
+        valid = F.pad(mask, (1, 0), value=True)[:, None, None, :]
         for block in self.spatial_blocks:
-            tokens = block(tokens, pos=positions)
-        summaries = torch.cat((chunk, tokens[:, 0][None]), dim=1)
-        features = self.temporal(summaries)[0, 0].float()
+            tokens = block(tokens, pos=positions, mask=valid)
+        features = tokens[0, 0].float()
         with torch.autocast(device_type=view.device.type, enabled=False):
             delta = self.delta_head(features).tanh()
             agl_px = self.agl_head(features, agl_px)

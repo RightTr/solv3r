@@ -17,7 +17,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v15'
+_ARCHITECTURE = 'terra_ortho_geometry_v16b'
 
 
 def remap_checkpoint(state_dict):
@@ -64,6 +64,19 @@ def load_model_weights(model, weights, *, warm_start=False):
                 for key in ('0.weight', '0.bias', '1.weight')]
         if all(k in weights and weights[k].shape[-1] == width + 2 for k in keys):
             weights = {**weights, **{k: weights[k][..., :width] for k in keys}}
+        # Older SAHs queried the map with UAV tokens. Preserve visual matching
+        # when reversing attention, including the per-head normalization.
+        if 'alignment_head.no_match' not in weights:
+            weights = dict(weights)
+            prefix = 'alignment_head.final_frame.attn.'
+            for suffix in ('weight', 'bias'):
+                packed = prefix + 'qkv.' + suffix
+                if packed in weights:
+                    q, k, v = weights[packed].chunk(3)
+                    weights[packed] = torch.cat((k, q, v))
+                qn, kn = prefix + 'q_norm.' + suffix, prefix + 'k_norm.' + suffix
+                if qn in weights and kn in weights:
+                    weights[qn], weights[kn] = weights[kn].clone(), weights[qn].clone()
     missing, _ = model.load_state_dict(weights, strict=False)
     if not missing:
         return
@@ -74,7 +87,7 @@ def load_model_weights(model, weights, *, warm_start=False):
         added = {'alignment_head.' + k for k in keys
                  if k.startswith(('position_mlp.', 'spatial_blocks.'))}
         height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
-        chunk = {'alignment_head.' + k for k in keys if k.startswith(('temporal.', 'residual_proj.', 'height_proj.'))}
+        chunk = {'alignment_head.no_match'}
         if set(missing) in (chunk, chunk | rays, chunk | rays | added, chunk | rays | added | height):
             return
     raise RuntimeError(f'Missing checkpoint weights: {missing}')

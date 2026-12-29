@@ -96,7 +96,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, sah_readout=None) -> Tensor | tuple[Tensor, Tensor, Tensor, Tensor]:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_pe=None) -> Tensor | tuple[Tensor, Tensor, Tensor]:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -112,6 +112,8 @@ class Attention(nn.Module):
         def heads(t):
             return t.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
+        if value_pe is not None:
+            v = v + value_pe.to(v)
         q, k, v = heads(q), heads(k), heads(v)
         q, k = self.q_norm(q), self.k_norm(k)
         if context is None and self.rope is not None and pos is not None and self.rope.sparse:
@@ -121,24 +123,13 @@ class Attention(nn.Module):
             valid = mask[..., 1:] if mask is not None else None
             patches = F.scaled_dot_product_attention(q, k, v[:, :, 1:], attn_mask=valid)
             out = torch.cat((view, patches), dim=2)
-        elif sah_readout is not None:
-            # Append map XY to each head's V. Pad Q/K equally for fused SDPA,
-            # preserving the original dot-product scale and all visual channels.
-            extra = 8
-            coords = sah_readout[:, None].expand(-1, self.num_heads, -1, -1)
-            values = torch.cat((v, F.pad(coords.to(v), (0, extra - 2))), dim=-1)
-            result = F.scaled_dot_product_attention(
-                F.pad(q, (0, extra)), F.pad(k, (0, extra)), values,
-                attn_mask=mask, scale=self.head_dim ** -0.5)
-            out = result[..., :self.head_dim]
-            matched_xy = result[..., self.head_dim:self.head_dim + 2].float().mean(1)
         else:
             if self.rope is not None and pos is not None:
                 q, k = self.rope(q, pos, k)
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = self.proj(out.transpose(1, 2).reshape(B, -1, C))
-        if sah_readout is not None:
-            return out, q, k, matched_xy
+        if value_pe is not None:
+            return out, q, k
         return out
 
 

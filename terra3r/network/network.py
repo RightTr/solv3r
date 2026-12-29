@@ -101,7 +101,7 @@ class Terra3RNetwork(nn.Module):
                                align_corners=False).flatten(2).transpose(1, 2)
         xy, yaw, agl, matching = self.alignment_head(
             sat[:, :1], patches, positions, valid, prior, agl_px,
-            z[:, self.patch_start_idx:], pos[:, self.patch_start_idx:], z[:, :1],
+            z[:, self.patch_start_idx:],
             points, output['gravity'], output['log_scale'], supervised=supervised)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
