@@ -9,6 +9,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
+from .matching import matching_readout, merge_heads
+
 
 _FUSED_ATTENTION = {
     torch.ops.aten._scaled_dot_product_flash_attention.default,
@@ -112,19 +114,22 @@ class Attention(nn.Module):
         def heads(t):
             return t.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-        q, k, v = heads(q), heads(k), heads(v)
-        q, k = self.q_norm(q), self.k_norm(k)
+        q, k = self.q_norm(heads(q)), self.k_norm(heads(k))
         if value_pe is not None:
-            # Read visual and shared geometric values with exactly the same weights.
-            # Pad Q/K for fused SDPA without changing the visual dot-product scale.
-            width = value_pe.size(-1)
-            geometry = value_pe.to(v)[:, None].expand(-1, self.num_heads, -1, -1)
-            combined = F.scaled_dot_product_attention(
-                F.pad(q, (0, width)), F.pad(k, (0, width)), torch.cat((v, geometry), dim=-1),
-                attn_mask=mask, scale=self.head_dim ** -0.5)
-            out, readout = combined.split((self.head_dim, width), dim=-1)
-            readout = readout.mean(dim=1, dtype=torch.float32)
-        elif context is None and self.rope is not None and pos is not None and self.rope.sparse:
+            q, k = merge_heads(q), merge_heads(k)
+            values = torch.cat((v, value_pe), dim=-1)
+            # Tile only the query axis. Each row sees every frame and the null key.
+            # Recompute the softmax in backward to bound peak score memory.
+            valid = mask.squeeze(1) if mask is not None and mask.ndim == 4 else mask
+            chunks = []
+            for start in range(0, q.size(1), 512):
+                rows = slice(start, start + 512)
+                keep = valid[..., rows, :] if valid is not None and valid.size(-2) > 1 else valid
+                chunks.append(recompute(self.training, matching_readout, q[:, rows], k, values, keep))
+            combined = torch.cat(chunks, dim=1)
+            return self.proj(combined[..., :C].to(v)), q, k, combined[..., C:]
+        v = heads(v)
+        if context is None and self.rope is not None and pos is not None and self.rope.sparse:
             # View reads all tokens. Spatial tokens only read one another.
             view = F.scaled_dot_product_attention(q[:, :, :1], k, v, attn_mask=mask)
             q, k = self.rope(q[:, :, 1:], pos[:, 1:], k[:, :, 1:])
@@ -136,8 +141,6 @@ class Attention(nn.Module):
                 q, k = self.rope(q, pos, k)
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = self.proj(out.transpose(1, 2).reshape(B, -1, C))
-        if value_pe is not None:
-            return out, q, k, readout
         return out
 
 

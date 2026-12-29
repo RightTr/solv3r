@@ -121,7 +121,7 @@ class SatelliteAlignmentHead(nn.Module):
         uav_pe = F.pad(self.position_mlp(local), (0, 1), value=1.)
         tokens, q, k, readout = self.final_frame(
             spatial, self.final_gates, context=context, value_pe=F.pad(uav_pe, (0, 0, 0, 1)))
-        matching = matching_descriptors(q, k[:, :, :-1], frames, pos) if supervised else None
+        matching = matching_descriptors(q, k, frames, pos) if supervised else None
 
         # Sum A_ij * (map_PE_i - UAV_PE_j) over real matches only.
         map_pe = self.position_mlp(map_local)
