@@ -96,7 +96,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, projection=None) -> Tensor | tuple[Tensor, Tensor, Tensor]:
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, sah_readout=None) -> Tensor | tuple[Tensor, Tensor, Tensor]:
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -122,19 +122,18 @@ class Attention(nn.Module):
             patches = F.scaled_dot_product_attention(q, k, v[:, :, 1:], attn_mask=valid)
             out = torch.cat((view, patches), dim=2)
         else:
-            if projection is not None:
-                key_pos, value_pe = projection
+            if sah_readout is not None:
+                query_count, value_pe = sah_readout
                 # SAH supervises every frame, but only View + frame zero attend to the map.
-                pre_rope = (q, k)
-                q = self.rope(q[:, :, :pos.size(1)], pos)
-                k = self.rope(k, key_pos)
+                all_queries = q
+                q = q[:, :, :query_count]
                 v = v + heads(value_pe).to(v)
             elif self.rope is not None and pos is not None:
                 q, k = self.rope(q, pos, k)
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = self.proj(out.transpose(1, 2).reshape(B, -1, C))
-        if projection is not None:
-            return out, *pre_rope
+        if sah_readout is not None:
+            return out, all_queries, k
         return out
 
 

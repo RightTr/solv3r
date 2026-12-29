@@ -22,12 +22,12 @@ class GatedAttentionBlock(nn.Module):
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
         self.ls2 = LayerScale(dim, init_values)
 
-    def forward(self, x, gates=None, pos=None, mask=None, context=None, projection=None):
+    def forward(self, x, gates=None, pos=None, mask=None, context=None, sah_readout=None):
         """Apply the native gated block, or a direct LayerScale residual for cross-modal use."""
         if context is not None:
             context = self.norm1(context)
-        h = self.attn(self.norm1(x), pos=pos, mask=mask, context=context, projection=projection)
-        if projection is not None:
+        h = self.attn(self.norm1(x), pos=pos, mask=mask, context=context, sah_readout=sah_readout)
+        if sah_readout is not None:
             h, q, k = h
             x = x[:, :h.size(1)]
         h = self.ls1(h)
@@ -38,7 +38,7 @@ class GatedAttentionBlock(nn.Module):
             x = x + gates[0] * h
             x = x + gates[1] * self.ls2(self.mlp(self.norm2(x)))
             x = gates[2] * x
-        return (x, q, k) if projection is not None else x
+        return (x, q, k) if sah_readout is not None else x
 
 
 class SolverBlock(nn.Module):

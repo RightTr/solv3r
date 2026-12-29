@@ -37,7 +37,7 @@
     "geometry_head_lr": 3e-06
   },
   "validation": {
-    "validate_every": 1000,
+    "validate_every": 500,
     "val_stride": 24,
     "val_max_windows": 36,
     "stream_val_windows": {

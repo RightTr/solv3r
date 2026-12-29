@@ -1,4 +1,4 @@
-"""Patch retrieval from the alignment attention's pre-RoPE queries and keys."""
+"""Patch retrieval from the alignment attention's shared visual queries and keys."""
 import torch.nn.functional as F
 
 

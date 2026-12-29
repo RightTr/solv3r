@@ -62,7 +62,7 @@ def _project_keys(xy, prior, reference_up, agl_px, focal, image_hw, patch_size, 
     if reference_K is None:
         uv = xyz[..., :2] * focal / depth.clamp_min(1e-6)[..., None]
     else:
-        # K is in resized pixel coordinates. RoPE and PE share a centred query grid.
+        # K is in resized pixel coordinates. Centre the projected positions on the UAV image.
         with torch.autocast(device_type=xy.device.type, enabled=False):
             size = xyz.new_tensor((w, h))
             pixel = xyz @ reference_K[:2].float().T
@@ -96,10 +96,12 @@ class SatelliteAlignmentHead(nn.Module):
         super().__init__()
         self.patch_size = patch_size
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
-        self.final_frame.attn.rope.sparse = True
+        spatial_rope = self.final_frame.attn.rope
+        spatial_rope.sparse = True
+        self.final_frame.attn.rope = None
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.spatial_blocks = nn.ModuleList(
-            GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=self.final_frame.attn.rope)
+            GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=spatial_rope)
             for _ in range(2))
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
@@ -122,7 +124,7 @@ class SatelliteAlignmentHead(nn.Module):
         xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
         key_pos, in_front = _project_keys(xy, prior, reference_up, agl_px, focal, image_hw,
                                           self.patch_size, reference_K)
-        # RoPE uses centred patch units. The shared MLP uses fractions of the image.
+        # The position MLP uses fractions of the image for both grids.
         extent = key_pos.new_tensor(grid_hw)
         query_pos = uav_pos.float() - (extent + 1) / 2
         coords = torch.cat((query_pos, key_pos), dim=1)
@@ -132,8 +134,8 @@ class SatelliteAlignmentHead(nn.Module):
         positions = F.pad(query_pos, (0, 0, 1, 0))
         queries = torch.cat((view, uav.flatten(0, 1)[None]), dim=1)
         valid = (mask & in_front)[:, None, None, :]
-        readout, q, k = self.final_frame(queries, self.final_gates, pos=positions, mask=valid,
-                                         context=spatial, projection=(key_pos, map_pe))
+        readout, q, k = self.final_frame(queries, self.final_gates, mask=valid,
+                                         context=spatial, sah_readout=(positions.size(1), map_pe))
         matching = matching_descriptors(q, k, len(uav), pos) if supervised else None
         readout = readout + F.pad(local_pe.to(readout), (0, 0, 1, 0))
         for block in self.spatial_blocks:
