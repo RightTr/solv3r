@@ -68,7 +68,7 @@ class Terra3RNetwork(nn.Module):
         return self.encoder.encode_rgb(images)
 
     def uav_tokens(self, images, features, intrinsics=None):
-        """Condition only Solver patches. Keep the cached DINO anchors unchanged."""
+        """Condition Solver patches without modifying cached frame features."""
         patches = features.float()
         if intrinsics is not None:
             h, w = images.shape[-2:]
@@ -90,9 +90,8 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
-    def decode_matching(self, z, sat, anchors, encoded, coords):
-        start = self.patch_start_idx
-        descriptors = self.matching_head(z[:, start:], sat[0, 1:], anchors, encoded['anchor_features'])
+    def decode_matching(self, z, sat, coords):
+        descriptors = self.matching_head(z[:, self.patch_start_idx:], sat[0, 1:])
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 

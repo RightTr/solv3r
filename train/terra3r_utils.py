@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v12'
+_ARCHITECTURE = 'terra_ortho_geometry_v13'
 
 
 def remap_checkpoint(state_dict):
@@ -101,7 +101,6 @@ def load_base(model, path):
 class WindowInputs(NamedTuple):
     x0: torch.Tensor
     pos: torch.Tensor
-    anchors: torch.Tensor
     intrinsics: torch.Tensor | None
     encoded: dict
     mask: torch.Tensor
@@ -128,12 +127,12 @@ def window_inputs(model, sample):
     encoded = encoder(sample['satellite'].shape[-2:], sample['satellite_context'],
                       tuple(map(tuple, sample['tile_ids'])), sample['tile_slots'], sample.get('tile_memory'))
     mask = encoder.tile_mask(encoded, sample['satellite_patch_mask'])
-    return WindowInputs(x0, pos, features, intrinsics, encoded, mask)
+    return WindowInputs(x0, pos, intrinsics, encoded, mask)
 
 
 def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None):
     """Share the solver and alignment readout across training, validation and inference."""
-    x0, pos, anchors, intrinsics, encoded, mask = inputs
+    x0, pos, intrinsics, encoded, mask = inputs
     z, sat, coords = model.solve(x0, pos, encoded, mask, steps, offset=sample.get('overlap_offset'),
                                  cross_metrics=cross_metrics, cache=cache)
     if not supervised:
@@ -141,7 +140,7 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
     # The primary loss supervises all frames. SAH always reads only frame zero.
     frames = len(z) if supervised else 1
     with torch.set_grad_enabled(supervised and torch.is_grad_enabled()):
-        matching = model.decode_matching(z[:frames], sat, anchors[:frames], encoded, coords)
+        matching = model.decode_matching(z[:frames], sat, coords)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
                                 matching=matching, intrinsics=intrinsics)
