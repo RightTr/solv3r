@@ -17,7 +17,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v16b'
+_ARCHITECTURE = 'terra_ortho_geometry_v17'
 
 
 def remap_checkpoint(state_dict):
@@ -64,6 +64,10 @@ def load_model_weights(model, weights, *, warm_start=False):
                 for key in ('0.weight', '0.bias', '1.weight')]
         if all(k in weights and weights[k].shape[-1] == width + 2 for k in keys):
             weights = {**weights, **{k: weights[k][..., :width] for k in keys}}
+        # Preserve the learned XY projection while the new height column learns.
+        pe = 'alignment_head.position_mlp.0.weight'
+        if pe in weights and weights[pe].shape[1] == 2:
+            weights = {**weights, pe: torch.nn.functional.pad(weights[pe], (0, 1))}
         # Older SAHs queried the map with UAV tokens. Preserve visual matching
         # when reversing attention, including the per-head normalization.
         if 'alignment_head.no_match' not in weights:

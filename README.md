@@ -34,7 +34,7 @@
 
 1. 按匹配标签的双线性采样约定，在每个 UAV Patch 中心读取预测的 Canonical PointMap。所有帧共享首帧相机原点和尺度。使用预测重力、预测尺度、先验航向与先验 XY，把三维点投到地图像素坐标。
 2. 地图 Patch 作 Q，所有帧的 UAV Patch 作 K 和 V。每个地图位置可以读取全部帧，也可以选择一个可学习的空匹配 Token。Q、K 只用视觉特征，与双向匹配监督共享。
-3. UAV 投影点和地图 Patch 中心都以先验 XY 为原点，按先验航向转到局部坐标，用 256 像素归一化。两侧共用位置 MLP。UAV 位置编码加到 V 上，空匹配位置编码为零。地图位置编码加到交叉注意力更新后的地图特征上。
+3. UAV 投影点和地图 Patch 中心都以先验 XY 为原点，按先验航向转到局部坐标，用 256 像素归一化。两侧共用三维位置 MLP。UAV 的 Z 为点云沿预测竖直方向的分量乘以预测尺度，再加上首帧 AGL 先验，单位为地图像素，同样除以 256。地图参考平面取 Z=0。AGL 不改变正射投影的 XY。UAV 位置编码加到 V 上，空匹配位置编码为零。地图位置编码加到交叉注意力更新后的地图特征上。
 4. Satellite View 和地图 Patch 经过两层空间自注意力，屏蔽无效地图块。地图 Patch 使用二维 RoPE，View 汇总地图信息，预测首帧局部 XY 增量、航向增量和高度倍率（0.8～1.25）。整段轨迹和点云使用同一个地图变换。
 
 流式窗口保存 Solver 输出的 View。下一窗口通过 `history_proj` 把它加到初始 View 上，即使没有重叠 Tile 也会传递。地图 Patch 只恢复命中 Tile 的历史。SAH 汇总后的 View 仅用于本窗口的位姿修正，修正结果通过下一窗口的位姿先验传递。
@@ -79,7 +79,7 @@ GPUS=1 bash train/run.sh --checkpoint /path/to/stage1_step_055000.pt \
   --steps 1000 --noise-steps 1000 --output experiments/finetune_1k
 ```
 
-`--checkpoint` 只加载权重。v16-B 从 v15 初始化时交换 SAH 交叉注意力的 Q、K 投影及其归一化参数，保留 V 投影、位置 MLP、空间注意力和输出头。空匹配 Token 从头训练。更早的权重若包含额外两维焦距输入，加载时会裁剪 Gravity 和 Scale 两个头的输入层。从 v10 初始化时，光线编码从零开始训练。从 v7 初始化时，两层空间自注意力和位置 MLP 也从头训练。同架构续训用 `--resume /path/to/latest.pt` 恢复步数和优化器。短程微调可用 `TERRA_CONFIG=/path/to/finetune.json` 指定更短的预热和各组学习率。
+`--checkpoint` 只加载权重。v17 加载二维位置编码权重时保留 XY 参数，将新增的 Z 列初始化为零，训练后才能利用高度。加载 v15 权重时交换 SAH 交叉注意力的 Q、K 投影及其归一化参数，保留 V 投影、位置 MLP、空间注意力和输出头。空匹配 Token 从头训练。更早的权重若包含额外两维焦距输入，加载时会裁剪 Gravity 和 Scale 两个头的输入层。从 v10 初始化时，光线编码从零开始训练。从 v7 初始化时，两层空间自注意力和位置 MLP 也从头训练。同架构续训用 `--resume /path/to/latest.pt` 恢复步数和优化器。短程微调可用 `TERRA_CONFIG=/path/to/finetune.json` 指定更短的预热和各组学习率。
 
 每 250 步保存 `latest.pt`，默认每 1,000 步验证。Stage 1 按验证总损失选 `best.pt`，Stage 2 按流式定位的 XY 误差选。
 

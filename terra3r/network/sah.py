@@ -80,7 +80,7 @@ class SatelliteAlignmentHead(nn.Module):
         nn.init.normal_(self.no_match, std=.02)
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
-        self.position_mlp = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
+        self.position_mlp = nn.Sequential(nn.Linear(3, 128), nn.GELU(), nn.Linear(128, embed_dim))
         nn.init.normal_(self.position_mlp[-1].weight, std=.01)
         nn.init.zeros_(self.position_mlp[-1].bias)
 
@@ -101,9 +101,15 @@ class SatelliteAlignmentHead(nn.Module):
             origin = prior[6:8]
             map_xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
             initial = torch.cat((gravity, direction, log_scale, origin))
-            projected = satellite_projection(initial)(patch_points.flatten(0, 1)[None])
+            points = patch_points.flatten(0, 1)[None].float()
+            projected = satellite_projection(initial)(points)
             local = rotate_xy((projected - origin) / SAH_XY_UNIT, direction, inverse=True)
             map_local = rotate_xy((map_xy - origin) / SAH_XY_UNIT, direction, inverse=True)
+            # Match the point-height loss: camera-relative up plus the first
+            # camera's AGL, in map pixels. The orthomap defines the Z=0 plane.
+            height = (points * gravity.float()).sum(-1, keepdim=True) * log_scale.exp() + agl_px
+            local = torch.cat((local, height / SAH_XY_UNIT), dim=-1)
+            map_local = F.pad(map_local, (0, 1))
 
         # Visual Q/K stay independent of the prior. The last key has no position.
         context = torch.cat((uav.flatten(0, 1)[None], self.no_match.to(uav)), dim=1)
