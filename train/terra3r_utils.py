@@ -94,7 +94,7 @@ class WindowInputs(NamedTuple):
     x0: torch.Tensor
     pos: torch.Tensor
     anchors: torch.Tensor
-    reference_K: torch.Tensor | None
+    intrinsics: torch.Tensor | None
     encoded: dict
     mask: torch.Tensor
 
@@ -109,12 +109,10 @@ def window_inputs(model, sample):
         if stream:
             stream.feature_tail = features[stream.next_step:].clone()
     intrinsics = sample.get('K')
-    reference_K = None
     if intrinsics is not None:
         intrinsics = intrinsics.to(device=images.device, dtype=torch.float32)
         if intrinsics.shape not in ((3, 3), (len(images), 3, 3)):
             raise ValueError('K must have shape [3,3] or [frames,3,3]')
-        reference_K = intrinsics if intrinsics.ndim == 2 else intrinsics[0]
     x0 = model.uav_tokens(images, features, intrinsics)
     pos = model.rope_positions(len(images), h, w, images.device)
 
@@ -122,12 +120,12 @@ def window_inputs(model, sample):
     encoded = encoder(sample['satellite'].shape[-2:], sample['satellite_context'],
                       tuple(map(tuple, sample['tile_ids'])), sample['tile_slots'], sample.get('tile_memory'))
     mask = encoder.tile_mask(encoded, sample['satellite_patch_mask'])
-    return WindowInputs(x0, pos, features, reference_K, encoded, mask)
+    return WindowInputs(x0, pos, features, intrinsics, encoded, mask)
 
 
 def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None):
     """Share the solver and alignment readout across training, validation and inference."""
-    x0, pos, anchors, reference_K, encoded, mask = inputs
+    x0, pos, anchors, intrinsics, encoded, mask = inputs
     z, sat, coords = model.solve(x0, pos, encoded, mask, steps, offset=sample.get('overlap_offset'),
                                  cross_metrics=cross_metrics, cache=cache)
     if not supervised:
@@ -138,7 +136,7 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
         matching = model.decode_matching(z[:frames], sat, anchors[:frames], encoded, coords)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                matching=matching, reference_K=reference_K)
+                                matching=matching, intrinsics=intrinsics)
     if supervised:
         pred['geo_state']['matching'] = matching
     elif 'overlap_offset' in sample:
@@ -195,7 +193,7 @@ class TrainingStep(torch.nn.Module):
         model, stream = self.model, sample.get('stream')
         inputs = window_inputs(model, sample)
         x0, encoded, mask = inputs.x0, inputs.encoded, inputs.mask
-        self.rollout_info['has_intrinsics'] = inputs.reference_K is not None
+        self.rollout_info['has_intrinsics'] = inputs.intrinsics is not None
         calls = self.args.solver_calls
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)

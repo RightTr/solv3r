@@ -97,9 +97,10 @@ class Terra3RNetwork(nn.Module):
         return descriptors
 
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, matching,
-                       reference_K=None):
+                       intrinsics=None):
         """Jointly refine XY, yaw and AGL using fixed solver tokens."""
-        output = self.decode(z, *image_hw, pos)
+        output = self.decode(z, *image_hw, pos, intrinsics=intrinsics)
+        reference_K = intrinsics[0] if intrinsics is not None and intrinsics.ndim == 3 else intrinsics
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
         xy, yaw, agl = self.alignment_head(
             sat[:, :1], patches, positions, valid, prior, output['reference_up'], agl_px,
@@ -152,11 +153,17 @@ class Terra3RNetwork(nn.Module):
         return z[0], satellite, satellite_pos
 
     # ------------------------------------------------------------------ outputs
-    def decode_geometry(self, features, pose_enc):
+    def decode_geometry(self, features, pose_enc, image_hw, intrinsics=None):
         """Aggregate frame predictions in the shared canonical coordinate system."""
-        # Unit image dimensions yield fx/W and fy/H directly from the predicted FOVs.
-        c2w, intrinsics = pose_enc_to_extri_intri(pose_enc.float(), (1, 1))
-        focal = intrinsics.detach()[:, :2, :2].diagonal(dim1=-2, dim2=-1)
+        if intrinsics is None:
+            # Unit image dimensions give normalized fallback focal lengths directly.
+            c2w, predicted = pose_enc_to_extri_intri(pose_enc.float(), (1, 1))
+            focal = predicted.detach().diagonal(dim1=-2, dim2=-1)[:, :2]
+        else:
+            c2w, _ = pose_enc_to_extri_intri(pose_enc.float())
+            h, w = image_hw
+            focal = intrinsics.detach().float().diagonal(dim1=-2, dim2=-1)[..., :2]
+            focal = (focal / focal.new_tensor((w, h))).expand(len(features), 2)
         geometry = torch.cat((features.float(), focal), dim=-1)
         frame_log_scale = self.scale_head(geometry).float()
         log_scale = frame_log_scale.mean(0)
@@ -164,7 +171,7 @@ class Terra3RNetwork(nn.Module):
         # Keep the small C2W rotation in FP32 even under autocast.
         up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
         gravity = F.normalize(up_world.mean(0), dim=-1)
-        # SAH always uses predicted tilt. Its fallback focal lengths come from frame zero.
+        # SAH projects into the first frame using the shared gravity estimate.
         reference_up = (c2w[0, :3, :3].detach() * gravity.detach()[:, None]).sum(0)
         return {
             "gravity": gravity, "log_scale": log_scale,
@@ -174,7 +181,7 @@ class Terra3RNetwork(nn.Module):
             "frame_log_scale": frame_log_scale,
         }
 
-    def decode(self, z, H, W, pos):
+    def decode(self, z, H, W, pos, *, intrinsics=None):
         """Decode geometry, including point filtering scores only at inference."""
         S = z.shape[0]
         chunk = self.decode_chunk_size
@@ -190,7 +197,7 @@ class Terra3RNetwork(nn.Module):
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(camera_tokens)
-        output = dict(self.decode_geometry(geometry, pose_enc), world_points=world_points,
+        output = dict(self.decode_geometry(geometry, pose_enc, (H, W), intrinsics), world_points=world_points,
                       depth=depth, rays=rays, pose_enc=pose_enc)
         if not self.training:
             score = conf.squeeze(-1).exp() + 1.
