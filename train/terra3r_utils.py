@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_optional_intrinsics_v11'
+_ARCHITECTURE = 'terra_ortho_geometry_v12'
 
 
 def remap_checkpoint(state_dict):
@@ -57,7 +57,15 @@ def _patch_embed_weights(weights):
 
 def load_model_weights(model, weights, *, warm_start=False):
     """Allow complete new modules to start from scratch only when training."""
-    missing, _ = model.load_state_dict(_patch_embed_weights(weights), strict=False)
+    weights = _patch_embed_weights(weights)
+    if warm_start:
+        # Older heads appended fx/W and fy/H. Trim only their LayerNorm and input projection.
+        width = model.scale_head[1].in_features
+        keys = [f'{head}.{key}' for head in ('scale_head', 'gravity_head')
+                for key in ('0.weight', '0.bias', '1.weight')]
+        if all(k in weights and weights[k].shape[-1] == width + 2 for k in keys):
+            weights = {**weights, **{k: weights[k][..., :width] for k in keys}}
+    missing, _ = model.load_state_dict(weights, strict=False)
     if not missing:
         return
     if warm_start:
@@ -247,7 +255,7 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         args.noise_steps = old.get('noise_steps', 0)
     if old['canonical_options'] != args.canonical_options:
         raise ValueError('Canonical settings changed. Initialize with --checkpoint instead of --resume.')
-    model.load_state_dict(_patch_embed_weights(state['model']))
+    model.load_state_dict(state['model'])
     criterion.load_state_dict(state['criterion'])
     optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
