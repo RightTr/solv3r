@@ -79,11 +79,11 @@
   <text x="280" y="1035">Gravity [8, 3] · Scale [8, 1]</text>
   <text x="280" y="1073">汇总为窗口方向和尺度</text>
   <text x="920" y="895" class="name green">SAH · 全窗口共享对齐</text>
-  <text x="920" y="937">Q 为 View + 8 × 576 个图像块</text>
-  <text x="920" y="975">K、V 来自 Patch [1, N, 768]</text>
+  <text x="920" y="937">Q 为地图 Patch [1, N, 768]</text>
+  <text x="920" y="975">K、V 为整窗图像块及空匹配</text>
   <path d="M723 996H1117" stroke="#acd9cd" stroke-width="2"/>
-  <text x="920" y="1035">共享 QK 匹配 · 地图 XY 残差</text>
-  <text x="920" y="1073">帧内聚合 → 跨帧聚合 → 位姿与高度</text>
+  <text x="920" y="1035">共享 QK 匹配 · 三维位置编码差</text>
+  <text x="920" y="1073">View → MLP → 位姿、尺度与高度</text>
   <path d="M511 1041H688" class="arrow"/>
   <text x="600" y="1023" class="small">点云投影</text>
   <path d="M280 1097V1130H480V1164" class="arrow"/>

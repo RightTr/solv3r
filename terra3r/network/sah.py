@@ -8,7 +8,6 @@ from copy import deepcopy
 from .block import GatedAttentionBlock
 from .heads import alignment_mlp
 from .matching import matching_descriptors
-from .joint_alignment import fit_alignment, match_candidates
 
 
 SAH_XY_UNIT = 256.  # crop pixels per unit of the translation readout
@@ -47,31 +46,24 @@ def chunk_axes(phi):
     return torch.stack((c * a + s * b, s * a - c * b, up))
 
 
-def refine_alignment(initial, points, q, k, map_xy, mask, patch_size):
-    """One common Sim(3) without Z translation, expressed in the original SAH convention."""
-    scores, cells = match_candidates(k[0, :-1], q[0], map_xy[0], mask[0])
-    axes, scale_xy = fit_alignment(chunk_axes(initial), initial, points, scores, cells, patch_size)
-    up = F.normalize(axes[2], dim=0)
-    ref = horizontal_reference(up)
-    # Re-express heading after tilt, including changes of the horizontal reference axis.
-    yaw = F.normalize(axes[:2] @ ref, dim=0)
-    return torch.cat((up, yaw, scale_xy))
+def apply_alignment_delta(initial, axes, agl_px, raw):
+    """Apply one joint prediction in the same heading frame as the position encodings."""
+    delta = raw[:6].tanh()
+    direction = initial[3:5]
+    camera = initial[6:8] + rotate_xy(delta[:2] * SAH_XY_UNIT, direction)
+    log_scale = initial[5:6] + delta[5:6]
+    log_agl_step = _MAX_LOG_AGL_STEP * torch.tanh(raw[6] / _MAX_LOG_AGL_STEP)
 
-
-class HeightCorrection(nn.Module):
-    """Predict a bounded log-height update from the shared SAH readout."""
-
-    def __init__(self, dim):
-        super().__init__()
-        self.visual = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 64))
-        self.delta = nn.Linear(64, 1)
-        nn.init.zeros_(self.delta.weight)
-        nn.init.zeros_(self.delta.bias)
-
-    def forward(self, view, agl_px):
-        raw = self.delta(F.gelu(self.visual(view))).float().squeeze()
-        delta_log = _MAX_LOG_AGL_STEP * torch.tanh(raw / _MAX_LOG_AGL_STEP)
-        return agl_px * delta_log.exp()
+    # Two tangent components tilt the unit up vector without changing its length.
+    tilt = rotate_xy(delta[3:5], direction)
+    up = F.normalize(axes[2] + tilt @ axes[:2], dim=0)
+    # Transport the raster axes by the shortest rotation between the two up vectors.
+    # This keeps heading continuous even when horizontal_reference switches axes.
+    correction = (axes[:2] @ up) / (1 + axes[2] @ up)
+    horizontal = axes[:2] - correction[:, None] * (axes[2] + up)
+    yaw = F.normalize(horizontal @ horizontal_reference(up), dim=0)
+    yaw = rotate_xy(yaw, torch.stack((delta[2].cos(), delta[2].sin())))
+    return torch.cat((up, yaw, log_scale, camera)), agl_px * log_agl_step.exp()
 
 
 class SatelliteAlignmentHead(nn.Module):
@@ -90,8 +82,8 @@ class SatelliteAlignmentHead(nn.Module):
         # A visual alternative for map patches outside the observed footprint.
         self.no_match = nn.Parameter(torch.empty(1, 1, embed_dim))
         nn.init.normal_(self.no_match, std=.02)
-        self.delta_head = alignment_mlp(embed_dim, 3)
-        self.agl_head = HeightCorrection(embed_dim)
+        # Local XY, yaw, two tilt components, log scale and log AGL.
+        self.delta_head = alignment_mlp(embed_dim, 7, hidden=320)
         # Reserve one geometry channel for the probability of a real match.
         pe_dim = self.final_frame.attn.head_dim - 1
         self.position_mlp = nn.Sequential(nn.Linear(3, 128), nn.GELU(), nn.Linear(128, pe_dim))
@@ -109,21 +101,22 @@ class SatelliteAlignmentHead(nn.Module):
                 patch_points, gravity, log_scale, *, supervised=False):
         frames = uav.size(0)
         prior = prior.reshape(8).float()
-        direction = prior[3:5]
         agl_px = agl_px.float().reshape(()).clamp_min(1e-3)
 
         # Both PEs use crop pixels relative to the prior, in the same heading frame.
         with torch.autocast(device_type=view.device.type, enabled=False):
             origin = prior[6:8]
             map_xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
-            initial = torch.cat((gravity, direction, log_scale, origin))
+            initial = activate_phi(torch.cat((gravity, prior[3:5], log_scale, origin)))
+            direction = initial[3:5]
+            axes = chunk_axes(initial)
             points = patch_points.flatten(0, 1)[None].float()
-            projected = satellite_projection(initial)(points)
-            local = rotate_xy((projected - origin) / SAH_XY_UNIT, direction, inverse=True)
+            xyz = (points @ axes.T) * initial[5].exp()
+            local = rotate_xy(xyz[..., :2] / SAH_XY_UNIT, direction, inverse=True)
             map_local = rotate_xy((map_xy - origin) / SAH_XY_UNIT, direction, inverse=True)
             # Match the point-height loss: camera-relative up plus the first
             # camera's AGL, in map pixels. The orthomap defines the Z=0 plane.
-            height = (points * gravity.float()).sum(-1, keepdim=True) * log_scale.exp() + agl_px
+            height = xyz[..., 2:] + agl_px
             local = torch.cat((local, height / SAH_XY_UNIT), dim=-1)
             map_local = F.pad(map_local, (0, 1))
 
@@ -148,14 +141,8 @@ class SatelliteAlignmentHead(nn.Module):
             tokens = block(tokens, pos=positions, mask=valid)
         features = tokens[0, 0].float()
         with torch.autocast(device_type=view.device.type, enabled=False):
-            delta = self.delta_head(features).tanh()
-            agl_px = self.agl_head(features, agl_px)
-            camera = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_UNIT, direction)
-            c, s = delta[2].cos(), delta[2].sin()
-            direction = F.normalize(rotate_xy(torch.stack((c, s)), direction), dim=0)
-            seed = torch.cat((gravity.float(), direction, log_scale.float(), camera))
-            phi = refine_alignment(seed, points[0], q, k, map_xy, mask, self.patch_size)
-        return phi, agl_px, matching, seed
+            phi, agl_px = apply_alignment_delta(initial, axes, agl_px, self.delta_head(features))
+        return phi, agl_px, matching
 
 
 def satellite_projection(phi):

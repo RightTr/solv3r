@@ -231,8 +231,8 @@ class CameraHead(nn.Module):
         return pose
 
 
-def alignment_mlp(width, outputs, *, bias=None):
-    head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 256), nn.GELU(), nn.Linear(256, outputs))
+def alignment_mlp(width, outputs, *, bias=None, hidden=256):
+    head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, hidden), nn.GELU(), nn.Linear(hidden, outputs))
     if bias is None:
         nn.init.zeros_(head[-1].weight)
         nn.init.zeros_(head[-1].bias)

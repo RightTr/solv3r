@@ -106,7 +106,7 @@ class Terra3RNetwork(nn.Module):
                 z[:, self.patch_start_idx:], points, output['gravity'], output['log_scale'],
                 supervised=supervise)
 
-        phi, agl, matching, seed = align(prior, supervised)
+        phi, agl, matching = align(prior, supervised)
         if extra_xy is not None:
             # Reuse the exact same crop, solver states and decoded geometry.
             output['extra_xy'] = torch.stack([
@@ -117,7 +117,7 @@ class Terra3RNetwork(nn.Module):
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
         height = self.satellite_height_head.tiled_height(
             patches, positions, valid[0], encoded['grid_size'], self.satellite_encoder.side, self.decode_chunk_size)
-        output['geo_state'] = dict(phi=phi, initial_phi=seed, agl_px=agl, satellite_height=height[0])
+        output['geo_state'] = dict(phi=phi, agl_px=agl, satellite_height=height[0])
         if supervised:
             output['geo_state']['matching'] = matching
         return output

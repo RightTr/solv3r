@@ -120,12 +120,6 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
         return result
     delta = predicted[mask] - truth[mask]
     error = delta.norm(dim=-1).mean()
-    seed = pred['geo_state'].get('initial_phi')
-    if seed is not None:
-        seed_xy = satellite_projection(seed)(canonical['cameras'])
-        seed_error = (seed_xy[mask] - truth[mask]).norm(dim=-1).mean()
-        result.update(sah_seed_camera_xy_error_m=float(seed_error * gsd),
-                      sah_joint_xy_gain_m=float((seed_error - error) * gsd))
     result.update(camera_xy_error_px=float(error), refined_camera_xy_error_m=float(error * gsd),
                   camera_trajectory_satellite_xy_rmse_m=float(delta.square().sum(-1).mean().sqrt() * gsd))
     if 'initial_camera_xy_error_m' in result:
@@ -302,16 +296,15 @@ def _evaluate_window(model, criterion, sample, calls, canonical, probe_xy=False)
     pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross,
                       canonical_options=canonical, extra_xy=positions)[0]
     losses = criterion(pred, sample, canonical=pred['canonical'])
-    if 'initial_phi' in pred['geo_state']:
-        with torch.autocast(device_type=pred['pose_enc'].device.type, enabled=False):
-            phi = pred['geo_state']['phi'].float()
-            camera = pose_enc_to_extri_intri(pred['pose_enc'][:1].float())[0]
-            up = sample['absolute_poses'][0, 2, :3].float() @ camera[0, :3, :3].T
-            if up.norm() > 1e-8:
-                losses['sah_joint_gravity_error_deg'] = torch.rad2deg((phi[:3] @ up).clamp(-1, 1).acos())
-            scale = losses.get('geo_gt_scale_m')
-            if scale is not None and scale > 0:
-                losses['sah_joint_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
+    with torch.autocast(device_type=pred['pose_enc'].device.type, enabled=False):
+        phi = pred['geo_state']['phi'].float()
+        camera = pose_enc_to_extri_intri(pred['pose_enc'][:1].float())[0]
+        up = sample['absolute_poses'][0, 2, :3].float() @ camera[0, :3, :3].T
+        if up.norm() > 1e-8:
+            losses['sah_joint_gravity_error_deg'] = torch.rad2deg((phi[:3] @ up).clamp(-1, 1).acos())
+        scale = losses.get('geo_gt_scale_m')
+        if scale is not None and scale > 0:
+            losses['sah_joint_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
             **(xy_probe_metrics(pred, sample, positions) if probe_xy else {}),
             **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),

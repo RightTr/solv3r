@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v19'
+_ARCHITECTURE = 'terra_ortho_geometry_v20'
 
 
 def remap_checkpoint(state_dict):
@@ -55,9 +55,39 @@ def _patch_embed_weights(weights):
     return {rename.get(k, k): v for k, v in weights.items()}
 
 
+def _merge_alignment_heads(model, weights):
+    """Keep legacy XY/yaw and AGL predictions in a single shared MLP."""
+    prefix = 'alignment_head.delta_head.'
+    height = 'alignment_head.agl_head.'
+    if prefix + '3.bias' not in weights or weights[prefix + '3.bias'].shape != (3,):
+        return weights
+
+    # Both old heads normalized the same View. Fold their different LayerNorm
+    # affine parameters into the two input projections, then concatenate them.
+    merged = {k: v.detach().clone() for k, v in model.alignment_head.delta_head.state_dict().items()}
+    merged['0.weight'].fill_(1)
+    merged['0.bias'].zero_()
+    merged['3.weight'].zero_()
+    merged['3.bias'].zero_()
+
+    def copy_branch(visual, output, hidden, rows):
+        w = weights[visual + '1.weight']
+        merged['1.weight'][hidden] = w * weights[visual + '0.weight']
+        merged['1.bias'][hidden] = weights[visual + '1.bias'] + w @ weights[visual + '0.bias']
+        merged['3.weight'][rows, hidden] = weights[output + 'weight']
+        merged['3.bias'][rows] = weights[output + 'bias']
+
+    copy_branch(prefix, prefix + '3.', slice(0, 256), slice(0, 3))
+    if any(k.startswith(height) for k in weights):
+        copy_branch(height + 'visual.', height + 'delta.', slice(256, 320), slice(6, 7))
+    result = {k: v for k, v in weights.items() if not k.startswith(height)}
+    result.update({prefix + k: v for k, v in merged.items()})
+    return result
+
+
 def load_model_weights(model, weights, *, warm_start=False):
     """Allow complete new modules to start from scratch only when training."""
-    weights = _patch_embed_weights(weights)
+    weights = _merge_alignment_heads(model, _patch_embed_weights(weights))
     if warm_start:
         # Older heads appended fx/W and fy/H. Trim only their LayerNorm and input projection.
         width = model.scale_head[1].in_features
@@ -94,11 +124,10 @@ def load_model_weights(model, weights, *, warm_start=False):
         keys = model.alignment_head.state_dict()
         added = {'alignment_head.' + k for k in keys
                  if k.startswith(('position_mlp.', 'spatial_blocks.'))}
-        height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
         geometry = {'alignment_head.' + k for k in keys
                     if k.startswith(('position_mlp.2.', 'map_proj.', 'geo_proj.'))}
         chunk = geometry | {'alignment_head.no_match'}
-        if set(missing) in (geometry, chunk, chunk | rays, chunk | rays | added, chunk | rays | added | height):
+        if set(missing) in (geometry, chunk, chunk | rays, chunk | rays | added):
             return
     raise RuntimeError(f'Missing checkpoint weights: {missing}')
 
