@@ -170,7 +170,7 @@ class Block(nn.Module):
 
 
 class PatchEmbed(nn.Module):
-    """(B, 3, H, W) image -> (B, H/p * W/p, C) patch tokens."""
+    """(B, in_chans, H, W) image or ray map -> (B, H/p * W/p, C) patch tokens."""
 
     def __init__(self, patch_size=14, in_chans=3, embed_dim=768):
         super().__init__()
@@ -178,5 +178,4 @@ class PatchEmbed(nn.Module):
         self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
 
     def forward(self, x: Tensor) -> Tensor:
-        _, _, H, W = x.shape
         return self.proj(x).flatten(2).transpose(1, 2)

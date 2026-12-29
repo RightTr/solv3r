@@ -42,7 +42,7 @@ class StreamClip:
             self.previous_xy = xy[step:].clone()
 
     def windows(self, clip, dataset, seed):
-        manager, crop, self.prior = dataset.initial_crop(clip, seed, training=True)
+        manager, crop, self.prior = dataset.initial_crop(clip, seed)
         for i, (start, stop) in enumerate(pairwise(self.starts + [len(clip['rgb'])])):
             self.index = i
             self.overlap = len(self.offset) if i else 0
@@ -56,7 +56,7 @@ class StreamClip:
             poses = sample['absolute_poses']
             sample['poses'] = (torch.linalg.inv(poses[:1]) @ poses).float()
             self.prior_error_m = float((self.prior.xy - poses[0, :2, 3]).norm())
-            dataset.supervise_crop(sample, manager, crop, self.prior, pair_seed=(seed, i))
+            dataset.supervise_crop(sample, manager, crop, self.prior)
             sample.update(stream=self, tile_memory=self.memory, overlap_offset=self.offset)
             yield sample
 
@@ -68,10 +68,10 @@ def loader_options(args):
     return options
 
 
-def window_dataset(args, paths, stride, frames=WINDOW_SIZE, *, tile_gsd_range=None, dual_gsd_probability=0.):
+def window_dataset(args, paths, stride, frames=WINDOW_SIZE, *, tile_gsd_range=None):
     return TerraDataset(paths, frames=frames, stride=stride, image_size=args.image_size,
                         crop_max_side=args.crop_max_side, crop_seed=args.seed,
-                        tile_gsd_range=tile_gsd_range, dual_gsd_probability=dual_gsd_probability, **args.satellite_crop)
+                        tile_gsd_range=tile_gsd_range, **args.satellite_crop)
 
 
 def validation_windows(args):
@@ -88,13 +88,7 @@ def training_clips(args, start):
     windows = args.stream_windows if streaming else 1
     frames = WINDOW_SIZE + (WINDOW_SIZE - args.min_train_overlap) * (windows - 1)
     dataset = window_dataset(args, paths, args.stride, frames,
-                             tile_gsd_range=getattr(args, 'tile_gsd_range', None),
-                             dual_gsd_probability=getattr(args, 'dual_gsd_probability', 0.))
-    # XY, yaw, AGL, tilt, all, clean. Each loader covers one phase, including on resume.
-    if streaming:
-        dataset.training_noise_weights = (5, 5, 5, 5, 75, 5)
-    else:
-        dataset.training_noise_weights = (15, 15, 10, 10, 40, 10)
+                             tile_gsd_range=getattr(args, 'tile_gsd_range', None))
     # Stage 2 shares the map and tile memory across windows on the host.
     source = dataset.dataset if streaming else dataset
     sampler = DistributedSampler(source, seed=args.seed)

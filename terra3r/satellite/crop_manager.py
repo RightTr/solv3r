@@ -41,7 +41,6 @@ class SatelliteCrop:
 
     context: torch.Tensor  # One extra tile around the mosaic for DINO.
     context_valid: torch.Tensor
-    request: tuple = ()  # Original footprint before fixed-grid tile selection.
 
     def pixels_to_global(self, pixels): return _transform(pixels, self.pixel_to_global)
     def global_to_pixels(self, xy): return _transform(xy, self.global_to_pixel)
@@ -167,8 +166,7 @@ class SatelliteCropManager:
         identifier = self._next_crop_id if crop_id is None else int(crop_id)
         self._next_crop_id = max(self._next_crop_id, identifier + 1)
         return SatelliteCrop(rgb, valid, center, angle, (cols * n * gsd, rows * n * gsd), gsd,
-                             p2g, torch.linalg.inv(p2g), identifier, ids, slots, context, context_valid,
-                             (center_xy, heading_rad, size_m))
+                             p2g, torch.linalg.inv(p2g), identifier, ids, slots, context, context_valid)
 
     def _points(self, points, message):
         points = torch.as_tensor(points, device=self.image.device, dtype=torch.float64).reshape(-1, 2)

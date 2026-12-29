@@ -87,8 +87,10 @@ class BaseSequenceDataset(Dataset):
             "scene": sequence.parent.name,
             "variant": sequence.name,
         }
-        sample["rgb"] = self.load_images(sequence, frame_ids)
-        sample.update(self.load_requested_fields(sequence, frame_ids))
+        # One crop for the whole clip, before Stage 2 splits it into overlapping windows.
+        crop = self.training_crop(sampling[0]) if sampling else None
+        sample["rgb"] = self.load_images(sequence, frame_ids, crop=crop)
+        sample.update(self.load_requested_fields(sequence, frame_ids, crop=crop))
 
         if self.mode == "frame":
             for field in ("rgb", "frame_ids", "timestamps"):

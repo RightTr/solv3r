@@ -18,7 +18,7 @@
   </defs>
   <rect width="1200" height="1290" rx="22" fill="white"/>
   <!-- Input encoders. T counts selected centre tiles, N counts their patches. -->
-  <text x="280" y="43" class="name blue">无人机图像 · 8 帧</text>
+  <text x="280" y="43" class="name blue">无人机图像 · 8 帧 + 内参 K</text>
   <text x="920" y="43" class="name green">正射图 · T 个地图块</text>
   <text x="280" y="81" class="shape">[8, 3, 252, 448]</text>
   <text x="920" y="81" class="shape">T × [3, 756, 756]</text>
@@ -26,7 +26,7 @@
   <path d="M920 94V126" class="arrow"/>
   <rect x="50" y="128" width="460" height="105" rx="14" class="u"/>
   <rect x="690" y="128" width="460" height="105" rx="14" class="s"/>
-  <text x="280" y="168" class="name">DINOv2 · 每帧 576 个 Patch</text>
+  <text x="280" y="168" class="name">DINOv2 + 光线编码 · 576 个 Patch</text>
   <text x="280" y="207">加 1 个相机和 4 个寄存器 Token</text>
   <text x="920" y="168" class="name">DINOv2 · 只取中心 18×18</text>
   <text x="920" y="207">线性投影后加 1 个共享 View</text>
@@ -78,14 +78,14 @@
   <path d="M83 996H477" stroke="#bdd1e6" stroke-width="2"/>
   <text x="280" y="1035">Gravity [8, 3] · Scale [8, 1]</text>
   <text x="280" y="1073">汇总为窗口方向和尺度</text>
-  <text x="920" y="895" class="name green">SAH · 全局与局部查询</text>
+  <text x="920" y="895" class="name green">SAH · 使用首帧内参投影</text>
   <text x="920" y="937">Q 为 View + 首帧 576 个图像块</text>
   <text x="920" y="975">K、V 来自 Patch [1, N, 768]</text>
   <path d="M723 996H1117" stroke="#acd9cd" stroke-width="2"/>
   <text x="920" y="1035">RoPE + 匹配分数 · V 加投影位置</text>
   <text x="920" y="1073">两层自注意力 → View → 位姿与高度</text>
   <path d="M511 1041H688" class="arrow"/>
-  <text x="600" y="1023" class="small">倾角与焦距</text>
+  <text x="600" y="1023" class="small">预测倾角</text>
   <path d="M280 1097V1130H480V1164" class="arrow"/>
   <path d="M920 1097V1130H720V1164" class="arrow"/>
   <rect x="162" y="1166" width="876" height="100" rx="14" fill="#223f60"/>

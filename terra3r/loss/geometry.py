@@ -154,6 +154,8 @@ def relative_geometry_loss(outputs, targets, point_weight=10., relative_weight=1
     pose_input = encoding.clone()
     pose_input[quat_norm <= 1e-8, 3:7] = encoding.new_tensor((0., 0., 0., 1.))
     pose, intrinsics = pose_enc_to_extri_intri(pose_input, (height, width))
+    # The camera head predicts only FOV. Both ray fields need the same cropped principal point.
+    intrinsics[:, :2, 2] = targets['K'][:, :2, 2]
     gt_pose = targets['poses'].float()
     options = canonical_options or {}
     if canonical is None:

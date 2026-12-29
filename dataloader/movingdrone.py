@@ -3,6 +3,7 @@
 import csv
 import json
 from pathlib import Path
+from random import Random
 
 import cv2
 import numpy as np
@@ -14,11 +15,21 @@ from terra3r.network.cameras import pixel_grid
 from .base import BaseSequenceDataset
 
 
-def _depth_png(path, size):
+def _crop_bounds(hw, crop):
+    """Map shared fractional image edges to this source's pixel bounds."""
+    h, w = hw
+    if crop is None:
+        return 0, 0, w, h
+    left, top, right, bottom = crop
+    return round(left * w), round(top * h), round(right * w), round(bottom * h)
+
+
+def _depth_png(path, size, crop=None):
     raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if raw is None:
         raise FileNotFoundError(path)
-    return cv2.resize(raw, size[::-1], interpolation=cv2.INTER_NEAREST_EXACT).astype(np.float32)
+    x0, y0, x1, y1 = _crop_bounds(raw.shape[:2], crop)
+    return cv2.resize(raw[y0:y1, x0:x1], size[::-1], interpolation=cv2.INTER_NEAREST_EXACT).astype(np.float32)
 
 
 class MovingDroneDataset(BaseSequenceDataset):
@@ -66,7 +77,16 @@ class MovingDroneDataset(BaseSequenceDataset):
         ray[~mask] = 0
         return torch.from_numpy(ray), torch.from_numpy(mask)
 
-    def load_images(self, sequence, frame_ids):
+    def training_crop(self, seed):
+        rng = Random(f'zoom:{seed}')
+        if self.output != 'training' or rng.random() < .5:
+            return None
+        span = 1 / rng.uniform(1., 1.2)
+        # Limit the principal point shift to 5% of each output dimension.
+        left, top = (rng.uniform(.25, .75) * (1 - span) for _ in range(2))
+        return left, top, left + span, top + span
+
+    def load_images(self, sequence, frame_ids, *, crop=None):
         if sequence not in self._captures:
             # Limit decoder buffers per persistent DataLoader worker.
             if len(self._captures) >= 4:
@@ -90,13 +110,14 @@ class MovingDroneDataset(BaseSequenceDataset):
             if not ok:
                 raise OSError(f'Cannot decode {sequence}/video.mp4 frame {frame_id}')
             self._captures[sequence][1] = frame_id + 1
-            frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+            x0, y0, x1, y1 = _crop_bounds(frame.shape[:2], crop)
+            frame = cv2.resize(frame[y0:y1, x0:x1], (width, height), interpolation=cv2.INTER_AREA)
             image = torch.from_numpy(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             image = image.permute(2, 0, 1).float() / 255
             images.append(self.transform(image) if self.transform is not None else image)
         return torch.stack(images)
 
-    def load_requested_fields(self, sequence, frame_ids):
+    def load_requested_fields(self, sequence, frame_ids, *, crop=None):
         if self.output == "rgb":
             return {}
         poses = self.load_poses(sequence)
@@ -109,14 +130,14 @@ class MovingDroneDataset(BaseSequenceDataset):
                 return {k: v[0] for k, v in values.items()} if self.mode == "frame" else values
 
         relative_poses = (torch.linalg.inv(pose_mats[:1]) @ pose_mats).float()
-        K = self.scaled_intrinsics(sequence)
+        K = self.scaled_intrinsics(sequence, crop=crop)
         intrinsics = K.expand(len(frame_ids), -1, -1).clone()
         if self.output == "training":
             directory = sequence / 'depth'
             cache = self.scene_cache[sequence]
             if 'depth_scale' not in cache:
                 cache['depth_scale'] = float(json.loads((directory / 'metadata.json').read_text())['scale_m_per_unit'])
-            depths = np.stack([_depth_png(directory / f'depth_{i:06d}.png', self.image_size) for i in frame_ids])
+            depths = np.stack([_depth_png(directory / f'depth_{i:06d}.png', self.image_size, crop) for i in frame_ids])
             return dict(poses=relative_poses, absolute_poses=pose_mats, depth=torch.from_numpy(depths) * cache['depth_scale'],
                         K=intrinsics, **{f'satellite_{k}': v for k, v in self.load_dop(sequence).items()})
 
@@ -170,15 +191,16 @@ class MovingDroneDataset(BaseSequenceDataset):
             )
         return cache["intrinsics"]
 
-    def scaled_intrinsics(self, sequence):
+    def scaled_intrinsics(self, sequence, *, crop=None):
         native_h, native_w, raw_K = self.load_intrinsics(sequence)
         out_h, out_w = self.image_size
-        sx, sy = out_w / native_w, out_h / native_h
+        x0, y0, x1, y1 = _crop_bounds((native_h, native_w), crop)
+        sx, sy = out_w / (x1 - x0), out_h / (y1 - y0)
         K = raw_K.clone()
         K[0, 0] *= sx
         K[1, 1] *= sy
-        K[0, 2] = (K[0, 2] + .5) * sx - .5
-        K[1, 2] = (K[1, 2] + .5) * sy - .5
+        K[0, 2] = (K[0, 2] - x0 + .5) * sx - .5
+        K[1, 2] = (K[1, 2] - y0 + .5) * sy - .5
         return K
 
     def get_scene_metadata(self, scene):

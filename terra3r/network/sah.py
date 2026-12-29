@@ -46,8 +46,8 @@ def chunk_axes(phi):
 
 
 @torch.no_grad()
-def _project_keys(xy, prior, reference_up, agl_px, focal, grid_hw):
-    """Project the map plane to continuous (row, column) offsets from the principal point."""
+def _project_keys(xy, prior, reference_up, agl_px, focal, image_hw, patch_size, reference_K=None):
+    """Project the map plane to continuous patch offsets from the image centre."""
     # Preserve the prior's heading convention while using the visual estimate of tilt.
     up = F.normalize(reference_up.float(), dim=0)
     ref = horizontal_reference(prior[:3])
@@ -57,10 +57,19 @@ def _project_keys(xy, prior, reference_up, agl_px, focal, grid_hw):
     # Horizontal distances and height share the same map-pixel unit, so GSD cancels.
     xyz = local[..., :1] * right + local[..., 1:] * down - agl_px * up
     depth = xyz[..., 2]
+    h, w = image_hw
+    if reference_K is None:
+        uv = xyz[..., :2] * focal / depth.clamp_min(1e-6)[..., None]
+    else:
+        # K is in resized pixel coordinates. RoPE and PE share a centred query grid.
+        with torch.autocast(device_type=xy.device.type, enabled=False):
+            size = xyz.new_tensor((w, h))
+            pixel = xyz @ reference_K[:2].float().T
+            pixel = pixel / depth.clamp_min(1e-6)[..., None]
+            uv = (pixel - (size - 1) * .5) / size
     # Keep context outside the image for noisy priors, but bound phases near the horizon.
-    uv = xyz[..., :2] * focal / depth.clamp_min(1e-6)[..., None]
     u, v = uv.clamp(-1., 1.).unbind(-1)
-    rows, cols = grid_hw
+    rows, cols = h // patch_size, w // patch_size
     return torch.stack((v * rows, u * cols), -1), depth > 0
 
 
@@ -112,14 +121,15 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_gates.copy_(satellite_gates)
 
     def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, focal, image_hw, uav, uav_pos,
-                *, matching):
+                *, matching, reference_K=None):
         prior = prior.reshape(8).float()
         direction = prior[3:5]
         grid_hw = tuple(size // self.patch_size for size in image_hw)
         agl_px = agl_px.float().reshape(()).clamp_min(1e-3)
         # One-based (row, column) indices to zero-based pixel centres.
         xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
-        key_pos, in_front = _project_keys(xy, prior, reference_up, agl_px, focal, grid_hw)
+        key_pos, in_front = _project_keys(xy, prior, reference_up, agl_px, focal, image_hw,
+                                          self.patch_size, reference_K)
         # RoPE uses centred patch units. The shared MLP uses fractions of the image.
         extent = key_pos.new_tensor(grid_hw)
         query_pos = uav_pos.float() - (extent + 1) / 2

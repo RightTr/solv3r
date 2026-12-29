@@ -1,4 +1,4 @@
-"""Pose priors for satellite cropping, with optional training noise."""
+"""Pose priors for satellite cropping, with shared training and validation noise."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -49,7 +49,7 @@ def crop_sample(images, crop, prior, patch_size):
 
 
 class PriorAssistedInitializer:
-    """Choose a satellite crop from a prior; noise is opt-in for training."""
+    """Training and validation share one prior distribution. Inference defaults to zero noise."""
     def __init__(self, manager: SatelliteCropManager, *, seed=42, xy_noise_max_m=0.,
                  heading_noise_max_deg=0., agl_relative_noise_max=0.,
                  tilt_noise_max_deg=0., ground_z=0., initial_padding_m=None):
@@ -64,22 +64,11 @@ class PriorAssistedInitializer:
             raise ValueError('Prior noise limits must be finite and non-negative')
         self.initial_padding_m = self.xy_noise_max_m if initial_padding_m is None else initial_padding_m
 
-    def initialize(self, prior: InitialPosePrior, image_hw, *, validation=False, mode='all') -> tuple[SatelliteCrop | None, InitialPosePrior]:
+    def initialize(self, prior: InitialPosePrior, image_hw) -> tuple[SatelliteCrop | None, InitialPosePrior]:
         xy = torch.as_tensor(prior.xy, device=self.manager.image.device, dtype=torch.float64)
         u, v, yaw_noise, roll_noise, pitch_noise, height_noise = torch.rand(
             6, generator=self.generator, dtype=torch.float64).tolist()
-        # Neutral draws keep the other prior components exact without changing crop padding.
-        if mode != 'all':
-            if mode != 'xy':
-                u = 0.
-            if mode != 'yaw':
-                yaw_noise = .5
-            if mode != 'tilt':
-                roll_noise = pitch_noise = .5
-            if mode != 'agl':
-                height_noise = .5
-        # Equal probability per metre during training. Preserve the seeded validation priors.
-        radius = self.xy_noise_max_m * (math.sqrt(u) if validation else u)
+        radius = self.xy_noise_max_m * u
         angle = math.tau * v
         xy = xy + xy.new_tensor((radius * math.cos(angle), radius * math.sin(angle)))
         heading = prior.heading + (2 * yaw_noise - 1) * self.heading_noise_max

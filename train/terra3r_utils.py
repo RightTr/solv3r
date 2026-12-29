@@ -6,6 +6,7 @@ import json
 import random
 import shutil
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from safetensors.torch import load_file
@@ -17,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_matching_projection_rope_v10'
+_ARCHITECTURE = 'terra_ortho_optional_intrinsics_v11'
 
 
 def remap_checkpoint(state_dict):
@@ -46,18 +47,27 @@ def keep_frozen_eval(model):
     model.satellite_encoder.backbone.eval()
 
 
+def _patch_embed_weights(weights):
+    """The original v11 convolution has the same parameters as PatchEmbed.proj."""
+    if 'ray_embed.weight' not in weights:
+        return weights
+    rename = {'ray_embed.weight': 'ray_embed.proj.weight', 'ray_embed.bias': 'ray_embed.proj.bias'}
+    return {rename.get(k, k): v for k, v in weights.items()}
+
+
 def load_model_weights(model, weights, *, warm_start=False):
-    """Allow complete new SAH modules to start from scratch only when training."""
-    missing, _ = model.load_state_dict(weights, strict=False)
+    """Allow complete new modules to start from scratch only when training."""
+    missing, _ = model.load_state_dict(_patch_embed_weights(weights), strict=False)
     if not missing:
         return
     if warm_start:
-        # v7 lacks all three additions. Earlier checkpoints may also lack the height head.
+        # v10 lacks the ray embedding. v7 also lacks the spatial SAH readout.
+        rays = {'ray_embed.' + k for k in model.ray_embed.state_dict()}
         keys = model.alignment_head.state_dict()
         added = {'alignment_head.' + k for k in keys
                  if k == 'match_scale' or k.startswith(('position_mlp.', 'spatial_blocks.'))}
         height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
-        if set(missing) in (added, added | height):
+        if set(missing) in (rays, rays | added, rays | added | height):
             return
     raise RuntimeError(f'Missing checkpoint weights: {missing}')
 
@@ -80,6 +90,15 @@ def load_base(model, path):
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 
+class WindowInputs(NamedTuple):
+    x0: torch.Tensor
+    pos: torch.Tensor
+    anchors: torch.Tensor
+    reference_K: torch.Tensor | None
+    encoded: dict
+    mask: torch.Tensor
+
+
 def window_inputs(model, sample):
     images = sample['rgb']
     h, w = images.shape[-2:]
@@ -89,39 +108,37 @@ def window_inputs(model, sample):
         features = window_features(model, images, stream.feature_tail if stream else None)
         if stream:
             stream.feature_tail = features[stream.next_step:].clone()
-    x0 = torch.cat((model.view_tokens(len(images)), features), 1).float()
+    intrinsics = sample.get('K')
+    reference_K = None
+    if intrinsics is not None:
+        intrinsics = intrinsics.to(device=images.device, dtype=torch.float32)
+        if intrinsics.shape not in ((3, 3), (len(images), 3, 3)):
+            raise ValueError('K must have shape [3,3] or [frames,3,3]')
+        reference_K = intrinsics if intrinsics.ndim == 2 else intrinsics[0]
+    x0 = model.uav_tokens(images, features, intrinsics)
     pos = model.rope_positions(len(images), h, w, images.device)
-    return x0, pos, *satellite_inputs(model, sample)
 
-
-def satellite_inputs(model, sample):
     encoder = model.satellite_encoder
     encoded = encoder(sample['satellite'].shape[-2:], sample['satellite_context'],
                       tuple(map(tuple, sample['tile_ids'])), sample['tile_slots'], sample.get('tile_memory'))
     mask = encoder.tile_mask(encoded, sample['satellite_patch_mask'])
-    return encoded, mask
+    return WindowInputs(x0, pos, features, reference_K, encoded, mask)
 
 
-def run_window(model, sample, inputs, steps, *, offset=None, supervised=False, cache=None, cross_metrics=None,
-               alignment_only=False):
+def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None):
     """Share the solver and alignment readout across training, validation and inference."""
-    x0, pos, encoded, mask = inputs
-    # Transfer residuals onto the new reference and camera tokens.
-    initial = x0
-    if offset is not None:
-        initial = x0.clone()
-        initial[:len(offset)] += offset
-    z, sat, coords = model.solve(x0, pos, encoded, mask, steps, initial_z=initial,
+    x0, pos, anchors, reference_K, encoded, mask = inputs
+    z, sat, coords = model.solve(x0, pos, encoded, mask, steps, offset=sample.get('overlap_offset'),
                                  cross_metrics=cross_metrics, cache=cache)
-    if not supervised and not alignment_only:
+    if not supervised:
         model.satellite_encoder.remember(encoded, sat, mask)
     # The primary loss supervises all frames. SAH always reads only frame zero.
     frames = len(z) if supervised else 1
     with torch.set_grad_enabled(supervised and torch.is_grad_enabled()):
-        matching = model.decode_matching(z[:frames], sat, x0[:frames], encoded, coords)
+        matching = model.decode_matching(z[:frames], sat, anchors[:frames], encoded, coords)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                matching=matching, alignment_only=alignment_only)
+                                matching=matching, reference_K=reference_K)
     if supervised:
         pred['geo_state']['matching'] = matching
     elif 'overlap_offset' in sample:
@@ -130,7 +147,7 @@ def run_window(model, sample, inputs, steps, *, offset=None, supervised=False, c
 
 
 def predict(model, sample, steps=16):
-    return run_window(model, sample, window_inputs(model, sample), steps, offset=sample.get('overlap_offset'))[0]
+    return run_window(model, sample, window_inputs(model, sample), steps)[0]
 
 
 class WindowInference:
@@ -146,7 +163,8 @@ class WindowInference:
         if features is None:
             features = window_features(self.model, images, self.feature_tail)
         sample = crop_sample(images, crop, prior, self.model.patch_size)
-        sample.update(tile_memory=self.tile_memory, uav_features=features, overlap_offset=self.overlap_offset)
+        sample.update(K=prior.intrinsics, tile_memory=self.tile_memory, uav_features=features,
+                      overlap_offset=self.overlap_offset)
         output = self.infer(self.model, sample, self.calls)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.options)
         self.feature_tail = features[-OVERLAP:].clone()
@@ -168,14 +186,6 @@ class TrainingStep(torch.nn.Module):
             excess = peak_bytes / 2**30 - (self.target_gib - 1)
             self.margin_gib = min(self.target_gib, max(0., self.margin_gib + max(-1., excess)))
 
-    def paired_alignment(self, sample, x0, pos, calls):
-        # Reuse UAV features and warm start, but never mix hidden states from different tile grids.
-        other = crop_sample(sample['rgb'], sample['paired_crop'], sample['paired_prior'], self.model.patch_size)
-        inputs = (x0, pos, *satellite_inputs(self.model, other))
-        cache = ActivationCache(x0.device, 0, calls, 0.)
-        return run_window(self.model, other, inputs, calls, offset=sample.get('overlap_offset'),
-                          cache=cache, alignment_only=True)[0]
-
     def forward(self, sample, step=None):
         ids = sample['frame_ids']
         self.rollout_info = dict(first_frame=int(ids[0]), frame_step=int(ids[1] - ids[0]),
@@ -184,21 +194,20 @@ class TrainingStep(torch.nn.Module):
         sample = move(sample, device)
         model, stream = self.model, sample.get('stream')
         inputs = window_inputs(model, sample)
-        x0, pos, encoded, mask = inputs
+        x0, encoded, mask = inputs.x0, inputs.encoded, inputs.mask
+        self.rollout_info['has_intrinsics'] = inputs.reference_K is not None
         calls = self.args.solver_calls
-        paired = self.paired_alignment(sample, x0, pos, calls) if 'paired_crop' in sample else None
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
-        pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
-                                  offset=sample.get('overlap_offset'))
+        pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache)
         self.rollout_info.update(active_tiles=len(encoded['ids']), solver_cache_gib=round(cache.budget / 2**30, 3),
                                  cached_calls=cache.cached, attention_cache_calls=cache.attention_calls,
                                  checkpointed_calls=calls-cache.cached)
         canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
         end = self.args.noise_steps
         weight = 1. if step is None or step >= end else 0.1 + 0.9 * (step - 1) / (end - 1)
-        self.rollout_info.update(projection_weight=weight, dual_gsd=paired is not None)
-        losses = self.criterion(pred, sample, canonical=canonical, projection_weight=weight, paired=paired)
+        self.rollout_info['projection_weight'] = weight
+        losses = self.criterion(pred, sample, canonical=canonical, projection_weight=weight)
         if stream is not None:
             self.rollout_info.update(stream_window=stream.index, stream_overlap=stream.overlap,
                                      xy_prior_error_m=stream.prior_error_m,
@@ -240,7 +249,7 @@ def load_training_state(path, model, criterion, optimizer, scheduler, args, rank
         args.noise_steps = old.get('noise_steps', 0)
     if old['canonical_options'] != args.canonical_options:
         raise ValueError('Canonical settings changed. Initialize with --checkpoint instead of --resume.')
-    model.load_state_dict(state['model'])
+    model.load_state_dict(_patch_embed_weights(state['model']))
     criterion.load_state_dict(state['criterion'])
     optimizer.load_state_dict(state['optimizer'])
     scheduler.load_state_dict(state['scheduler'])
@@ -257,7 +266,7 @@ def configure_trainable(model):
     sat = model.satellite_encoder
     for module in (sat.output_projection, sat.view_token, sat.history_proj, model.refiner,
                    model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
-                   model.ray_head, model.depth_head, model.camera_head, model.matching_head):
+                   model.ray_embed, model.ray_head, model.depth_head, model.camera_head, model.matching_head):
         module.requires_grad_(True)
 
 
@@ -306,6 +315,7 @@ def build_optimizer(model, args):
         group('satellite_height', args.height_lr, model.satellite_height_head),
         group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates),
         group('matching_head', args.qkv_lr, model.matching_head),
+        group('ray_embed', args.qkv_lr, model.ray_embed),
     ]
     optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay, fused=params[0].is_cuda)
     return optimizer, params

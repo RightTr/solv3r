@@ -10,10 +10,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from .block import SolverBlock, SatelliteCrossBlock
-from .cameras import pose_enc_to_extri_intri
+from .cameras import pixel_grid, pose_enc_to_extri_intri
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead, alignment_mlp
-from .layers import recompute
+from .layers import PatchEmbed, recompute
 from .matching import SatelliteMatchingHead
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
@@ -57,11 +57,27 @@ class Terra3RNetwork(nn.Module):
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
         self.matching_head = SatelliteMatchingHead(embed_dim)
+        # Pi3X conditions DINO patch tokens with a zero-initialized projection of camera-plane XY.
+        self.ray_embed = PatchEmbed(patch_size=patch_size, in_chans=2, embed_dim=embed_dim)
+        nn.init.zeros_(self.ray_embed.proj.weight)
+        nn.init.zeros_(self.ray_embed.proj.bias)
 
     # ------------------------------------------------------------------ inputs
     def encode_images(self, images):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder.encode_rgb(images)
+
+    def uav_tokens(self, images, features, intrinsics=None):
+        """Condition only Solver patches. Keep the cached DINO anchors unchanged."""
+        patches = features.float()
+        if intrinsics is not None:
+            h, w = images.shape[-2:]
+            # Integer pixel centres match our resized K. A +0.5 grid would also require shifting K.
+            with torch.autocast(device_type=images.device.type, enabled=False):
+                pixels = pixel_grid(images[0, 0].float()).reshape(-1, 3).T
+                rays = torch.linalg.inv(intrinsics.float())[..., :2, :] @ pixels
+            patches = patches + self.ray_embed(rays.reshape(-1, 2, h, w))
+        return torch.cat((self.view_tokens(len(images)), patches), dim=1)
 
     def view_tokens(self, S):
         """Camera and register tokens (S, 5, C); view 0 is the reference."""
@@ -74,30 +90,23 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
-    def decode_matching(self, z, sat, x0, encoded, coords):
+    def decode_matching(self, z, sat, anchors, encoded, coords):
         start = self.patch_start_idx
-        descriptors = self.matching_head(z[:, start:], sat[0, 1:], x0[:, start:], encoded['anchor_features'])
+        descriptors = self.matching_head(z[:, start:], sat[0, 1:], anchors, encoded['anchor_features'])
         descriptors['xy'] = coords[0, 1:].flip(-1).long() - 1
         return descriptors
 
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, matching,
-                       alignment_only=False):
+                       reference_K=None):
         """Jointly refine XY, yaw and AGL using fixed solver tokens."""
-        if alignment_only:
-            # The second GSD needs only camera/geometry tokens, never dense rays, depth or DSM.
-            features, geometry = self.ray_head.geometry_tokens(z, pos, self.patch_start_idx)
-            output = self.decode_geometry(geometry, self.camera_head(features[:, 0]))
-        else:
-            output = self.decode(z, *image_hw, pos)
+        output = self.decode(z, *image_hw, pos)
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
         xy, yaw, agl = self.alignment_head(
             sat[:, :1], patches, positions, valid, prior, output['reference_up'], agl_px,
             output['reference_focal'], image_hw, z[:1, self.patch_start_idx:], pos[:1, self.patch_start_idx:],
-            matching=matching)
+            matching=matching, reference_K=reference_K)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
-        if alignment_only:
-            return dict(geo_state={'phi': phi}, frame_gravity_camera=output['frame_gravity_camera'])
         # Only the satellite height decoder uses the local DINO skip.
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
         height = self.satellite_height_head.tiled_height(
@@ -115,11 +124,16 @@ class Terra3RNetwork(nn.Module):
         uav = block.global_attn(frame.reshape(batch, views * patches, dim), block.g_global)
         return block._rescale(uav).reshape(batch, views, patches, dim), satellite
 
-    def solve(self, x0, pos, encoded, satellite_mask, calls, *, initial_z=None, cross_metrics=None, cache=None):
-        """Solve one window, injecting static DINO tokens at each iteration and tile history once."""
+    def solve(self, x0, pos, encoded, satellite_mask, calls, *, offset=None, cross_metrics=None, cache=None):
+        """Inject the same conditioned UAV tokens at each iteration and tile history once."""
         base, satellite_pos = self.satellite_encoder.tile_tokens(encoded, self.position_getter)
         satellite = self.satellite_encoder.restore(encoded, base)
-        z = (x0 if initial_z is None else initial_z).unsqueeze(0)
+        # Carry only the recurrent residual. Every iteration still injects the original x0.
+        z = x0
+        if offset is not None:
+            z = x0.clone()
+            z[:len(offset)] += offset
+        z = z.unsqueeze(0)
         pos = pos.unsqueeze(0)
         norm = self.block.inj_norm
         uav_inj = self.block.inj(norm(x0))
@@ -150,7 +164,7 @@ class Terra3RNetwork(nn.Module):
         # Keep the small C2W rotation in FP32 even under autocast.
         up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
         gravity = F.normalize(up_world.mean(0), dim=-1)
-        # Use camera 0's predicted tilt and normalized focal lengths for map projection.
+        # SAH always uses predicted tilt. Its fallback focal lengths come from frame zero.
         reference_up = (c2w[0, :3, :3].detach() * gravity.detach()[:, None]).sum(0)
         return {
             "gravity": gravity, "log_scale": log_scale,

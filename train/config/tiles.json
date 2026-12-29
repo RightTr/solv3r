@@ -13,7 +13,6 @@
     "stride": 6,
     "max_frame_step": 5,
     "tile_gsd_range": [0.15, 0.30],
-    "dual_gsd_probability": 0.15,
     "image_size": [
       252,
       448
@@ -52,8 +51,7 @@
       "first_xy": 1.0,
       "first_yaw": 0.5,
       "relative_camera_xy": 1.0,
-      "point_3d": 1.0,
-      "gsd_consistency": 0.1
+      "point_3d": 1.0
     },
     "geometry_weights": {
       "point_weight": 10.0,
@@ -75,7 +73,7 @@
     "crop_expansion_ratio": 1.1,
     "crop_padding_m": 0.0,
     "initial_padding_m": 20.0,
-    "xy_noise_max_m": 20.0,
+    "xy_noise_max_m": 10.0,
     "heading_noise_max_deg": 20.0,
     "tilt_noise_max_deg": 10.0,
     "agl_relative_noise_max": 0.2,

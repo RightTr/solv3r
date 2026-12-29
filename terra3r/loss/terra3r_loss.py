@@ -15,11 +15,11 @@ class Terra3RLoss(nn.Module):
         self.alignment_weights = alignment_weights
         self.canonical_options = canonical_options
 
-    def forward(self, outputs, targets, *, canonical=None, projection_weight=1., paired=None):
+    def forward(self, outputs, targets, *, canonical=None, projection_weight=1.):
         if canonical is None:
             canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **self.canonical_options)
         alignment = satellite_loss(outputs, targets, self.alignment_weights, canonical=canonical,
-                                   projection_weight=projection_weight, paired=paired)
+                                   projection_weight=projection_weight)
         height = satellite_height_loss(outputs['geo_state']['satellite_height'], targets)
         geometry = relative_geometry_loss(outputs, targets, canonical=canonical,
                                           canonical_options=self.canonical_options, **self.geometry_weights)

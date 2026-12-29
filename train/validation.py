@@ -270,9 +270,10 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
     return metrics
 
 
-def _evaluate_window(model, criterion, sample, inputs, calls, canonical):
+def _evaluate_window(model, criterion, sample, calls, canonical):
     """Decode once after the configured solver iterations."""
     cross = {}
+    inputs = window_inputs(model, sample)
     pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross)[0]
     losses = criterion(pred, sample)
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
@@ -287,8 +288,7 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     for sample in tqdm(loader, desc='Validation', unit='window', leave=False):
         sample = move(sample, device)
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            records.append(_evaluate_window(model, criterion, sample, window_inputs(model, sample),
-                                            args.solver_calls, args.canonical_options))
+            records.append(_evaluate_window(model, criterion, sample, args.solver_calls, args.canonical_options))
 
     report = dict(step=step, results=[])
     if records:

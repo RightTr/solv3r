@@ -1,5 +1,4 @@
 """First-camera localization, relative XY and map-plane heights in crop pixels."""
-import math
 import torch
 import torch.nn.functional as F
 
@@ -23,25 +22,8 @@ def _first_yaw(outputs, targets):
         return F.normalize(targets['satellite_axes_xy'].float() @ (to_world[:2] @ ref), dim=0)
 
 
-def gsd_consistency(outputs, paired, targets):
-    """Compare physical scale, camera-frame gravity and map XY across two pixel grids."""
-    a, b = targets['satellite_crop'], targets['paired_crop']
-    phi, other = outputs['geo_state']['phi'], paired['geo_state']['phi']
-    scale = (phi[5] - other[5] - math.log(b.gsd / a.gsd)).abs()
-    gravity = (outputs['frame_gravity_camera'] - paired['frame_gravity_camera']).norm(dim=-1).mean()
-
-    def map_xy(crop, xy):
-        transform = crop.pixel_to_global.to(xy.device)
-        return transform[:2, :2] @ xy.double() + transform[:2, 2]
-
-    delta = (map_xy(a, phi[6:8]) - map_xy(b, other[6:8])).float()
-    unit_m = SAH_XY_UNIT * math.sqrt(a.gsd * b.gsd)
-    xy = F.smooth_l1_loss(delta / unit_m, torch.zeros_like(delta), beta=.01)
-    return scale, gravity, xy
-
-
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None,
-                   projection_weight=1., paired=None):
+                   projection_weight=1.):
     """Only the first camera supervises the shared XY and yaw."""
     weights = weights or {}
     phi = activate_phi(outputs['geo_state']['phi'])
@@ -84,12 +66,7 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     metrics['point_height_mae_m'] = (points[:, 2].detach() - height).abs().sum() * gsd / max(height.numel(), 1)
     direct = sum(weights.get(k, 1.) * losses[k] for k in ('first_xy', 'first_yaw', 'first_agl'))
     projected = sum(weights.get(k, 1.) * losses[k] for k in ('relative_camera_xy', 'point_3d'))
-    total = direct + projection_weight * projected
-    if paired is not None:
-        scale_gap, gravity_gap, xy_gap = gsd_consistency(outputs, paired, targets)
-        metrics.update(gsd_scale=scale_gap, gsd_gravity=gravity_gap, gsd_xy=xy_gap)
-        total = total + weights.get('gsd_consistency', .1) * (scale_gap + gravity_gap + xy_gap)
-    metrics['sat_total'] = total
+    metrics['sat_total'] = direct + projection_weight * projected
     return metrics
 
 
