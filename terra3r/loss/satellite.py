@@ -1,9 +1,9 @@
-"""First-camera localization, relative XY and map-plane heights in crop pixels."""
+"""First-camera localization and joint camera/point projection in crop pixels."""
 import torch
 import torch.nn.functional as F
 
 from ..network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
-from ..network.sah import SAH_XY_UNIT, activate_phi, chunk_axes, horizontal_reference
+from ..network.sah import SAH_XY_UNIT, activate_phi, horizontal_reference, satellite_projection
 
 
 def _pixel_loss(pred, target, beta):
@@ -24,38 +24,33 @@ def _first_yaw(outputs, targets):
 
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None,
                    projection_weight=1.):
-    """Only the first camera supervises the shared XY and yaw."""
+    """Supervise the first pose directly and the whole window in map coordinates."""
     weights = weights or {}
-    phi = activate_phi(outputs['geo_state']['phi'])
+    raw_phi = outputs['geo_state']['phi']
+    phi = activate_phi(raw_phi)
     if canonical is None:
         canonical = canonicalize_geometry(outputs['world_points'], outputs['pose_enc'], **(canonical_options or {}))
     camera_gt = targets['satellite_camera_pixels'].float()
-    origin = camera_gt[0]
-    yaw = _first_yaw(outputs, targets)
+    valid = torch.isfinite(camera_gt).all(-1)
     gsd = targets['satellite_gsd'].float()
     agl_px = outputs['geo_state']['agl_px']
     gt_agl_px = targets['agl_gt_px']
 
-    # Keep horizontal offsets in the GT heading frame, independent of SAH XY/yaw.
-    axes = chunk_axes(torch.cat((phi[:3], yaw)))
-    scale = phi[5].exp()
-    relative_gt = camera_gt[1:] - origin
-    valid = torch.isfinite(relative_gt).all(-1)
+    # Use the same predicted map projection as validation, including the first camera.
+    project = satellite_projection(raw_phi)
     mask = targets['satellite_point_mask'].bool()
-    # Both point clouds start at camera 0. Lift each Z by its own camera height.
+    # Heights share the map reference plane. XY is absolute in the crop.
     height = targets['satellite_point_height_px'][mask].float() + gt_agl_px
-    xy = targets['satellite_point_pixels'][mask].float() - origin
-    point_gt = torch.cat((xy, height[:, None]), -1)
-    with torch.autocast(device_type=phi.device.type, enabled=False):
-        cameras = scale * (canonical['cameras'][1:][valid].float() @ axes[:2].T)
-        local = canonical['points'][mask].float()
-        points = scale * (local @ axes.T)
-        points[:, 2] += agl_px
+    point_gt = torch.cat((targets['satellite_point_pixels'][mask].float(), height[:, None]), -1)
+    cameras = project(canonical['cameras'][valid])
+    local = canonical['points'][mask].float()
+    z = phi[5].exp() * (local * phi[:3]).sum(-1) + agl_px
+    points = torch.cat((project(local), z[:, None]), -1)
     losses = {
         'first_agl': F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1),
-        'first_xy': F.smooth_l1_loss(phi[6:8] / SAH_XY_UNIT, origin / SAH_XY_UNIT, beta=delta),
-        'first_yaw': (phi[3:5] - yaw).norm(),
-        'relative_camera_xy': _pixel_loss(cameras, relative_gt[valid], delta),
+        'first_xy': F.smooth_l1_loss(phi[6:8] / SAH_XY_UNIT, camera_gt[0] / SAH_XY_UNIT, beta=delta),
+        'first_yaw': (phi[3:5] - _first_yaw(outputs, targets)).norm(),
+        'camera_xy': _pixel_loss(cameras, camera_gt[valid], delta),
         'point_3d': _pixel_loss(points, point_gt, delta),
     }
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
@@ -63,9 +58,9 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
     metrics['refined_agl_error_m'] = error_px * gsd
     metrics['agl_rel_error'] = error_px / gt_agl_px
-    metrics['point_height_mae_m'] = (points[:, 2].detach() - height).abs().sum() * gsd / max(height.numel(), 1)
+    metrics['point_height_mae_m'] = (z.detach() - height).abs().sum() * gsd / max(height.numel(), 1)
     direct = sum(weights.get(k, 1.) * losses[k] for k in ('first_xy', 'first_yaw', 'first_agl'))
-    projected = sum(weights.get(k, 1.) * losses[k] for k in ('relative_camera_xy', 'point_3d'))
+    projected = sum(weights.get(k, 1.) * losses[k] for k in ('camera_xy', 'point_3d'))
     metrics['sat_total'] = direct + projection_weight * projected
     return metrics
 

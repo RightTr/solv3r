@@ -50,7 +50,7 @@
       "first_agl": 0.5,
       "first_xy": 1.0,
       "first_yaw": 0.5,
-      "relative_camera_xy": 1.0,
+      "camera_xy": 1.0,
       "point_3d": 1.0
     },
     "geometry_weights": {
