@@ -11,14 +11,13 @@ from typing import NamedTuple
 import torch
 from safetensors.torch import load_file
 
-from terra3r.network.cameras import canonicalize_geometry
 from terra3r.network.layers import ActivationCache
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v14'
+_ARCHITECTURE = 'terra_ortho_geometry_v15'
 
 
 def remap_checkpoint(state_dict):
@@ -75,7 +74,8 @@ def load_model_weights(model, weights, *, warm_start=False):
         added = {'alignment_head.' + k for k in keys
                  if k.startswith(('position_mlp.', 'spatial_blocks.'))}
         height = {'alignment_head.' + k for k in keys if k.startswith('agl_head.')}
-        if set(missing) in (rays, rays | added, rays | added | height):
+        chunk = {'alignment_head.' + k for k in keys if k.startswith(('temporal.', 'residual_proj.', 'height_proj.'))}
+        if set(missing) in (chunk, chunk | rays, chunk | rays | added, chunk | rays | added | height):
             return
     raise RuntimeError(f'Missing checkpoint weights: {missing}')
 
@@ -130,23 +130,24 @@ def window_inputs(model, sample):
     return WindowInputs(x0, pos, intrinsics, encoded, mask)
 
 
-def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None):
+def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None, canonical_options=None):
     """Share the solver and alignment readout across training, validation and inference."""
-    x0, pos, intrinsics, encoded, mask = inputs
+    x0, pos, _, encoded, mask = inputs
     z, sat, coords = model.solve(x0, pos, encoded, mask, steps, offset=sample.get('overlap_offset'),
                                  cross_metrics=cross_metrics, cache=cache)
     if not supervised:
         model.satellite_encoder.remember(encoded, sat, mask)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                supervised=supervised, intrinsics=intrinsics)
+                                supervised=supervised, canonical_options=canonical_options)
     if not supervised and 'overlap_offset' in sample:
         pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
     return pred, z, sat
 
 
 def predict(model, sample, steps=16):
-    return run_window(model, sample, window_inputs(model, sample), steps)[0]
+    return run_window(model, sample, window_inputs(model, sample), steps,
+                      canonical_options=sample.get('canonical_options'))[0]
 
 
 class WindowInference:
@@ -162,10 +163,10 @@ class WindowInference:
         if features is None:
             features = window_features(self.model, images, self.feature_tail)
         sample = crop_sample(images, crop, prior, self.model.patch_size)
-        sample.update(K=prior.intrinsics, tile_memory=self.tile_memory, uav_features=features,
+        sample.update(K=prior.intrinsics, canonical_options=self.options, tile_memory=self.tile_memory, uav_features=features,
                       overlap_offset=self.overlap_offset)
         output = self.infer(self.model, sample, self.calls)
-        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **self.options)
+        canonical = output['canonical']
         self.feature_tail = features[-OVERLAP:].clone()
         self.overlap_offset = output.get('overlap_offset')
         return sample, output, canonical, observe(output, crop, canonical)
@@ -198,11 +199,12 @@ class TrainingStep(torch.nn.Module):
         calls = self.args.solver_calls
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
-        pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache)
+        pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
+                                  canonical_options=self.args.canonical_options)
         self.rollout_info.update(active_tiles=len(encoded['ids']), solver_cache_gib=round(cache.budget / 2**30, 3),
                                  cached_calls=cache.cached, attention_cache_calls=cache.attention_calls,
                                  checkpointed_calls=calls-cache.cached)
-        canonical = canonicalize_geometry(pred['world_points'], pred['pose_enc'], **self.args.canonical_options)
+        canonical = pred['canonical']
         end = self.args.noise_steps
         weight = 1. if step is None or step >= end else 0.1 + 0.9 * (step - 1) / (end - 1)
         self.rollout_info['projection_weight'] = weight

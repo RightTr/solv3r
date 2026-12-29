@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .block import SolverBlock, SatelliteCrossBlock
-from .cameras import pixel_grid, pose_enc_to_extri_intri
+from .cameras import canonicalize_geometry, pixel_grid, pose_enc_to_extri_intri
 from .dinov2 import DinoV2Encoder
 from .heads import CameraHead, DecoderHead, alignment_mlp
 from .layers import PatchEmbed, recompute
@@ -89,16 +89,20 @@ class Terra3RNetwork(nn.Module):
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, supervised=False,
-                       intrinsics=None):
-        """Jointly refine XY, yaw and AGL using fixed solver tokens."""
-        output = self.decode(z, *image_hw, pos, intrinsics=intrinsics)
-        reference_K = intrinsics[0] if intrinsics is not None and intrinsics.ndim == 3 else intrinsics
+                       canonical_options=None):
+        """Read all views in one canonical frame, with the same scale as the losses."""
+        output = self.decode(z, *image_hw, pos)
+        canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **(canonical_options or {}))
+        output['canonical'] = canonical
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
-        frames = len(z) if supervised else 1
+        # Patch centres use the same bilinear convention as matching_labels.
+        grid = tuple(n // self.patch_size for n in image_hw)
+        points = F.interpolate(canonical['points'].movedim(-1, 1), size=grid, mode='bilinear',
+                               align_corners=False).flatten(2).transpose(1, 2)
         xy, yaw, agl, matching = self.alignment_head(
-            sat[:, :1], patches, positions, valid, prior, output['reference_up'], agl_px,
-            output['reference_focal'], image_hw, z[:frames, self.patch_start_idx:], pos[:1, self.patch_start_idx:],
-            supervised=supervised, reference_K=reference_K)
+            sat[:, :1], patches, positions, valid, prior, agl_px,
+            z[:, self.patch_start_idx:], pos[:, self.patch_start_idx:], z[:, :1],
+            points, output['gravity'], output['log_scale'], supervised=supervised)
         phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
 
         # Only the satellite height decoder uses the local DINO skip.
@@ -157,16 +161,13 @@ class Terra3RNetwork(nn.Module):
         # Keep the small C2W rotation in FP32 even under autocast.
         up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
         gravity = F.normalize(up_world.mean(0), dim=-1)
-        # SAH projects into the first frame using the shared gravity estimate.
-        reference_up = (c2w[0, :3, :3].detach() * gravity.detach()[:, None]).sum(0)
         return {
             "gravity": gravity, "log_scale": log_scale,
-            "reference_up": reference_up,
             "frame_gravity_camera": up_camera,
             "frame_log_scale": frame_log_scale,
         }
 
-    def decode(self, z, H, W, pos, *, intrinsics=None):
+    def decode(self, z, H, W, pos):
         """Decode geometry, including point filtering scores only at inference."""
         S = z.shape[0]
         chunk = self.decode_chunk_size
@@ -182,13 +183,9 @@ class Terra3RNetwork(nn.Module):
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(camera_tokens)
-        # Only SAH needs the reference focal lengths, with predicted FOV as a fallback.
-        c2w, predicted = pose_enc_to_extri_intri(pose_enc.float(), (H, W) if intrinsics is None else None)
-        K = predicted if intrinsics is None else intrinsics
-        reference_K = K[0] if K.ndim == 3 else K
-        focal = reference_K.detach().float().diagonal()[:2]
+        c2w, _ = pose_enc_to_extri_intri(pose_enc.float())
         output = dict(self.decode_geometry(geometry, c2w), world_points=world_points,
-                      depth=depth, rays=rays, pose_enc=pose_enc, reference_focal=focal / focal.new_tensor((W, H)))
+                      depth=depth, rays=rays, pose_enc=pose_enc)
         if not self.training:
             score = conf.squeeze(-1).exp() + 1.
             output.update(depth_conf=score, world_points_conf=score)

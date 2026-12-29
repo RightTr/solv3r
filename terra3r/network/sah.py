@@ -46,34 +46,6 @@ def chunk_axes(phi):
     return torch.stack((c * a + s * b, s * a - c * b, up))
 
 
-@torch.no_grad()
-def _project_keys(xy, prior, reference_up, agl_px, focal, image_hw, patch_size, reference_K=None):
-    """Project the map plane to continuous patch offsets from the image centre."""
-    # Preserve the prior's heading convention while using the visual estimate of tilt.
-    up = F.normalize(reference_up.float(), dim=0)
-    ref = horizontal_reference(prior[:3])
-    right = F.normalize(ref - (ref * up).sum() * up, dim=0)
-    down = torch.cross(right, up, dim=0)
-    local = rotate_xy(xy - prior[6:8], prior[3:5], inverse=True)
-    # Horizontal distances and height share the same map-pixel unit, so GSD cancels.
-    xyz = local[..., :1] * right + local[..., 1:] * down - agl_px * up
-    depth = xyz[..., 2]
-    h, w = image_hw
-    if reference_K is None:
-        uv = xyz[..., :2] * focal / depth.clamp_min(1e-6)[..., None]
-    else:
-        # K is in resized pixel coordinates. Centre the projected positions on the UAV image.
-        with torch.autocast(device_type=xy.device.type, enabled=False):
-            size = xyz.new_tensor((w, h))
-            pixel = xyz @ reference_K[:2].float().T
-            pixel = pixel / depth.clamp_min(1e-6)[..., None]
-            uv = (pixel - (size - 1) * .5) / size
-    # Keep context outside the image for noisy priors, but bound phases near the horizon.
-    u, v = uv.clamp(-1., 1.).unbind(-1)
-    rows, cols = h // patch_size, w // patch_size
-    return torch.stack((v * rows, u * cols), -1), depth > 0
-
-
 class HeightCorrection(nn.Module):
     """Predict a bounded log-height update from the shared SAH readout."""
 
@@ -91,7 +63,7 @@ class HeightCorrection(nn.Module):
 
 
 class SatelliteAlignmentHead(nn.Module):
-    """Update camera XY, yaw and AGL from a single projection-aware readout."""
+    """Estimate one alignment from all frames in the chunk."""
     def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
         super().__init__()
         self.patch_size = patch_size
@@ -103,6 +75,9 @@ class SatelliteAlignmentHead(nn.Module):
         self.spatial_blocks = nn.ModuleList(
             GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=spatial_rope)
             for _ in range(2))
+        self.residual_proj = nn.Linear(2, embed_dim, bias=False)
+        self.height_proj = nn.Linear(1, embed_dim, bias=False)
+        self.temporal = GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, init_values=1.)
         self.delta_head = alignment_mlp(embed_dim, 3)
         self.agl_head = HeightCorrection(embed_dim)
         self.position_mlp = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
@@ -114,34 +89,47 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame.load_state_dict(satellite_frame.state_dict())
         self.final_gates.copy_(satellite_gates)
 
-    def forward(self, view, spatial, pos, mask, prior, reference_up, agl_px, focal, image_hw, uav, uav_pos,
-                *, supervised=False, reference_K=None):
+    def forward(self, view, spatial, pos, mask, prior, agl_px, uav, uav_pos, camera_tokens,
+                patch_points, gravity, log_scale, *, supervised=False):
+        frames, patches, dim = uav.shape
         prior = prior.reshape(8).float()
         direction = prior[3:5]
-        grid_hw = tuple(size // self.patch_size for size in image_hw)
         agl_px = agl_px.float().reshape(()).clamp_min(1e-3)
-        # One-based (row, column) indices to zero-based pixel centres.
-        xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
-        key_pos, in_front = _project_keys(xy, prior, reference_up, agl_px, focal, image_hw,
-                                          self.patch_size, reference_K)
-        # The position MLP uses fractions of the image for both grids.
-        extent = key_pos.new_tensor(grid_hw)
-        query_pos = uav_pos.float() - (extent + 1) / 2
-        coords = torch.cat((query_pos, key_pos), dim=1)
-        local_pe, map_pe = self.position_mlp(coords / extent).split((uav.size(1), spatial.size(1)), dim=1)
 
-        # Project all supervised patches once. Only the first frame has SAH positions.
-        positions = F.pad(query_pos, (0, 0, 1, 0))
-        queries = torch.cat((view, uav.flatten(0, 1)[None]), dim=1)
-        valid = (mask & in_front)[:, None, None, :]
-        readout, q, k = self.final_frame(queries, self.final_gates, mask=valid,
-                                         context=spatial, sah_readout=(positions.size(1), map_pe))
-        matching = matching_descriptors(q, k, len(uav), pos) if supervised else None
-        readout = readout + F.pad(local_pe.to(readout), (0, 0, 1, 0))
-        for block in self.spatial_blocks:
-            readout = block(readout, pos=positions)
+        # A common origin keeps the coordinate channels small even on a large mosaic.
         with torch.autocast(device_type=view.device.type, enabled=False):
-            features = readout[0, 0].float()
+            map_xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
+            map_offsets = (map_xy - prior[6:8]) / SAH_XY_UNIT
+            initial = torch.cat((gravity, direction, log_scale, prior[6:8]))
+            projected = satellite_projection(initial)(patch_points)
+            offsets = (projected - prior[6:8]) / SAH_XY_UNIT
+            # Height above the map plane, in the same pixel units as XY.
+            height = (patch_points * gravity).sum(-1, keepdim=True) * log_scale.exp() + agl_px
+
+        queries = torch.cat((view, uav.flatten(0, 1)[None]), dim=1)
+        readout, q, k, matched = self.final_frame(
+            queries, self.final_gates, mask=mask[:, None, None, :], context=spatial,
+            sah_readout=map_offsets)
+        matching = matching_descriptors(q, k, frames, pos) if supervised else None
+
+        # Express both the lever arm and the correction in the prior heading frame.
+        residual = matched[:, 1:].reshape(frames, patches, 2) - offsets
+        local = rotate_xy(offsets, direction, inverse=True)
+        correction = rotate_xy(residual, direction, inverse=True)
+        tokens = readout[:, 1:].reshape(frames, patches, dim)
+        tokens = tokens + self.position_mlp(local) + self.residual_proj(correction)
+        tokens = tokens + self.height_proj(height / SAH_XY_UNIT)
+
+        # Spatial attention is independent per frame. Only summaries mix across frames.
+        chunk = readout[:, :1]
+        frame_tokens = camera_tokens + chunk
+        tokens = torch.cat((frame_tokens, tokens), dim=1)
+        positions = F.pad(uav_pos, (0, 0, 1, 0))
+        for block in self.spatial_blocks:
+            tokens = block(tokens, pos=positions)
+        summaries = torch.cat((chunk, tokens[:, 0][None]), dim=1)
+        features = self.temporal(summaries)[0, 0].float()
+        with torch.autocast(device_type=view.device.type, enabled=False):
             delta = self.delta_head(features).tanh()
             agl_px = self.agl_head(features, agl_px)
             camera = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_UNIT, direction)

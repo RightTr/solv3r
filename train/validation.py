@@ -274,8 +274,9 @@ def _evaluate_window(model, criterion, sample, calls, canonical):
     """Decode once after the configured solver iterations."""
     cross = {}
     inputs = window_inputs(model, sample)
-    pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross)[0]
-    losses = criterion(pred, sample)
+    pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross,
+                      canonical_options=canonical)[0]
+    losses = criterion(pred, sample, canonical=pred['canonical'])
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
             **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),
             **{k: float(v) for k, v in cross.items()}}

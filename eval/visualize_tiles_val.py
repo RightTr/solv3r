@@ -105,7 +105,8 @@ def plot_tiles(sample, geo, canonical, pred_cameras, pred_pixels, gt_point_pixel
 def render_one(model, sample, resolved, out_dir, max_points, step):
     device = sample['rgb'].device
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
-        pred = predict(model, sample, steps=resolved['args']['solver_calls'])
+        pred = predict(model, dict(sample, canonical_options=resolved['args']['canonical_options']),
+                       steps=resolved['args']['solver_calls'])
     geo = pred['geo_state']
     options = resolved['args']['canonical_options']
     projection = alignment_projection(pred, sample, options)
