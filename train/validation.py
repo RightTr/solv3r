@@ -120,6 +120,12 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
         return result
     delta = predicted[mask] - truth[mask]
     error = delta.norm(dim=-1).mean()
+    seed = pred['geo_state'].get('initial_phi')
+    if seed is not None:
+        seed_xy = satellite_projection(seed)(canonical['cameras'])
+        seed_error = (seed_xy[mask] - truth[mask]).norm(dim=-1).mean()
+        result.update(sah_seed_camera_xy_error_m=float(seed_error * gsd),
+                      sah_joint_xy_gain_m=float((seed_error - error) * gsd))
     result.update(camera_xy_error_px=float(error), refined_camera_xy_error_m=float(error * gsd),
                   camera_trajectory_satellite_xy_rmse_m=float(delta.square().sum(-1).mean().sqrt() * gsd))
     if 'initial_camera_xy_error_m' in result:
@@ -270,14 +276,44 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
     return metrics
 
 
-def _evaluate_window(model, criterion, sample, calls, canonical):
+def xy_probe_positions(sample, radius_m=5.):
+    center = sample['satellite_camera_pixels'][0].float()
+    offsets = center.new_tensor([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
+    return center + offsets * (radius_m / sample['satellite_gsd'])
+
+
+def xy_probe_metrics(pred, sample, positions):
+    center, xm, xp, ym, yp = pred['extra_xy'].float()
+    step = positions[2, 0] - positions[1, 0]
+    response = 1. - torch.stack((xp[0] - xm[0], yp[1] - ym[1])) / step
+    prior = sample['alignment_init'].reshape(8)[6:].float()
+    correction = pred['geo_state']['phi'][6:8].float() - prior
+    return dict(xy_prior_response=float(response.mean()),
+                xy_prior_response_x=float(response[0]), xy_prior_response_y=float(response[1]),
+                xy_perfect_prior_error_m=float((center - positions[0]).norm() * sample['satellite_gsd']),
+                xy_correction_direction_accuracy=float((correction @ (positions[0] - prior)) > 0))
+
+
+def _evaluate_window(model, criterion, sample, calls, canonical, probe_xy=False):
     """Decode once after the configured solver iterations."""
     cross = {}
     inputs = window_inputs(model, sample)
+    positions = xy_probe_positions(sample) if probe_xy else None
     pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross,
-                      canonical_options=canonical)[0]
+                      canonical_options=canonical, extra_xy=positions)[0]
     losses = criterion(pred, sample, canonical=pred['canonical'])
+    if 'initial_phi' in pred['geo_state']:
+        with torch.autocast(device_type=pred['pose_enc'].device.type, enabled=False):
+            phi = pred['geo_state']['phi'].float()
+            camera = pose_enc_to_extri_intri(pred['pose_enc'][:1].float())[0]
+            up = sample['absolute_poses'][0, 2, :3].float() @ camera[0, :3, :3].T
+            if up.norm() > 1e-8:
+                losses['sah_joint_gravity_error_deg'] = torch.rad2deg((phi[:3] @ up).clamp(-1, 1).acos())
+            scale = losses.get('geo_gt_scale_m')
+            if scale is not None and scale > 0:
+                losses['sah_joint_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
+            **(xy_probe_metrics(pred, sample, positions) if probe_xy else {}),
             **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),
             **{k: float(v) for k, v in cross.items()}}
 
@@ -289,7 +325,8 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     for sample in tqdm(loader, desc='Validation', unit='window', leave=False):
         sample = move(sample, device)
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            records.append(_evaluate_window(model, criterion, sample, args.solver_calls, args.canonical_options))
+            records.append(_evaluate_window(model, criterion, sample, args.solver_calls, args.canonical_options,
+                                            probe_xy=bool(getattr(args, 'xy_pair', None))))
 
     report = dict(step=step, results=[])
     if records:

@@ -8,6 +8,7 @@ from copy import deepcopy
 from .block import GatedAttentionBlock
 from .heads import alignment_mlp
 from .matching import matching_descriptors
+from .joint_alignment import fit_alignment, match_candidates
 
 
 SAH_XY_UNIT = 256.  # crop pixels per unit of the translation readout
@@ -44,6 +45,17 @@ def chunk_axes(phi):
     b = torch.cross(up, a, dim=0)
     c, s = phi[3:5].unbind()
     return torch.stack((c * a + s * b, s * a - c * b, up))
+
+
+def refine_alignment(initial, points, q, k, map_xy, mask, patch_size):
+    """One common Sim(3) without Z translation, expressed in the original SAH convention."""
+    scores, cells = match_candidates(k[0, :-1], q[0], map_xy[0], mask[0])
+    axes, scale_xy = fit_alignment(chunk_axes(initial), initial, points, scores, cells, patch_size)
+    up = F.normalize(axes[2], dim=0)
+    ref = horizontal_reference(up)
+    # Re-express heading after tilt, including changes of the horizontal reference axis.
+    yaw = F.normalize(axes[:2] @ ref, dim=0)
+    return torch.cat((up, yaw, scale_xy))
 
 
 class HeightCorrection(nn.Module):
@@ -141,7 +153,9 @@ class SatelliteAlignmentHead(nn.Module):
             camera = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_UNIT, direction)
             c, s = delta[2].cos(), delta[2].sin()
             direction = F.normalize(rotate_xy(torch.stack((c, s)), direction), dim=0)
-        return camera, direction, agl_px, matching
+            seed = torch.cat((gravity.float(), direction, log_scale.float(), camera))
+            phi = refine_alignment(seed, points[0], q, k, map_xy, mask, self.patch_size)
+        return phi, agl_px, matching, seed
 
 
 def satellite_projection(phi):

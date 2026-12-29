@@ -89,7 +89,7 @@ class Terra3RNetwork(nn.Module):
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, supervised=False,
-                       canonical_options=None):
+                       canonical_options=None, extra_xy=None):
         """Read all views in one canonical frame, with the same scale as the losses."""
         output = self.decode(z, *image_hw, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **(canonical_options or {}))
@@ -99,17 +99,25 @@ class Terra3RNetwork(nn.Module):
         grid = tuple(n // self.patch_size for n in image_hw)
         points = F.interpolate(canonical['points'].movedim(-1, 1), size=grid, mode='bilinear',
                                align_corners=False).flatten(2).transpose(1, 2)
-        xy, yaw, agl, matching = self.alignment_head(
-            sat[:, :1], patches, positions, valid, prior, agl_px,
-            z[:, self.patch_start_idx:],
-            points, output['gravity'], output['log_scale'], supervised=supervised)
-        phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
+
+        def align(initial, supervise=False):
+            return self.alignment_head(
+                sat[:, :1], patches, positions, valid, initial, agl_px,
+                z[:, self.patch_start_idx:], points, output['gravity'], output['log_scale'],
+                supervised=supervise)
+
+        phi, agl, matching, seed = align(prior, supervised)
+        if extra_xy is not None:
+            # Reuse the exact same crop, solver states and decoded geometry.
+            output['extra_xy'] = torch.stack([
+                align(torch.cat((prior.reshape(8)[:6], position)))[0][6:8] for position in extra_xy
+            ])
 
         # Only the satellite height decoder uses the local DINO skip.
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
         height = self.satellite_height_head.tiled_height(
             patches, positions, valid[0], encoded['grid_size'], self.satellite_encoder.side, self.decode_chunk_size)
-        output['geo_state'] = dict(phi=phi, agl_px=agl, satellite_height=height[0])
+        output['geo_state'] = dict(phi=phi, initial_phi=seed, agl_px=agl, satellite_height=height[0])
         if supervised:
             output['geo_state']['matching'] = matching
         return output

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import shutil
 from pathlib import Path
@@ -152,7 +153,8 @@ def window_inputs(model, sample):
     return WindowInputs(x0, pos, intrinsics, encoded, mask)
 
 
-def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None, canonical_options=None):
+def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None,
+               canonical_options=None, extra_xy=None):
     """Share the solver and alignment readout across training, validation and inference."""
     x0, pos, _, encoded, mask = inputs
     z, sat, coords = model.solve(x0, pos, encoded, mask, steps, offset=sample.get('overlap_offset'),
@@ -161,7 +163,7 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
         model.satellite_encoder.remember(encoded, sat, mask)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                supervised=supervised, canonical_options=canonical_options)
+                                supervised=supervised, canonical_options=canonical_options, extra_xy=extra_xy)
     if not supervised and 'overlap_offset' in sample:
         pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
     return pred, z, sat
@@ -194,6 +196,17 @@ class WindowInference:
         return sample, output, canonical, observe(output, crop, canonical)
 
 
+def paired_xy(sample, settings):
+    """Apply a metric shift only to the SAH prior, without recropping the DOP."""
+    if not settings or random.random() >= settings['probability']:
+        return None
+    xy = sample['alignment_init'].reshape(8)[6:].float()
+    radius = random.uniform(*settings['radius_m'])
+    angle = random.random() * math.tau
+    direction = xy.new_tensor([math.cos(angle), math.sin(angle)])
+    return (xy + direction * (radius / sample['satellite_gsd'])).reshape(1, 2)
+
+
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, args):
         super().__init__()
@@ -221,8 +234,11 @@ class TrainingStep(torch.nn.Module):
         calls = self.args.solver_calls
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
+        pair = getattr(self.args, 'xy_pair', None)
+        extra_xy = paired_xy(sample, pair)
+        self.rollout_info['xy_paired'] = extra_xy is not None
         pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
-                                  canonical_options=self.args.canonical_options)
+                                  canonical_options=self.args.canonical_options, extra_xy=extra_xy)
         self.rollout_info.update(active_tiles=len(encoded['ids']), solver_cache_gib=round(cache.budget / 2**30, 3),
                                  cached_calls=cache.cached, attention_cache_calls=cache.attention_calls,
                                  checkpointed_calls=calls-cache.cached)
@@ -230,6 +246,9 @@ class TrainingStep(torch.nn.Module):
         end = self.args.noise_steps
         weight = 1. if step is None or step >= end else 0.1 + 0.9 * (step - 1) / (end - 1)
         self.rollout_info['projection_weight'] = weight
+        if extra_xy is not None:
+            pred['xy_pair_shift'] = extra_xy[0] - sample['alignment_init'].reshape(8)[6:]
+            pred['xy_response_weight'] = pair['weight']
         losses = self.criterion(pred, sample, canonical=canonical, projection_weight=weight)
         if stream is not None:
             self.rollout_info.update(stream_window=stream.index, stream_overlap=stream.overlap,

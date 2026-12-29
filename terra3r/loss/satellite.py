@@ -22,6 +22,13 @@ def _first_yaw(outputs, targets):
         return F.normalize(targets['satellite_axes_xy'].float() @ (to_world[:2] @ ref), dim=0)
 
 
+def xy_response_loss(first, second, shift):
+    """Final-position disagreement equals the residual difference plus the injected shift."""
+    distance = shift.float().norm().clamp_min(1e-6)
+    gap = (second.float() - first.float()) / distance
+    return F.smooth_l1_loss(gap, torch.zeros_like(gap), beta=.01)
+
+
 def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options=None, canonical=None,
                    projection_weight=1.):
     """Supervise the first pose directly and the whole window in map coordinates."""
@@ -53,6 +60,10 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
         'camera_xy': _pixel_loss(cameras, camera_gt[valid], delta),
         'point_3d': _pixel_loss(points, point_gt, delta),
     }
+    if 'xy_pair_shift' in outputs:
+        other = outputs['extra_xy'][0].float()
+        other_loss = F.smooth_l1_loss(other / SAH_XY_UNIT, camera_gt[0] / SAH_XY_UNIT, beta=delta)
+        losses['first_xy'] = (losses['first_xy'] + other_loss) * .5
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
     error_px = (agl_px.detach() - gt_agl_px).abs()
     metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
@@ -62,6 +73,13 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     direct = sum(weights.get(k, 1.) * losses[k] for k in ('first_xy', 'first_yaw', 'first_agl'))
     projected = sum(weights.get(k, 1.) * losses[k] for k in ('camera_xy', 'point_3d'))
     metrics['sat_total'] = direct + projection_weight * projected
+    if 'xy_pair_shift' in outputs:
+        shift = outputs['xy_pair_shift']
+        response = xy_response_loss(phi[6:8], other, shift)
+        metrics['sat_xy_response_loss'] = response
+        metrics['xy_pair_shift_m'] = shift.norm() * gsd
+        metrics['xy_pair_gap_m'] = (other - phi[6:8]).norm() * gsd
+        metrics['sat_total'] = metrics['sat_total'] + outputs['xy_response_weight'] * response
     return metrics
 
 

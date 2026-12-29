@@ -97,7 +97,17 @@ def main():
         # Crop labels are built on CPU. TrainingStep transfers each window after cropping.
         train = DistributedDataParallel(module, device_ids=None, broadcast_buffers=False,
                                         gradient_as_bucket_view=True, find_unused_parameters=True)
-    progress = tqdm(range(start, args.steps), initial=start, total=args.steps, desc='Terra3R', disable=rank != 0)
+    # Keep the original LR schedule when stopping a short ablation early.
+    end = min(args.steps, getattr(args, 'stop_at', args.steps))
+    if getattr(args, 'xy_pair', None) and args.resume and start < args.noise_steps:
+        if rank == 0 and not (output / 'val' / f'step_{start:06d}.json').exists():
+            model.eval()
+            with torch.random.fork_rng(devices=[device]):
+                run_validation(model, criterion, validation_windows(args), args, start, output, write_log)
+            model.train()
+            keep_frozen_eval(model)
+        dist.barrier()
+    progress = tqdm(range(start, end), initial=start, total=end, desc='Terra3R', disable=rank != 0)
     last_time = time.monotonic()
     processed = 0
     for step in progress:
@@ -107,7 +117,7 @@ def main():
             clips = training_clips(args, step)
         if step == args.noise_steps:
             best_score = float('inf')
-        validate = number % args.validate_every == 0 or number in (args.noise_steps, args.steps)
+        validate = number % args.validate_every == 0 or number in (args.noise_steps, end)
         log_step = number % args.log_every == 0 or validate or step == start
         measure = rank == 0 and log_step
         if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
