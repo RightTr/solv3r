@@ -118,7 +118,7 @@ class Attention(nn.Module):
         if value_pe is not None:
             q, k = merge_heads(q), merge_heads(k)
             values = torch.cat((v, value_pe), dim=-1)
-            # Tile only the query axis. Each row sees every frame and the null key.
+            # Tile only the query axis. Each row sees the full valid map.
             # Recompute the softmax in backward to bound peak score memory.
             valid = mask.squeeze(1) if mask is not None and mask.ndim == 4 else mask
             chunks = []

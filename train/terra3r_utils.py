@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v20'
+_ARCHITECTURE = 'terra_ortho_geometry_v23'
 
 
 def remap_checkpoint(state_dict):
@@ -47,95 +47,10 @@ def keep_frozen_eval(model):
     model.satellite_encoder.backbone.eval()
 
 
-def _patch_embed_weights(weights):
-    """The original v11 convolution has the same parameters as PatchEmbed.proj."""
-    if 'ray_embed.weight' not in weights:
-        return weights
-    rename = {'ray_embed.weight': 'ray_embed.proj.weight', 'ray_embed.bias': 'ray_embed.proj.bias'}
-    return {rename.get(k, k): v for k, v in weights.items()}
-
-
-def _merge_alignment_heads(model, weights):
-    """Keep legacy XY/yaw and AGL predictions in a single shared MLP."""
-    prefix = 'alignment_head.delta_head.'
-    height = 'alignment_head.agl_head.'
-    if prefix + '3.bias' not in weights or weights[prefix + '3.bias'].shape != (3,):
-        return weights
-
-    # Both old heads normalized the same View. Fold their different LayerNorm
-    # affine parameters into the two input projections, then concatenate them.
-    merged = {k: v.detach().clone() for k, v in model.alignment_head.delta_head.state_dict().items()}
-    merged['0.weight'].fill_(1)
-    merged['0.bias'].zero_()
-    merged['3.weight'].zero_()
-    merged['3.bias'].zero_()
-
-    def copy_branch(visual, output, hidden, rows):
-        w = weights[visual + '1.weight']
-        merged['1.weight'][hidden] = w * weights[visual + '0.weight']
-        merged['1.bias'][hidden] = weights[visual + '1.bias'] + w @ weights[visual + '0.bias']
-        merged['3.weight'][rows, hidden] = weights[output + 'weight']
-        merged['3.bias'][rows] = weights[output + 'bias']
-
-    copy_branch(prefix, prefix + '3.', slice(0, 256), slice(0, 3))
-    if any(k.startswith(height) for k in weights):
-        copy_branch(height + 'visual.', height + 'delta.', slice(256, 320), slice(6, 7))
-    result = {k: v for k, v in weights.items() if not k.startswith(height)}
-    result.update({prefix + k: v for k, v in merged.items()})
-    return result
-
-
-def load_model_weights(model, weights, *, warm_start=False):
-    """Allow complete new modules to start from scratch only when training."""
-    weights = _merge_alignment_heads(model, _patch_embed_weights(weights))
-    if warm_start:
-        # Older heads appended fx/W and fy/H. Trim only their LayerNorm and input projection.
-        width = model.scale_head[1].in_features
-        keys = [f'{head}.{key}' for head in ('scale_head', 'gravity_head')
-                for key in ('0.weight', '0.bias', '1.weight')]
-        if all(k in weights and weights[k].shape[-1] == width + 2 for k in keys):
-            weights = {**weights, **{k: weights[k][..., :width] for k in keys}}
-        # Preserve the learned XY projection while the new height column learns.
-        pe = 'alignment_head.position_mlp.0.weight'
-        if pe in weights and weights[pe].shape[1] == 2:
-            weights = {**weights, pe: torch.nn.functional.pad(weights[pe], (0, 1))}
-        # v17 projected directly to model width. Reuse its XYZ input layer only.
-        if 'alignment_head.geo_proj.weight' not in weights:
-            weights = {k: v for k, v in weights.items() if not k.startswith('alignment_head.position_mlp.2.')}
-        # Older SAHs queried the map with UAV tokens. Preserve visual matching
-        # when reversing attention, including the per-head normalization.
-        if 'alignment_head.no_match' not in weights:
-            weights = dict(weights)
-            prefix = 'alignment_head.final_frame.attn.'
-            for suffix in ('weight', 'bias'):
-                packed = prefix + 'qkv.' + suffix
-                if packed in weights:
-                    q, k, v = weights[packed].chunk(3)
-                    weights[packed] = torch.cat((k, q, v))
-                qn, kn = prefix + 'q_norm.' + suffix, prefix + 'k_norm.' + suffix
-                if qn in weights and kn in weights:
-                    weights[qn], weights[kn] = weights[kn].clone(), weights[qn].clone()
-    missing, _ = model.load_state_dict(weights, strict=False)
-    if not missing:
-        return
-    if warm_start:
-        # v10 lacks the ray embedding. v7 also lacks the spatial SAH readout.
-        rays = {'ray_embed.' + k for k in model.ray_embed.state_dict()}
-        keys = model.alignment_head.state_dict()
-        added = {'alignment_head.' + k for k in keys
-                 if k.startswith(('position_mlp.', 'spatial_blocks.'))}
-        geometry = {'alignment_head.' + k for k in keys
-                    if k.startswith(('position_mlp.2.', 'map_proj.', 'geo_proj.'))}
-        chunk = geometry | {'alignment_head.no_match'}
-        if set(missing) in (geometry, chunk, chunk | rays, chunk | rays | added):
-            return
-    raise RuntimeError(f'Missing checkpoint weights: {missing}')
-
-
 def load_base(model, path):
     if Path(path).suffix == '.pt':
         saved = torch.load(path, map_location='cpu', weights_only=False)
-        load_model_weights(model, saved['model'], warm_start=True)
+        model.load_state_dict(saved['model'])
         return
     state = remap_checkpoint(load_file(str(path)))
     expected = {key for key in model.state_dict() if key.startswith(
@@ -153,7 +68,7 @@ def load_base(model, path):
 class WindowInputs(NamedTuple):
     x0: torch.Tensor
     pos: torch.Tensor
-    intrinsics: torch.Tensor | None
+    intrinsics: torch.Tensor
     encoded: dict
     mask: torch.Tensor
 
@@ -167,11 +82,9 @@ def window_inputs(model, sample):
         features = window_features(model, images, stream.feature_tail if stream else None)
         if stream:
             stream.feature_tail = features[stream.next_step:].clone()
-    intrinsics = sample.get('K')
-    if intrinsics is not None:
-        intrinsics = intrinsics.to(device=images.device, dtype=torch.float32)
-        if intrinsics.shape not in ((3, 3), (len(images), 3, 3)):
-            raise ValueError('K must have shape [3,3] or [frames,3,3]')
+    intrinsics = sample['K'].to(device=images.device, dtype=torch.float32)
+    if intrinsics.shape not in ((3, 3), (len(images), 3, 3)):
+        raise ValueError('K must have shape [3,3] or [frames,3,3]')
     x0 = model.uav_tokens(images, features, intrinsics)
     pos = model.rope_positions(len(images), h, w, images.device)
 
@@ -185,14 +98,15 @@ def window_inputs(model, sample):
 def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cross_metrics=None,
                canonical_options=None, extra_xy=None):
     """Share the solver and alignment readout across training, validation and inference."""
-    x0, pos, _, encoded, mask = inputs
+    x0, pos, intrinsics, encoded, mask = inputs
     z, sat, coords = model.solve(x0, pos, encoded, mask, steps, offset=sample.get('overlap_offset'),
                                  cross_metrics=cross_metrics, cache=cache)
     if not supervised:
         model.satellite_encoder.remember(encoded, sat, mask)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
-                                supervised=supervised, canonical_options=canonical_options, extra_xy=extra_xy)
+                                supervised=supervised, canonical_options=canonical_options, extra_xy=extra_xy,
+                                intrinsics=intrinsics, gsd=sample['satellite_gsd'])
     if not supervised and 'overlap_offset' in sample:
         pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
     return pred, z, sat
@@ -259,7 +173,6 @@ class TrainingStep(torch.nn.Module):
         model, stream = self.model, sample.get('stream')
         inputs = window_inputs(model, sample)
         x0, encoded, mask = inputs.x0, inputs.encoded, inputs.mask
-        self.rollout_info['has_intrinsics'] = inputs.intrinsics is not None
         calls = self.args.solver_calls
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
@@ -314,7 +227,7 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
     if state.get('architecture') != _ARCHITECTURE:
-        raise ValueError('Model architecture changed. Use --checkpoint to initialize from older weights.')
+        raise ValueError(f'Resume requires a {_ARCHITECTURE} checkpoint.')
     old = state['args']
     if args.noise_steps is None:
         args.noise_steps = old.get('noise_steps', 0)
@@ -336,7 +249,7 @@ def configure_trainable(model):
     model.requires_grad_(False)
     sat = model.satellite_encoder
     for module in (sat.output_projection, sat.view_token, sat.history_proj, model.refiner,
-                   model.alignment_head, model.scale_head, model.gravity_head, model.satellite_height_head,
+                   model.alignment_head, model.satellite_height_head,
                    model.ray_embed, model.ray_head, model.depth_head, model.camera_head):
         module.requires_grad_(True)
 
@@ -382,7 +295,7 @@ def build_optimizer(model, args):
         group('geometry_heads', args.geometry_head_lr, model.ray_head, model.depth_head, model.camera_head),
         group('bidirectional_cross', args.qkv_lr, refiner.satellite_cross, refiner.uav_cross, refiner.uav_proj),
         group('satellite', args.satellite_lr, refiner.satellite_inj, model.satellite_encoder),
-        group('alignment', args.alignment_lr, model.alignment_head, model.scale_head, model.gravity_head),
+        group('alignment', args.alignment_lr, model.alignment_head),
         group('satellite_height', args.height_lr, model.satellite_height_head),
         group('satellite_global', args.satellite_lr, refiner.satellite_global, refiner.global_gates),
         group('ray_embed', args.qkv_lr, model.ray_embed),

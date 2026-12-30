@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from ..network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
-from ..network.sah import SAH_XY_UNIT, activate_phi, horizontal_reference, satellite_projection
+from ..network.sah import SAH_DISTANCE_M, activate_phi, horizontal_reference, satellite_projection
 
 
 def _pixel_loss(pred, target, beta):
@@ -53,16 +53,17 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     local = canonical['points'][mask].float()
     z = phi[5].exp() * (local * phi[:3]).sum(-1) + agl_px
     points = torch.cat((project(local), z[:, None]), -1)
+    xy_factor = gsd / SAH_DISTANCE_M
     losses = {
         'first_agl': F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1),
-        'first_xy': F.smooth_l1_loss(phi[6:8] / SAH_XY_UNIT, camera_gt[0] / SAH_XY_UNIT, beta=delta),
+        'first_xy': F.smooth_l1_loss(phi[6:8] * xy_factor, camera_gt[0] * xy_factor, beta=delta),
         'first_yaw': (phi[3:5] - _first_yaw(outputs, targets)).norm(),
         'camera_xy': _pixel_loss(cameras, camera_gt[valid], delta),
         'point_3d': _pixel_loss(points, point_gt, delta),
     }
     if 'xy_pair_shift' in outputs:
         other = outputs['extra_xy'][0].float()
-        other_loss = F.smooth_l1_loss(other / SAH_XY_UNIT, camera_gt[0] / SAH_XY_UNIT, beta=delta)
+        other_loss = F.smooth_l1_loss(other * xy_factor, camera_gt[0] * xy_factor, beta=delta)
         losses['first_xy'] = (losses['first_xy'] + other_loss) * .5
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
     error_px = (agl_px.detach() - gt_agl_px).abs()

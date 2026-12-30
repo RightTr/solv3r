@@ -301,10 +301,10 @@ def _evaluate_window(model, criterion, sample, calls, canonical, probe_xy=False)
         camera = pose_enc_to_extri_intri(pred['pose_enc'][:1].float())[0]
         up = sample['absolute_poses'][0, 2, :3].float() @ camera[0, :3, :3].T
         if up.norm() > 1e-8:
-            losses['sah_joint_gravity_error_deg'] = torch.rad2deg((phi[:3] @ up).clamp(-1, 1).acos())
+            losses['chunk_gravity_error_deg'] = torch.rad2deg((phi[:3] @ up).clamp(-1, 1).acos())
         scale = losses.get('geo_gt_scale_m')
         if scale is not None and scale > 0:
-            losses['sah_joint_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
+            losses['chunk_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
             **(xy_probe_metrics(pred, sample, positions) if probe_xy else {}),
             **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),

@@ -4,7 +4,6 @@
 """The Solv3R network: image encoder, solver block, output heads."""
 from __future__ import annotations
 
-import math
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -12,7 +11,7 @@ from torch import nn
 from .block import SolverBlock, SatelliteCrossBlock
 from .cameras import canonicalize_geometry, pixel_grid, pose_enc_to_extri_intri
 from .dinov2 import DinoV2Encoder
-from .heads import CameraHead, DecoderHead, alignment_mlp
+from .heads import CameraHead, DecoderHead
 from .layers import PatchEmbed, recompute
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
@@ -49,9 +48,6 @@ class Terra3RNetwork(nn.Module):
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
         self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn,
                                                      self.block.g_frame, patch_size=patch_size)
-        geometry_dim = 4 * head_dim  # camera token and spatial mean at two layers
-        self.scale_head = alignment_mlp(geometry_dim, 1, bias=[math.log(256.)])
-        self.gravity_head = alignment_mlp(geometry_dim, 3, bias=[0., 0., -1.])
         head_kw['rope'] = None
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
@@ -65,16 +61,13 @@ class Terra3RNetwork(nn.Module):
         """images (S, 3, H, W) in [0, 1] -> patch features (S, H/14 * W/14, C)."""
         return self.encoder.encode_rgb(images)
 
-    def uav_tokens(self, images, features, intrinsics=None):
+    def uav_tokens(self, images, features, intrinsics):
         """Condition Solver patches without modifying cached frame features."""
-        patches = features.float()
-        if intrinsics is not None:
-            h, w = images.shape[-2:]
-            # Integer pixel centres match our resized K. A +0.5 grid would also require shifting K.
-            with torch.autocast(device_type=images.device.type, enabled=False):
-                pixels = pixel_grid(images[0, 0].float()).reshape(-1, 3).T
-                rays = torch.linalg.inv(intrinsics.float())[..., :2, :] @ pixels
-            patches = patches + self.ray_embed(rays.reshape(-1, 2, h, w))
+        h, w = images.shape[-2:]
+        with torch.autocast(device_type=images.device.type, enabled=False):
+            pixels = pixel_grid(images[0, 0].float()).reshape(-1, 3).T
+            rays = torch.linalg.inv(intrinsics.float())[..., :2, :] @ pixels
+        patches = features.float() + self.ray_embed(rays.reshape(-1, 2, h, w))
         return torch.cat((self.view_tokens(len(images)), patches), dim=1)
 
     def view_tokens(self, S):
@@ -88,29 +81,32 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, supervised=False,
-                       canonical_options=None, extra_xy=None):
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, intrinsics, gsd,
+                       supervised=False, canonical_options=None, extra_xy=None):
         """Read all views in one canonical frame, with the same scale as the losses."""
         output = self.decode(z, *image_hw, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **(canonical_options or {}))
         output['canonical'] = canonical
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
-        # Patch centres use the same bilinear convention as matching_labels.
-        grid = tuple(n // self.patch_size for n in image_hw)
-        points = F.interpolate(canonical['points'].movedim(-1, 1), size=grid, mode='bilinear',
-                               align_corners=False).flatten(2).transpose(1, 2)
 
         def align(initial, supervise=False):
             return self.alignment_head(
                 sat[:, :1], patches, positions, valid, initial, agl_px,
-                z[:, self.patch_start_idx:], points, output['gravity'], output['log_scale'],
-                supervised=supervise)
+                z[:, self.patch_start_idx:], pos[:, self.patch_start_idx:], z[:, :1],
+                intrinsics, gsd=gsd, supervised=supervise)
 
-        phi, agl, matching = align(prior, supervised)
+        xy, yaw, agl, matching, up_camera, frame_log_scale = align(prior, supervised)
+        # Express the SAH predictions in the common reconstruction frame.
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            c2w, _ = pose_enc_to_extri_intri(output['pose_enc'].float())
+            up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
+            output.update(frame_gravity_camera=up_camera, frame_log_scale=frame_log_scale,
+                          gravity=F.normalize(up_world.mean(0), dim=0), log_scale=frame_log_scale.mean(0))
+        phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
         if extra_xy is not None:
             # Reuse the exact same crop, solver states and decoded geometry.
             output['extra_xy'] = torch.stack([
-                align(torch.cat((prior.reshape(8)[:6], position)))[0][6:8] for position in extra_xy
+                align(torch.cat((prior.reshape(8)[:6], position)))[0] for position in extra_xy
             ])
 
         # Only the satellite height decoder uses the local DINO skip.
@@ -160,40 +156,23 @@ class Terra3RNetwork(nn.Module):
         return z[0], satellite, satellite_pos
 
     # ------------------------------------------------------------------ outputs
-    def decode_geometry(self, features, c2w):
-        """Aggregate frame predictions in the shared canonical coordinate system."""
-        features = features.float()
-        frame_log_scale = self.scale_head(features).float()
-        log_scale = frame_log_scale.mean(0)
-        up_camera = F.normalize(self.gravity_head(features).float(), dim=-1)
-        # Keep the small C2W rotation in FP32 even under autocast.
-        up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
-        gravity = F.normalize(up_world.mean(0), dim=-1)
-        return {
-            "gravity": gravity, "log_scale": log_scale,
-            "frame_gravity_camera": up_camera,
-            "frame_log_scale": frame_log_scale,
-        }
-
     def decode(self, z, H, W, pos):
         """Decode geometry, including point filtering scores only at inference."""
         S = z.shape[0]
         chunk = self.decode_chunk_size
         def decode_chunk(f, p):
-            ray, camera, pooled = self.ray_head(f, H, W, self.patch_start_idx, p, return_geometry=True)
+            ray, tokens = self.ray_head(f, H, W, self.patch_start_idx, p)
             depth, _ = recompute(self.training, self.depth_head, f, H, W, self.patch_start_idx, p)
-            return ray, depth, camera, pooled
+            return ray, depth, tokens[:, 0]
 
         chunks = (decode_chunk(f, p) for f, p in zip(z.split(chunk), pos.split(chunk)))
-        rays, depth, camera_tokens, geometry = (xs[0] if len(xs) == 1 else torch.cat(xs) for xs in zip(*chunks))
+        rays, depth, camera_tokens = (xs[0] if len(xs) == 1 else torch.cat(xs) for xs in zip(*chunks))
         rays = rays.movedim(1, -1).contiguous().view(S, H, W, 6)
         depth, conf = depth.movedim(1, -1).contiguous().split(1, dim=-1)
         depth = torch.exp(depth.clamp(max=15.0)).view(S, H, W, 1)          # bf16-safe ceiling on the exponent
         world_points = rays[..., 3:6] + rays[..., :3] * depth
         pose_enc = self.camera_head(camera_tokens)
-        c2w, _ = pose_enc_to_extri_intri(pose_enc.float())
-        output = dict(self.decode_geometry(geometry, c2w), world_points=world_points,
-                      depth=depth, rays=rays, pose_enc=pose_enc)
+        output = dict(world_points=world_points, depth=depth, rays=rays, pose_enc=pose_enc)
         if not self.training:
             score = conf.squeeze(-1).exp() + 1.
             output.update(depth_conf=score, world_points_conf=score)

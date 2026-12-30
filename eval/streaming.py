@@ -20,14 +20,14 @@ from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, 
 from terra3r.pose_graph import Sim3Graph
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
 from terra3r.satellite.geotiff import GeoTIFFCropManager
-from train.terra3r_utils import load_model_weights, WindowInference
+from train.terra3r_utils import WindowInference
 
 
 def load_inference_model(weights, config):
     config = dict(config)
     config.pop('overlap', None)  # Older checkpoints stored the inference overlap.
     model = Terra3RNetwork(**config)
-    load_model_weights(model, weights)
+    model.load_state_dict(weights)
     return model
 
 
