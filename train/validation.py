@@ -108,14 +108,17 @@ def projected_metrics(pred, sample, canonical, predicted, predicted_points, trut
         'point_inside_dop_fraction_by_frame': (point_coverage.flatten(1).sum(1) /
                                                 depth_valid.flatten(1).sum(1).clamp_min(1)).tolist(),
     }
-    initial = sample['alignment_init']
-    initial_pixels = satellite_projection(initial)(canonical['cameras'])
-    initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
-    result.update(first_camera_metrics(sample, initial_pixels[0], predicted[0]))
     gsd = sample['satellite_gsd']
-    if initial_mask.any():
-        delta = initial_pixels[initial_mask] - truth[initial_mask]
-        result['initial_camera_xy_error_m'] = float(delta.norm(dim=-1).mean() * gsd)
+    if sample.get('alignment_init') is None:
+        result['refined_first_camera_xy_error_m'] = float((predicted[0] - truth[0]).norm() * gsd)
+    else:
+        initial = sample['alignment_init']
+        initial_pixels = satellite_projection(initial)(canonical['cameras'])
+        initial_mask = mask & torch.isfinite(initial_pixels).all(-1)
+        result.update(first_camera_metrics(sample, initial_pixels[0], predicted[0]))
+        if initial_mask.any():
+            delta = initial_pixels[initial_mask] - truth[initial_mask]
+            result['initial_camera_xy_error_m'] = float(delta.norm(dim=-1).mean() * gsd)
     if not mask.any():
         return result
     delta = predicted[mask] - truth[mask]
@@ -282,7 +285,16 @@ def xy_probe_metrics(pred, sample, positions):
     response = 1. - torch.stack((xp[0] - xm[0], yp[1] - ym[1])) / step
     prior = sample['alignment_init'].reshape(8)[6:].float()
     correction = pred['geo_state']['phi'][6:8].float() - prior
+    # Evaluate both directions of each axis on the same crop and solver state.
+    shifted = pred['extra_xy'][1:].float()
+    target = positions[0] - positions[1:]
+    toward_gt = ((shifted - positions[1:]) * target).sum(-1) > 0
+    error = (shifted - positions[0]).norm(dim=-1)
     return dict(xy_prior_response=float(response.mean()),
+                xy_probe_direction_accuracy=float(toward_gt.float().mean()),
+                xy_probe_both_directions=float(toward_gt.reshape(2, 2).all(-1).float().mean()),
+                xy_probe_error_m=float(error.mean() * sample['satellite_gsd']),
+                xy_probe_success=float((error < target.norm(dim=-1)).float().mean()),
                 xy_prior_response_x=float(response[0]), xy_prior_response_y=float(response[1]),
                 xy_perfect_prior_error_m=float((center - positions[0]).norm() * sample['satellite_gsd']),
                 xy_correction_direction_accuracy=float((correction @ (positions[0] - prior)) > 0))
@@ -319,7 +331,7 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
         sample = move(sample, device)
         with torch.autocast('cuda', dtype=torch.bfloat16):
             records.append(_evaluate_window(model, criterion, sample, args.solver_calls, args.canonical_options,
-                                            probe_xy=bool(getattr(args, 'xy_pair', None))))
+                                            probe_xy=bool(getattr(args, 'xy_pair', None)) and not args.model.get('absolute_alignment')))
 
     report = dict(step=step, results=[])
     if records:

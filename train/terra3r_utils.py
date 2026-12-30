@@ -13,12 +13,21 @@ import torch
 from safetensors.torch import load_file
 
 from terra3r.network.layers import ActivationCache
+from terra3r.network.sah import AbsoluteAlignmentHead, CorrespondenceTransformer
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import WindowConfig, observe, window_features
 
 
 _ARCHITECTURE = 'terra_ortho_geometry_v27'
+
+
+def architecture_for(model):
+    if isinstance(model.alignment_head, AbsoluteAlignmentHead):
+        return 'terra_ortho_geometry_v30'
+    if isinstance(model.alignment_head.xy_head, CorrespondenceTransformer):
+        return 'terra_ortho_geometry_v29'
+    return 'terra_ortho_geometry_v28' if model.alignment_head.xy_head is not None else _ARCHITECTURE
 
 
 def remap_checkpoint(state_dict):
@@ -52,7 +61,16 @@ def load_base(model, path):
         saved = torch.load(path, map_location='cpu', weights_only=False)
         weights = saved['model']
         architecture = saved.get('architecture')
-        if architecture == 'terra_ortho_geometry_v26':
+        if isinstance(model.alignment_head, AbsoluteAlignmentHead) and architecture != architecture_for(model):
+            # Transfer shared feature extractors only. Never interpret a residual head as absolute.
+            prior_head = {k.removeprefix('alignment_head.'): weights.pop(k)
+                          for k in list(weights) if k.startswith('alignment_head.')}
+            for k, v in model.alignment_head.state_dict().items():
+                if k.startswith(('matcher.', 'ray_pe.', 'spatial_blocks.', 'gravity_head.', 'scale_head.')):
+                    if k in prior_head and prior_head[k].shape == v.shape:
+                        v = prior_head[k]
+                weights['alignment_head.' + k] = v
+        elif architecture == 'terra_ortho_geometry_v26':
             weights = {k: v for k, v in weights.items() if not k.startswith('alignment_head.temporal.')}
         elif architecture in ('terra_ortho_geometry_v23', 'terra_ortho_geometry_v24', 'terra_ortho_geometry_v25'):
             # Transfer compatible SAH parameters. Keep the old correction head
@@ -67,6 +85,8 @@ def load_base(model, path):
                         'final_frame.attn.', 'matcher.')
                     if name == 'uav_value.weight':
                         name = 'matcher.uav_value.weight'
+                    if model.alignment_head.xy_head is not None and name in ('delta_head.3.weight', 'delta_head.3.bias'):
+                        source = source[-2:].clone()
                     if name in ('delta_head.0.weight', 'delta_head.0.bias', 'delta_head.1.weight'):
                         target = head[name].clone()
                         if name == 'delta_head.1.weight':
@@ -76,6 +96,14 @@ def load_base(model, path):
                     elif name in head and source.shape == head[name].shape:
                         head[name] = source
             weights.update({prefix + name: tensor for name, tensor in head.items()})
+        if model.alignment_head.xy_head is not None and architecture != architecture_for(model):
+            weights = {k: v for k, v in weights.items() if not k.startswith('alignment_head.xy_head.')}
+            # Keep only yaw / AGL from the old shared readout.
+            for suffix in ('weight', 'bias'):
+                key = 'alignment_head.delta_head.3.' + suffix
+                weights[key] = weights[key][-2:].clone()
+            weights.update({'alignment_head.xy_head.' + k: v
+                            for k, v in model.alignment_head.xy_head.state_dict().items()})
         model.load_state_dict(weights)
         return
     state = remap_checkpoint(load_file(str(path)))
@@ -130,7 +158,7 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
     if not supervised:
         model.satellite_encoder.remember(encoded, sat, mask)
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
-                                sample['alignment_init'], sample['agl_px'], sample['rgb'].shape[-2:],
+                                sample.get('alignment_init'), sample.get('agl_px'), sample['rgb'].shape[-2:],
                                 supervised=supervised, canonical_options=canonical_options, extra_xy=extra_xy,
                                 intrinsics=intrinsics, gsd=sample['satellite_gsd'])
     if not supervised and 'overlap_offset' in sample:
@@ -204,7 +232,7 @@ class TrainingStep(torch.nn.Module):
         calls = self.args.solver_calls
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
-        pair = getattr(self.args, 'xy_pair', None)
+        pair = None if isinstance(model.alignment_head, AbsoluteAlignmentHead) else getattr(self.args, 'xy_pair', None)
         extra_xy = paired_xy(sample, pair)
         self.rollout_info['xy_paired'] = extra_xy is not None
         pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
@@ -240,7 +268,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture=_ARCHITECTURE,
+                 architecture=architecture_for(model),
                  rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
@@ -254,8 +282,8 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
-    if state.get('architecture') != _ARCHITECTURE:
-        raise ValueError(f'Resume requires a {_ARCHITECTURE} checkpoint.')
+    if state.get('architecture') != architecture_for(model):
+        raise ValueError(f'Resume requires a {architecture_for(model)} checkpoint.')
     old = state['args']
     if args.noise_steps is None:
         args.noise_steps = old.get('noise_steps', 0)

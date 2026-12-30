@@ -75,8 +75,12 @@ def main():
     optimizer, params = build_optimizer(model, args)
 
     schedules = [partial(lr_multiplier, args, group['lr']) for group in optimizer.param_groups]
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedules)
-    start, best_score = 0, float('inf')
+    start = 0 if args.resume else int(getattr(args, 'start_step', 0))
+    if start:
+        for group in optimizer.param_groups:
+            group['initial_lr'] = group['lr']
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedules, last_epoch=start - 1)
+    best_score = float('inf')
     if args.resume:
         start, best_score = load_training_state(args.resume, model, criterion, optimizer, scheduler, args, rank)
         for group, base_lr, schedule in zip(optimizer.param_groups, scheduler.base_lrs, schedules):
@@ -114,7 +118,7 @@ def main():
         number = step + 1
         streaming = step >= args.noise_steps
         if step in (start, args.noise_steps):
-            clips = training_clips(args, step)
+            clips = training_clips(args, 0 if step == start and not args.resume and not streaming else step)
         if step == args.noise_steps:
             best_score = float('inf')
         validate = number % args.validate_every == 0 or number in (args.noise_steps, end)

@@ -15,14 +15,15 @@ from .heads import CameraHead, DecoderHead
 from .layers import PatchEmbed, recompute
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import SatelliteAlignmentHead
+from .sah import AbsoluteAlignmentHead, SatelliteAlignmentHead
 
 
 class Terra3RNetwork(nn.Module):
     """Joint UAV and satellite solver with dense geometry and a shared map alignment."""
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=8, tile_size=252):
+                 head_heads=6, decode_chunk_size=8, tile_size=252, patch_xy=False,
+                 joint_alignment=False, absolute_alignment=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -46,7 +47,13 @@ class Terra3RNetwork(nn.Module):
             module.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
-        self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size)
+        if absolute_alignment:
+            if patch_xy or joint_alignment:
+                raise ValueError('Absolute SAH cannot be combined with a prior-based readout')
+            self.alignment_head = AbsoluteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size)
+        else:
+            self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size,
+                                                         patch_xy=patch_xy, joint_alignment=joint_alignment)
         head_kw['rope'] = None
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
@@ -80,33 +87,57 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior, agl_px, image_hw, *, intrinsics, gsd,
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior=None, agl_px=None, image_hw=None, *, intrinsics, gsd,
                        supervised=False, canonical_options=None, extra_xy=None):
         """Read all views in one canonical frame, with the same scale as the losses."""
+        absolute = isinstance(self.alignment_head, AbsoluteAlignmentHead)
+        if absolute and extra_xy is not None:
+            raise ValueError('XY prior probes are not applicable to absolute alignment')
         output = self.decode(z, *image_hw, pos)
         canonical = canonicalize_geometry(output['world_points'], output['pose_enc'], **(canonical_options or {}))
         output['canonical'] = canonical
         patches, positions, valid = sat[:, 1:], coords[:, 1:], mask[:, 1:]
 
-        def align(initial, supervise=False):
-            return self.alignment_head(
-                sat[:, :1], patches, positions, valid, initial, agl_px,
-                z[:, self.patch_start_idx:], pos[:, self.patch_start_idx:], z[:, :1],
-                intrinsics, gsd=gsd, supervised=supervise)
-
-        xy, yaw, agl, matching, up_camera, frame_log_scale = align(prior, supervised)
-        # Express the SAH predictions in the common reconstruction frame.
         with torch.autocast(device_type=z.device.type, enabled=False):
             c2w, _ = pose_enc_to_extri_intri(output['pose_enc'].float())
-            up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
-            output.update(frame_gravity_camera=up_camera, frame_log_scale=frame_log_scale,
-                          gravity=F.normalize(up_world.mean(0), dim=0), log_scale=frame_log_scale.mean(0))
-        phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
-        if extra_xy is not None:
-            # Reuse the exact same crop, solver states and decoded geometry.
-            output['extra_xy'] = torch.stack([
-                align(torch.cat((prior.reshape(8)[:6], position)))[0] for position in extra_xy
-            ])
+
+        if absolute:
+            phi, agl, matching = self.alignment_head(
+                sat[:, :1], patches, positions, valid, z[:, self.patch_start_idx:],
+                pos[:, self.patch_start_idx:], z[:, :1], intrinsics, gsd=gsd, supervised=supervised)
+            # Only for the existing per-frame auxiliary losses. Pose decoding
+            # never feeds into the absolute readout.
+            with torch.autocast(device_type=z.device.type, enabled=False):
+                up_camera = c2w[:, :3, :3].detach().transpose(1, 2) @ phi[:3]
+                output.update(gravity=phi[:3], log_scale=phi[5:6], frame_gravity_camera=up_camera,
+                              frame_log_scale=phi[5:6].expand(len(z), 1))
+        else:
+            with torch.autocast(device_type=z.device.type, enabled=False):
+                geometry = None
+                if self.alignment_head.xy_head is not None:
+                    grid = tuple(n // self.patch_size for n in image_hw)
+                    centers = F.interpolate(canonical['points'].detach().movedim(-1, 1),
+                                            size=grid, mode='bilinear', align_corners=False)
+                    geometry = (centers.flatten(2).transpose(1, 2), c2w[:, :3, :3].detach())
+
+            def align(initial, supervise=False):
+                return self.alignment_head(
+                    sat[:, :1], patches, positions, valid, initial, agl_px,
+                    z[:, self.patch_start_idx:], pos[:, self.patch_start_idx:], z[:, :1],
+                    intrinsics, gsd=gsd, supervised=supervise, geometry=geometry)
+
+            xy, yaw, agl, matching, up_camera, frame_log_scale = align(prior, supervised)
+            # Express the SAH predictions in the common reconstruction frame.
+            with torch.autocast(device_type=z.device.type, enabled=False):
+                up_world = (c2w[:, :3, :3] * up_camera[:, None, :]).sum(-1)
+                output.update(frame_gravity_camera=up_camera, frame_log_scale=frame_log_scale,
+                              gravity=F.normalize(up_world.mean(0), dim=0), log_scale=frame_log_scale.mean(0))
+            phi = torch.cat((output['gravity'], yaw, output['log_scale'], xy))
+            if extra_xy is not None:
+                # Reuse the exact same crop, solver states and decoded geometry.
+                output['extra_xy'] = torch.stack([
+                    align(torch.cat((prior.reshape(8)[:6], position)))[0] for position in extra_xy
+                ])
 
         # Only the satellite height decoder uses the local DINO skip.
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)

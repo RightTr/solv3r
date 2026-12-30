@@ -67,7 +67,8 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
         losses['first_xy'] = (losses['first_xy'] + other_loss) * .5
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
     error_px = (agl_px.detach() - gt_agl_px).abs()
-    metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
+    if targets.get('agl_px') is not None:
+        metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
     metrics['refined_agl_error_m'] = error_px * gsd
     metrics['agl_rel_error'] = error_px / gt_agl_px
     metrics['point_height_mae_m'] = (z.detach() - height).abs().sum() * gsd / max(height.numel(), 1)

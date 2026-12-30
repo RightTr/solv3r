@@ -66,14 +66,18 @@ class MapMatcher(QKVProjection):
         enhanced = sat + self.reverse_out(context)
         values = torch.cat((enhanced, pe), dim=-1)
         visual = matching_readout(q, k, values, mask)
-        prior = matching_readout(qp, kp, values, mask)
+        prior = matching_readout(qp, kp, values, mask) if qp is not None else None
         return visual, prior
 
     def forward(self, uav, spatial, query_pos, key_pos, map_pe, mask, pos, supervised):
         frames, patches, dim = uav.shape
         q, k, sat = self.project(self.norm(uav.reshape(1, -1, dim)), self.norm(spatial))
-        qp = merge_heads(self.rope(q.float(), query_pos)).reshape(frames, patches, dim)
-        kp = merge_heads(self.rope(k.float(), key_pos))
+        if query_pos is None:
+            qp = [None] * frames
+            kp = None
+        else:
+            qp = merge_heads(self.rope(q.float(), query_pos)).reshape(frames, patches, dim)
+            kp = merge_heads(self.rope(k.float(), key_pos))
         q = merge_heads(q).reshape(frames, patches, dim)
         k = merge_heads(k)
         matching = None
@@ -90,4 +94,4 @@ class MapMatcher(QKVProjection):
                            mask[:, None, :], total - own, null)
                  for qi, pi, own in zip(q, qp, writes)]
         visual, prior = zip(*reads)
-        return torch.cat(visual), torch.cat(prior), matching
+        return torch.cat(visual), torch.cat(prior) if kp is not None else None, matching
