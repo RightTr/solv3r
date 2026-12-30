@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import WindowConfig, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v24'
+_ARCHITECTURE = 'terra_ortho_geometry_v27'
 
 
 def remap_checkpoint(state_dict):
@@ -51,13 +51,31 @@ def load_base(model, path):
     if Path(path).suffix == '.pt':
         saved = torch.load(path, map_location='cpu', weights_only=False)
         weights = saved['model']
-        if saved.get('architecture') == 'terra_ortho_geometry_v23':
-            # Keep both new residuals zero on import. The UAV value encoder
-            # stays randomly initialized so its output projection can learn.
-            head = model.alignment_head
-            weights['alignment_head.uav_value.weight'] = head.uav_value.weight.detach()
-            for name in ('uav_proj', 'consistency_proj'):
-                weights[f'alignment_head.{name}.weight'] = torch.zeros_like(getattr(head, name).weight)
+        architecture = saved.get('architecture')
+        if architecture == 'terra_ortho_geometry_v26':
+            weights = {k: v for k, v in weights.items() if not k.startswith('alignment_head.temporal.')}
+        elif architecture in ('terra_ortho_geometry_v23', 'terra_ortho_geometry_v24', 'terra_ortho_geometry_v25'):
+            # Transfer compatible SAH parameters. Keep the old correction head
+            # on the view half and train the new patch inputs from zero.
+            prefix = 'alignment_head.'
+            head = model.alignment_head.state_dict()
+            for key in list(weights):
+                if key.startswith(prefix):
+                    name = key[len(prefix):]
+                    source = weights.pop(key)
+                    name = name.replace('final_frame.norm1.', 'matcher.norm.').replace(
+                        'final_frame.attn.', 'matcher.')
+                    if name == 'uav_value.weight':
+                        name = 'matcher.uav_value.weight'
+                    if name in ('delta_head.0.weight', 'delta_head.0.bias', 'delta_head.1.weight'):
+                        target = head[name].clone()
+                        if name == 'delta_head.1.weight':
+                            target.zero_()
+                        target[..., :source.size(-1)] = source
+                        head[name] = target
+                    elif name in head and source.shape == head[name].shape:
+                        head[name] = source
+            weights.update({prefix + name: tensor for name, tensor in head.items()})
         model.load_state_dict(weights)
         return
     state = remap_checkpoint(load_file(str(path)))
@@ -69,7 +87,7 @@ def load_base(model, path):
         raise RuntimeError(f'Base checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}')
     model.load_state_dict(state, strict=False)
     model.refiner.initialize_from(model.block)
-    model.alignment_head.initialize_from(model.block.frame_attn, model.block.g_frame)
+    model.alignment_head.matcher.initialize_from(model.block.frame_attn)
     model.satellite_encoder.backbone.load_state_dict(model.encoder.state_dict())
 
 

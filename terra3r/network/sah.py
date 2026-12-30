@@ -7,6 +7,8 @@ from copy import deepcopy
 
 from .block import GatedAttentionBlock
 from .heads import alignment_mlp
+from .layers import Attention
+from .matching import MapMatcher
 
 
 SAH_XY_PX = 256.  # Map PE and local XY corrections in crop pixels.
@@ -55,32 +57,29 @@ def patch_rays(pos, intrinsics, patch_size):
 
 class SatelliteAlignmentHead(nn.Module):
     """Match camera rays to the map and aggregate per-frame observations."""
-    def __init__(self, embed_dim, satellite_frame, satellite_gates, *, patch_size):
+    def __init__(self, embed_dim, satellite_frame, *, patch_size):
         super().__init__()
         self.patch_size = patch_size
-        self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
-        spatial_rope = self.final_frame.attn.rope
+        heads = satellite_frame.attn.num_heads
+        spatial_rope = deepcopy(satellite_frame.attn.rope)
         spatial_rope.sparse = True
-        self.final_gates = nn.Parameter(satellite_gates.detach().clone())
+        self.matcher = MapMatcher(embed_dim, heads, spatial_rope)
+        self.matcher.initialize_from(satellite_frame)
+        self.visual_proj = nn.Linear(embed_dim + 64, embed_dim, bias=False)
+        self.prior_proj = nn.Linear(embed_dim + 64, embed_dim, bias=False)
+        self.source_type = nn.Parameter(torch.empty(2, embed_dim))
+        nn.init.normal_(self.source_type, std=.02)
+        self.fusion = GatedAttentionBlock(embed_dim, heads, init_values=1.)
         self.spatial_blocks = nn.ModuleList(
-            GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=spatial_rope)
+            GatedAttentionBlock(embed_dim, heads, rope=spatial_rope)
             for _ in range(2))
         self.ray_pe = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
         self.map_pe = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, 64))
-        self.map_proj = nn.Linear(64, embed_dim, bias=False)
-        self.uav_value = nn.Linear(embed_dim, 64, bias=False)
-        self.uav_proj = nn.Linear(64, embed_dim, bias=False)
-        self.consistency_proj = nn.Linear(embed_dim + 128, embed_dim, bias=False)
         self.height_pe = nn.Linear(1, embed_dim, bias=False)
-        self.temporal = GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, init_values=1.)
         self.gravity_head = alignment_mlp(embed_dim, 3, bias=[0., 0., -1.])
         self.scale_head = alignment_mlp(embed_dim, 1, bias=[math.log(SAH_DISTANCE_M)])
-        self.delta_head = alignment_mlp(embed_dim, 4, hidden=320)
-
-    @torch.no_grad()
-    def initialize_from(self, satellite_frame, satellite_gates):
-        self.final_frame.load_state_dict(satellite_frame.state_dict())
-        self.final_gates.copy_(satellite_gates)
+        self.align_pool = Attention(embed_dim, heads, qk_norm=True, proj_bias=False)
+        self.delta_head = alignment_mlp(2 * embed_dim, 4, hidden=320)
 
     def forward(self, view, spatial, pos, mask, prior, agl_px, uav, uav_pos, camera_tokens,
                 intrinsics, *, gsd, supervised=False):
@@ -101,30 +100,36 @@ class SatelliteAlignmentHead(nn.Module):
             query_pos = (grid - grid.mean(dim=1, keepdim=True)).reshape(1, frames * patches, 2)
             key_pos = local_px.flip(-1) / self.patch_size
 
-        uav_values = self.uav_value(F.layer_norm(uav, (dim,)))
-        map_pe = self.map_pe(local_px / SAH_XY_PX)
-        tokens, readout = self.final_frame(
-            uav.flatten(0, 1)[None], self.final_gates, context=spatial, pos=(query_pos, key_pos),
-            mask=mask[:, None, None, :], matching_values=(map_pe, uav_values))
-        matching = readout.descriptors(frames, pos) if supervised else None
-        tokens = tokens + self.map_proj(readout.map_pe) + self.uav_proj(readout.other_uav)
-        tokens = tokens + self.consistency_proj(readout.difference)
-        tokens = tokens.reshape(frames, patches, dim) + self.ray_pe(rays)
+        visual, prior_read, matching = self.matcher(
+            uav, spatial, query_pos, key_pos, self.map_pe(local_px / SAH_XY_PX), mask, pos, supervised)
+        # One query per patch. Only its own two readouts compete across heads.
+        sources = torch.stack((self.visual_proj(visual), self.prior_proj(prior_read)), dim=2)
+        sources = sources + self.source_type
+        query = (uav + self.ray_pe(rays)).reshape(-1, 1, dim)
+        fused = self.fusion(query, context=sources.reshape(-1, 2, dim))
+        tokens = torch.where(mask.any(), fused, query).reshape(frames, patches, dim)
 
-        # Rays live in different camera frames. Mix only their camera summaries.
+        # Keep each camera in its own frame for gravity and scale.
         cameras = F.layer_norm(camera_tokens, (dim,))
         tokens = torch.cat((cameras, tokens), dim=1)
         positions = F.pad(uav_pos, (0, 0, 1, 0))
         for block in self.spatial_blocks:
             tokens = block(tokens, pos=positions)
+
+        camera_features = tokens[:, 0].float()
+        # The height-conditioned map view queries the entire window directly.
         summary = F.layer_norm(view, (dim,)) + self.height_pe(log_height.view(1, 1, 1))
-        features = self.temporal(torch.cat((summary, tokens[:, 0][None]), dim=1))[0].float()
+        summary = F.layer_norm(summary.float(), (dim,))
+        patch_context = F.layer_norm(tokens[:, 1:].reshape(1, -1, dim), (dim,))
+        direct = self.align_pool(summary, context=patch_context).float()
+        alignment = torch.cat((summary, F.layer_norm(direct, (dim,))), dim=-1)[0, 0]
+
         with torch.autocast(device_type=view.device.type, enabled=False):
             # Predict absolute up and metric scale per camera. Convert metres
             # to crop pixels only for the existing projection and loss interface.
-            up_camera = F.normalize(self.gravity_head(features[1:]), dim=-1)
-            frame_log_scale = self.scale_head(features[1:]) - gsd.log()
-            raw = self.delta_head(features[0])
+            up_camera = F.normalize(self.gravity_head(camera_features), dim=-1)
+            frame_log_scale = self.scale_head(camera_features) - gsd.log()
+            raw = self.delta_head(alignment)
             delta = raw[:3].tanh()
             xy = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_PX, direction)
             yaw = rotate_xy(direction, torch.stack((delta[2].cos(), delta[2].sin())))
