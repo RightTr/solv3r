@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
-from .matching import matching_readout, merge_heads
+from .matching import MapReadout, merge_heads, read_frame, write_frame
 
 
 _FUSED_ATTENTION = {
@@ -98,7 +98,31 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.rope = rope
 
-    def forward(self, x: Tensor, pos=None, mask=None, context=None, value_pe=None) -> Tensor | tuple[Tensor, Tensor, Tensor, Tensor]:
+    def _read_map(self, q, k, v, pos, mask, matching_values):
+        # Both paths share the linear projections. Only the prior path uses RoPE.
+        query_pos, key_pos = pos
+        map_pe, uav = matching_values
+        qv, kv = merge_heads(q), merge_heads(k)
+        qp = merge_heads(self.rope(q.float(), query_pos))
+        kp = merge_heads(self.rope(k.float(), key_pos))
+        values = torch.cat((v, map_pe), dim=-1)
+        valid = mask.squeeze(1) if mask is not None and mask.ndim == 4 else mask
+
+        # Write one frame at a time, then read the other frames' evidence.
+        # Recompute scores in backward to avoid storing dense attention maps.
+        frames, patches = uav.shape[:2]
+        visual_q = qv.unflatten(1, (frames, patches))
+        prior_q = qp.unflatten(1, (frames, patches))
+        writes = [recompute(self.training, write_frame, visual_q[:, i], kv, uav[i:i+1], valid)
+                  for i in range(frames)]
+        total = sum(writes)
+        reads = [recompute(self.training, read_frame, visual_q[:, i], kv, prior_q[:, i], kp,
+                           values, total, write, valid) for i, write in enumerate(writes)]
+        visual, difference = zip(*reads)
+        sat, pe, other = torch.cat(visual, dim=1).split((v.size(-1), map_pe.size(-1), uav.size(-1)), dim=-1)
+        return self.proj(sat.to(v)), MapReadout(qv, kv, pe, other, torch.cat(difference, dim=1))
+
+    def forward(self, x: Tensor, pos=None, mask=None, context=None, matching_values=None):
         """Self attention, or cross attention when ``context`` provides K/V."""
         B, _, C = x.shape
         if context is None:
@@ -115,19 +139,8 @@ class Attention(nn.Module):
             return t.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
         q, k = self.q_norm(heads(q)), self.k_norm(heads(k))
-        if value_pe is not None:
-            q, k = merge_heads(q), merge_heads(k)
-            values = torch.cat((v, value_pe), dim=-1)
-            # Tile only the query axis. Each row sees the full valid map.
-            # Recompute the softmax in backward to bound peak score memory.
-            valid = mask.squeeze(1) if mask is not None and mask.ndim == 4 else mask
-            chunks = []
-            for start in range(0, q.size(1), 512):
-                rows = slice(start, start + 512)
-                keep = valid[..., rows, :] if valid is not None and valid.size(-2) > 1 else valid
-                chunks.append(recompute(self.training, matching_readout, q[:, rows], k, values, keep))
-            combined = torch.cat(chunks, dim=1)
-            return self.proj(combined[..., :C].to(v)), q, k, combined[..., C:]
+        if matching_values is not None:
+            return self._read_map(q, k, v, pos, mask, matching_values)
         v = heads(v)
         if context is None and self.rope is not None and pos is not None and self.rope.sparse:
             # View reads all tokens. Spatial tokens only read one another.

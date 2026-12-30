@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import WindowConfig, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v23'
+_ARCHITECTURE = 'terra_ortho_geometry_v24'
 
 
 def remap_checkpoint(state_dict):
@@ -50,7 +50,15 @@ def keep_frozen_eval(model):
 def load_base(model, path):
     if Path(path).suffix == '.pt':
         saved = torch.load(path, map_location='cpu', weights_only=False)
-        model.load_state_dict(saved['model'])
+        weights = saved['model']
+        if saved.get('architecture') == 'terra_ortho_geometry_v23':
+            # Keep both new residuals zero on import. The UAV value encoder
+            # stays randomly initialized so its output projection can learn.
+            head = model.alignment_head
+            weights['alignment_head.uav_value.weight'] = head.uav_value.weight.detach()
+            for name in ('uav_proj', 'consistency_proj'):
+                weights[f'alignment_head.{name}.weight'] = torch.zeros_like(getattr(head, name).weight)
+        model.load_state_dict(weights)
         return
     state = remap_checkpoint(load_file(str(path)))
     expected = {key for key in model.state_dict() if key.startswith(

@@ -7,7 +7,6 @@ from copy import deepcopy
 
 from .block import GatedAttentionBlock
 from .heads import alignment_mlp
-from .matching import matching_descriptors
 
 
 SAH_XY_PX = 256.  # Map PE and local XY corrections in crop pixels.
@@ -62,7 +61,6 @@ class SatelliteAlignmentHead(nn.Module):
         self.final_frame = deepcopy(satellite_frame).requires_grad_(True)
         spatial_rope = self.final_frame.attn.rope
         spatial_rope.sparse = True
-        self.final_frame.attn.rope = None
         self.final_gates = nn.Parameter(satellite_gates.detach().clone())
         self.spatial_blocks = nn.ModuleList(
             GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, rope=spatial_rope)
@@ -70,6 +68,9 @@ class SatelliteAlignmentHead(nn.Module):
         self.ray_pe = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, embed_dim))
         self.map_pe = nn.Sequential(nn.Linear(2, 128), nn.GELU(), nn.Linear(128, 64))
         self.map_proj = nn.Linear(64, embed_dim, bias=False)
+        self.uav_value = nn.Linear(embed_dim, 64, bias=False)
+        self.uav_proj = nn.Linear(64, embed_dim, bias=False)
+        self.consistency_proj = nn.Linear(embed_dim + 128, embed_dim, bias=False)
         self.height_pe = nn.Linear(1, embed_dim, bias=False)
         self.temporal = GatedAttentionBlock(embed_dim, satellite_frame.attn.num_heads, init_values=1.)
         self.gravity_head = alignment_mlp(embed_dim, 3, bias=[0., 0., -1.])
@@ -94,13 +95,21 @@ class SatelliteAlignmentHead(nn.Module):
             local_px = rotate_xy(map_xy - prior[6:8], direction, inverse=True)
             log_height = (agl_px * gsd / SAH_DISTANCE_M).log()
 
-        # Each query reads the same valid map keys, with one distribution for
-        # satellite appearance and position. No predicted 3D point enters this PE.
-        tokens, q, k, matched = self.final_frame(
-            uav.flatten(0, 1)[None], self.final_gates, context=spatial,
-            mask=mask[:, None, None, :], value_pe=self.map_pe(local_px / SAH_XY_PX))
-        matching = matching_descriptors(q, k, frames, pos) if supervised else None
-        tokens = (tokens + self.map_proj(matched)).reshape(frames, patches, dim) + self.ray_pe(rays)
+            # RoPE uses (row, column) in patch units. Align grid origins without
+            # projecting UAV points or assuming a predicted depth, scale or tilt.
+            grid = uav_pos.float()
+            query_pos = (grid - grid.mean(dim=1, keepdim=True)).reshape(1, frames * patches, 2)
+            key_pos = local_px.flip(-1) / self.patch_size
+
+        uav_values = self.uav_value(F.layer_norm(uav, (dim,)))
+        map_pe = self.map_pe(local_px / SAH_XY_PX)
+        tokens, readout = self.final_frame(
+            uav.flatten(0, 1)[None], self.final_gates, context=spatial, pos=(query_pos, key_pos),
+            mask=mask[:, None, None, :], matching_values=(map_pe, uav_values))
+        matching = readout.descriptors(frames, pos) if supervised else None
+        tokens = tokens + self.map_proj(readout.map_pe) + self.uav_proj(readout.other_uav)
+        tokens = tokens + self.consistency_proj(readout.difference)
+        tokens = tokens.reshape(frames, patches, dim) + self.ray_pe(rays)
 
         # Rays live in different camera frames. Mix only their camera summaries.
         cameras = F.layer_norm(camera_tokens, (dim,))

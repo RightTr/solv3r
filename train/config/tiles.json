@@ -36,6 +36,11 @@
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "stream_windows": 5,
+    "xy_pair": {
+      "probability": 0.25,
+      "radius_m": [2.0, 5.0],
+      "weight": 0.1
+    },
     "output": "experiments/terra3r_sim3",
     "height_lr": 0.0001,
     "geometry_head_lr": 3e-06
