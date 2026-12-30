@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from ..network.cameras import canonicalize_geometry, pose_enc_to_extri_intri
-from ..network.sah import SAH_DISTANCE_M, activate_phi, horizontal_reference, satellite_projection
+from ..network.sah import SAH_XY_PX, activate_phi, horizontal_reference, satellite_projection
 
 
 def _pixel_loss(pred, target, beta):
@@ -53,7 +53,7 @@ def satellite_loss(outputs, targets, weights=None, delta=0.01, canonical_options
     local = canonical['points'][mask].float()
     z = phi[5].exp() * (local * phi[:3]).sum(-1) + agl_px
     points = torch.cat((project(local), z[:, None]), -1)
-    xy_factor = gsd / SAH_DISTANCE_M
+    xy_factor = 1. / SAH_XY_PX
     losses = {
         'first_agl': F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1),
         'first_xy': F.smooth_l1_loss(phi[6:8] * xy_factor, camera_gt[0] * xy_factor, beta=delta),

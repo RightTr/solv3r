@@ -15,7 +15,7 @@ from safetensors.torch import load_file
 from terra3r.network.layers import ActivationCache
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.satellite.initializer import crop_sample
-from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, observe, window_features
+from terra3r.streaming import WindowConfig, observe, window_features
 
 
 _ARCHITECTURE = 'terra_ortho_geometry_v23'
@@ -108,7 +108,8 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
                                 supervised=supervised, canonical_options=canonical_options, extra_xy=extra_xy,
                                 intrinsics=intrinsics, gsd=sample['satellite_gsd'])
     if not supervised and 'overlap_offset' in sample:
-        pred['overlap_offset'] = (z[WINDOW_STEP:] - x0[WINDOW_STEP:]).detach()
+        step = sample['window_step']
+        pred['overlap_offset'] = (z[step:] - x0[step:]).detach()
     return pred, z, sat
 
 
@@ -119,7 +120,8 @@ def predict(model, sample, steps=16):
 
 class WindowInference:
     """Manage the overlap and tile cache for fixed-stride streaming."""
-    def __init__(self, model, calls, canonical_options, infer=None, tile_cache=None):
+    def __init__(self, model, calls, canonical_options, window, infer=None, tile_cache=None):
+        self.window = window
         self.model, self.calls = model, calls
         self.options = canonical_options or {}
         self.infer = infer or predict
@@ -131,10 +133,10 @@ class WindowInference:
             features = window_features(self.model, images, self.feature_tail)
         sample = crop_sample(images, crop, prior, self.model.patch_size)
         sample.update(K=prior.intrinsics, canonical_options=self.options, tile_memory=self.tile_memory, uav_features=features,
-                      overlap_offset=self.overlap_offset)
+                      overlap_offset=self.overlap_offset, window_step=self.window.window_step)
         output = self.infer(self.model, sample, self.calls)
         canonical = output['canonical']
-        self.feature_tail = features[-OVERLAP:].clone()
+        self.feature_tail = features[-self.window.overlap:].clone()
         self.overlap_offset = output.get('overlap_offset')
         return sample, output, canonical, observe(output, crop, canonical)
 
@@ -266,7 +268,11 @@ def make_args():
     parser.set_defaults(**config['paths'], **config['train'], **config['validation'])
     args = parser.parse_args()
     args.model = config['model']
-    args.model.pop('overlap', None)
+    args.window = config['window']
+    try:
+        WindowConfig(**args.window)
+    except (TypeError, ValueError) as exc:
+        parser.error(f'Invalid window configuration: {exc}')
     args.canonical_options = config['canonical']
     args.satellite_crop = dict(config['satellite_crop'], tile_size=args.model['tile_size'])
     if args.noise_steps < 0:
@@ -276,8 +282,6 @@ def make_args():
         args.noise_steps = cli.noise_steps
     if args.stream_windows < 2:
         parser.error('Stage 2 requires at least two windows')
-    if type(args.min_train_overlap) is not int or not 1 <= args.min_train_overlap < WINDOW_SIZE:
-        parser.error(f'train.min_train_overlap must be an integer from 1 to {WINDOW_SIZE - 1}')
     if type(args.max_frame_step) is not int or args.max_frame_step < 1:
         parser.error('train.max_frame_step must be a positive integer')
     return args, config

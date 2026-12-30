@@ -10,9 +10,27 @@ from .network.sah import chunk_axes
 from .satellite.initializer import roll_pitch_from_up
 
 
-WINDOW_SIZE = 8
-OVERLAP = 2
-WINDOW_STEP = WINDOW_SIZE - OVERLAP
+@dataclass(frozen=True)
+class WindowConfig:
+    window_size: int
+    overlap: int
+    window_step: int
+
+    def __post_init__(self):
+        if any(type(v) is not int for v in (self.window_size, self.overlap, self.window_step)):
+            raise ValueError('window_size, overlap and window_step must be integers')
+        if not 1 <= self.overlap < self.window_size:
+            raise ValueError('Expected 1 <= overlap < window_size')
+        if self.window_step != self.window_size - self.overlap:
+            raise ValueError('window_step must equal window_size - overlap')
+
+    def frame_count(self, windows):
+        return self.window_size + self.window_step * (windows - 1)
+
+    def chunk_indices(self, count):
+        """Yield complete windows, skipping any incomplete tail."""
+        for start in range(0, count - self.window_size + 1, self.window_step):
+            yield list(range(start, start + self.window_size))
 
 
 @torch.no_grad()
@@ -21,12 +39,6 @@ def window_features(model, images, tail=None):
     if tail is None:
         return model.encode_images(images)
     return torch.cat((tail, model.encode_images(images[len(tail):])))
-
-
-def chunk_indices(count):
-    """Yield complete eight-frame windows."""
-    for start in range(0, count - WINDOW_SIZE + 1, WINDOW_STEP):
-        yield list(range(start, start + WINDOW_SIZE))
 
 
 @dataclass
@@ -75,7 +87,7 @@ def chunk_rotation(phi, raster_to_map):
 
 
 @torch.no_grad()
-def next_window_state(node, canonical, prior, step=WINDOW_STEP):
+def next_window_state(node, canonical, prior, step):
     """Use the first shared camera and the shared footprint for the next window."""
     positions = node.xyz
     xyz = positions.cpu()

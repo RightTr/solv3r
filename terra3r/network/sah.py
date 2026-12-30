@@ -10,7 +10,8 @@ from .heads import alignment_mlp
 from .matching import matching_descriptors
 
 
-SAH_DISTANCE_M = 50.  # metric reference length for map PE and translation
+SAH_XY_PX = 256.  # Map PE and local XY corrections in crop pixels.
+SAH_DISTANCE_M = 50.  # Height reference and initial metric scale.
 _MAX_LOG_AGL_STEP = math.log(1.25)  # one step can undo a 20% underestimate
 
 
@@ -90,14 +91,14 @@ class SatelliteAlignmentHead(nn.Module):
             rays = patch_rays(uav_pos, intrinsics, self.patch_size)
             map_xy = (pos.flip(-1).float() - .5) * self.patch_size - .5
             direction = F.normalize(prior[3:5], dim=0)
-            local_m = rotate_xy((map_xy - prior[6:8]) * gsd, direction, inverse=True)
+            local_px = rotate_xy(map_xy - prior[6:8], direction, inverse=True)
             log_height = (agl_px * gsd / SAH_DISTANCE_M).log()
 
         # Each query reads the same valid map keys, with one distribution for
         # satellite appearance and position. No predicted 3D point enters this PE.
         tokens, q, k, matched = self.final_frame(
             uav.flatten(0, 1)[None], self.final_gates, context=spatial,
-            mask=mask[:, None, None, :], value_pe=self.map_pe(local_m / SAH_DISTANCE_M))
+            mask=mask[:, None, None, :], value_pe=self.map_pe(local_px / SAH_XY_PX))
         matching = matching_descriptors(q, k, frames, pos) if supervised else None
         tokens = (tokens + self.map_proj(matched)).reshape(frames, patches, dim) + self.ray_pe(rays)
 
@@ -116,7 +117,7 @@ class SatelliteAlignmentHead(nn.Module):
             frame_log_scale = self.scale_head(features[1:]) - gsd.log()
             raw = self.delta_head(features[0])
             delta = raw[:3].tanh()
-            xy = prior[6:8] + rotate_xy(delta[:2] * SAH_DISTANCE_M, direction) / gsd
+            xy = prior[6:8] + rotate_xy(delta[:2] * SAH_XY_PX, direction)
             yaw = rotate_xy(direction, torch.stack((delta[2].cos(), delta[2].sin())))
             log_agl_step = _MAX_LOG_AGL_STEP * torch.tanh(raw[3] / _MAX_LOG_AGL_STEP)
         return xy, yaw, agl_px * log_agl_step.exp(), matching, up_camera, frame_log_scale

@@ -5,7 +5,7 @@ import math
 import torch
 from torch.nn import functional as F
 
-from .streaming import OVERLAP, WINDOW_STEP
+from .streaming import WindowConfig
 
 
 # Per-axis standard deviations in residual order.
@@ -58,9 +58,9 @@ class Sim3Edge:
     rotation: torch.Tensor
 
 
-def _camera_edge(left, right):
-    a, b = left.centers[-OVERLAP:], right.centers[:OVERLAP]
-    rotations = left.orientations[-OVERLAP:] @ right.orientations[:OVERLAP].mT
+def _camera_edge(left, right, overlap):
+    a, b = left.centers[-overlap:], right.centers[:overlap]
+    rotations = left.orientations[-overlap:] @ right.orientations[:overlap].mT
     # Average in the tangent space of the first shared camera.
     angles = _so3_log(rotations @ rotations[0].T)
     rotation = torch.matrix_exp(_skew(angles.mean(0))) @ rotations[0]
@@ -139,7 +139,8 @@ def _solve_graph_increment(jacobian, residual):
 
 class Sim3Graph:
     """Jointly solve a clip, retaining a fixed left boundary for long online runs."""
-    def __init__(self, windows=5):
+    def __init__(self, window: WindowConfig, windows=5):
+        self.window = window
         self.windows = windows
         self.nodes, self.edges, self.solved = [], [], []
         self.boundary = None
@@ -154,7 +155,7 @@ class Sim3Graph:
             self.boundary = self.solved[0], self.edges.pop(0)
             self.nodes.pop(0)
         if self.nodes:
-            edge = _camera_edge(self.nodes[-1], node)
+            edge = _camera_edge(self.nodes[-1], node, self.window.overlap)
             self.edges.append(edge)
             node = node.with_z(self.solved[-1].transform(edge.translation)[2])
         self.nodes.append(node)
@@ -193,5 +194,5 @@ class Sim3Graph:
 
     def track(self, field):
         """Newest window owns shared frames, exactly as in the streaming export."""
-        prefixes = [field(node)[:WINDOW_STEP] for node in self.solved[:-1]]
+        prefixes = [field(node)[:self.window.window_step] for node in self.solved[:-1]]
         return torch.cat(prefixes + [field(self.solved[-1])])

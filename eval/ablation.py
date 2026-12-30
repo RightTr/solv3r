@@ -10,12 +10,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from eval.plot_utils import animate_tracks, plot_map, plt, save_figure, track_limits, vivid_rgb
 from eval.streaming import Terra3rStreaming, load_validation, window_tracks
-from terra3r.streaming import WINDOW_SIZE, WINDOW_STEP, chunk_indices
 from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
 
-def sliding(model, sample, manager, prior, dataset, index, name, options, calls, graph_windows=5):
+def sliding(model, sample, manager, prior, dataset, index, name, options, calls, layout, graph_windows=5):
     """Project every window into the first crop's pixels. Newer overlap predictions win."""
     first = sample['satellite_crop']
 
@@ -30,26 +29,26 @@ def sliding(model, sample, manager, prior, dataset, index, name, options, calls,
             window.update(satellite_ablation_inputs(dataset, window, model.patch_size, index)[name])
         return predict(model, window, steps)
 
-    runner = Terra3rStreaming(model, manager, prior, initial_crop=first, calls=calls,
+    runner = Terra3rStreaming(model, manager, prior, window=layout, initial_crop=first, calls=calls,
                               canonical_options=options, infer=infer, graph_windows=graph_windows)
     cameras = torch.full_like(sample['satellite_camera_pixels'], float('nan'), dtype=torch.float64)
     points = torch.full_like(sample['satellite_point_pixels'], float('nan'))
     records = []
     clouds = []
-    for ids in chunk_indices(len(cameras)):
+    for ids in layout.chunk_indices(len(cameras)):
         frames = slice(ids[0], ids[-1] + 1)
         result = runner.process(sample['rgb'][frames], sample['frame_ids'][frames].tolist(),
                                 features=sample['uav_features'][frames])
         records.append(result['record'])
-        clouds.append(result['canonical']['points'][:WINDOW_STEP].clone())
+        clouds.append(result['canonical']['points'][:layout.window_step].clone())
         if len(clouds) > runner.graph.windows:
             clouds.pop(0)
-        start = ids[0] - (len(clouds) - 1) * WINDOW_STEP
+        start = ids[0] - (len(clouds) - 1) * layout.window_step
         for node, cloud in zip(runner.graph.solved[:-1], clouds[:-1]):
-            part = slice(start, start + WINDOW_STEP)
-            cameras[part] = first.global_to_pixels(node.xyz[:WINDOW_STEP, :2]).to(cameras)
+            part = slice(start, start + layout.window_step)
+            cameras[part] = first.global_to_pixels(node.xyz[:layout.window_step, :2]).to(cameras)
             points[part] = first.global_to_pixels(node.transform(cloud)[..., :2]).to(points)
-            start += WINDOW_STEP
+            start += layout.window_step
         node = result['current']
         cameras[frames] = first.global_to_pixels(node.xyz[:, :2]).to(cameras)
         points[frames] = first.global_to_pixels(node.transform(result['canonical']['points'])[..., :2]).to(points)
@@ -99,7 +98,7 @@ def plot_ablation(dop, bounds, title, gt, rgb, images, results, out, animate=Fal
 
 @torch.inference_mode()
 def render(model, dataset, index, config, args, out):
-    sample, manager, prior = dataset.window_with_prior(index, full_map=args.frames > WINDOW_SIZE)
+    sample, manager, prior = dataset.window_with_prior(index, full_map=args.frames > args.window.window_size)
     sample = move(sample, args.device)
     variants = {'correct': {}, **satellite_ablation_inputs(dataset, sample, model.patch_size, index)}
     images = {name: data.get('satellite', sample['satellite']) for name, data in variants.items()}
@@ -111,7 +110,7 @@ def render(model, dataset, index, config, args, out):
     results = {}
     for name, data in variants.items():
         cameras, points, records = sliding(model, {**sample, **data}, manager, prior, dataset, index,
-                                           name, options, calls, config.get('stream_windows', 5))
+                                           name, options, calls, args.window, config.get('stream_windows', 5))
         results[name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()
@@ -136,11 +135,9 @@ def main():
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--indices', nargs='+', type=int, default=[0])
     parser.add_argument('--max-points', type=int, default=30000)
-    parser.add_argument('--frames', type=int, default=WINDOW_SIZE, help='Frames per sample. Each extra chunk needs six new frames')
+    parser.add_argument('--frames', type=int, help='Frames per sample (default: one configured window)')
     parser.add_argument('--animate', action='store_true', help='Save streaming trajectory GIFs')
     args = parser.parse_args()
-    if args.frames < WINDOW_SIZE:
-        parser.error(f'Each sample requires at least {WINDOW_SIZE} frames')
     model, dataset, resolved, step = load_validation(args, ROOT)
     config = resolved['args']
     out = args.out or args.experiment / f'satellite_ablation_step{step}'

@@ -1,4 +1,4 @@
-"""Eight-frame streaming with two shared frames."""
+"""Streaming inference with configurable overlapping windows."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
-from terra3r.streaming import OVERLAP, WINDOW_SIZE, WINDOW_STEP, chunk_indices, next_window_state
+from terra3r.streaming import WindowConfig, next_window_state
 from terra3r.pose_graph import Sim3Graph
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
 from terra3r.satellite.geotiff import GeoTIFFCropManager
@@ -31,6 +31,13 @@ def load_inference_model(weights, config):
     return model
 
 
+def inference_window(config, path=None):
+    if path is None and 'window' in config:
+        return WindowConfig(**config['window'])
+    path = path or Path(__file__).resolve().parents[1] / 'train/config/tiles.json'
+    return WindowConfig(**json.loads(path.read_text())['window'])
+
+
 def load_validation(args, split_root=Path('.')):
     """Load the experiment, validation windows and checkpoint for rendering."""
     from dataloader import TerraDataset
@@ -40,7 +47,12 @@ def load_validation(args, split_root=Path('.')):
     cfg = resolved['args']
     split = split_root / (getattr(args, 'split', None) or cfg['split'])
     paths = json.loads(split.read_text())['val']
-    dataset = TerraDataset(paths, frames=getattr(args, 'frames', WINDOW_SIZE), stride=cfg['val_stride'],
+    args.window = inference_window(cfg)
+    if getattr(args, 'frames', None) is None:
+        args.frames = args.window.window_size
+    if args.frames < args.window.window_size:
+        raise ValueError(f'Each sample requires at least {args.window.window_size} frames')
+    dataset = TerraDataset(paths, frames=args.frames, stride=cfg['val_stride'],
                            image_size=tuple(cfg['image_size']), crop_max_side=cfg['crop_max_side'],
                            crop_seed=cfg['seed'], **cfg.get('satellite_crop', resolved.get('satellite_crop', {})))
     state = torch.load(args.checkpoint or exp / 'latest.pt', map_location='cpu', weights_only=False, mmap=True)
@@ -68,13 +80,13 @@ class CropOutsideMap(ValueError):
 class Terra3rStreaming(WindowInference):
     """Carry overlapping UAV states and fixed-grid satellite states across windows."""
 
-    def __init__(self, model, manager, prior, *, calls=16,
+    def __init__(self, model, manager, prior, *, window, calls=16,
                  canonical_options=None, infer=None,
                  initial_crop=None, tile_cache=None, initial_padding_m=None, graph_windows=5):
-        super().__init__(model, calls, canonical_options, infer, tile_cache)
+        super().__init__(model, calls, canonical_options, window, infer, tile_cache)
         self.manager, self.prior, self.initial_crop = manager, prior, initial_crop
         self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
-        self.graph = Sim3Graph(graph_windows)
+        self.graph = Sim3Graph(window, graph_windows)
         self.pending_ids = []
         self.raw_trajectory = {}
         self.xyz = {}
@@ -88,9 +100,9 @@ class Terra3rStreaming(WindowInference):
     @torch.inference_mode()
     def process(self, images, frame_ids, *, features=None):
         frame_ids = list(frame_ids)
-        k = OVERLAP
-        if len(frame_ids) != WINDOW_SIZE or len(images) != WINDOW_SIZE or (self.windows and frame_ids[:k] != self.overlap_ids):
-            raise ValueError(f'Expected {WINDOW_SIZE} frames with {k} shared frame IDs')
+        k = self.window.overlap
+        if len(frame_ids) != self.window.window_size or len(images) != self.window.window_size or (self.windows and frame_ids[:k] != self.overlap_ids):
+            raise ValueError(f'Expected {self.window.window_size} frames with {k} shared frame IDs')
         candidate, prior = self.initial_crop, self.prior
         if self.windows:
             candidate = self.manager.crop_from_points(self.footprint, prior.heading, center_xy=prior.xy)
@@ -102,8 +114,8 @@ class Terra3rStreaming(WindowInference):
         sample, output, canonical, raw = self.infer_window(images, candidate, prior, features)
         xy = raw.xyz[:, :2].cpu()
         previous, current = self.graph.push(raw)
-        next_prior, self.footprint = next_window_state(current, canonical, prior)
-        prefix = (len(self.graph.solved) - 1) * WINDOW_STEP
+        next_prior, self.footprint = next_window_state(current, canonical, prior, self.window.window_step)
+        prefix = (len(self.graph.solved) - 1) * self.window.window_step
         ids = self.pending_ids[len(self.pending_ids) - prefix:] + frame_ids
         self.pending_ids = ids[:-k]
         updated = self.graph.track(lambda node: node.xyz).cpu()
@@ -128,7 +140,7 @@ class Terra3rStreaming(WindowInference):
                   'alignment_init': sample['alignment_init'].cpu().tolist(),
                   'phi': state['phi'].tolist(), 'camera_xy_m': xy.tolist(),
                   'overlap_error_m': errors,
-                  'next_prior': dict(frame_id=frame_ids[WINDOW_STEP], **pose_fields(next_prior))}
+                  'next_prior': dict(frame_id=frame_ids[self.window.window_step], **pose_fields(next_prior))}
         rotations = self.graph.track(lambda node: node.rotations)
         scales = self.graph.track(lambda node: node.log_scale.expand(len(node.centers)))
         record.update(graph_edge_source=self.graph.edge_source,
@@ -144,12 +156,12 @@ class Terra3rStreaming(WindowInference):
     def sequence(self, images):
         """Bootstrap once, then consume only new frames."""
         frames = iter(images)
-        chunk = list(islice(frames, WINDOW_SIZE))
+        chunk = list(islice(frames, self.window.window_size))
         start = 0
-        while len(chunk) == WINDOW_SIZE:
-            yield self.process(torch.stack(chunk), range(start, start + WINDOW_SIZE))
-            chunk = chunk[WINDOW_STEP:] + list(islice(frames, WINDOW_STEP))
-            start += WINDOW_STEP
+        while len(chunk) == self.window.window_size:
+            yield self.process(torch.stack(chunk), range(start, start + self.window.window_size))
+            chunk = chunk[self.window.window_step:] + list(islice(frames, self.window.window_step))
+            start += self.window.window_step
 
 
 def window_tracks(records):
@@ -184,6 +196,7 @@ def main():
     parser.add_argument('--dop', required=True)
     parser.add_argument('--prior', required=True, help='JSON: xy, heading_rad, optional roll_rad/pitch_rad, agl, K, image_hw')
     parser.add_argument('--checkpoint', required=True)
+    parser.add_argument('--config', type=Path, help='Override the checkpoint window settings from JSON')
     parser.add_argument('--out', required=True)
     parser.add_argument('--visualize', action='store_true', help='Export raw/fused PLY, HTML and DOP projection')
     parser.add_argument('--animate', action='store_true', help='Save a trajectory GIF with one frame per window')
@@ -207,6 +220,7 @@ def main():
                              float(data['agl']), K)
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     config = checkpoint.get('args', {})
+    layout = inference_window(config, args.config)
     model = load_inference_model(checkpoint['model'], config.get('model', {}))
     del checkpoint
     model = model.to(args.device).eval()
@@ -222,29 +236,29 @@ def main():
                             patch_size=model.patch_size, tile_size=model.satellite_encoder.tile_size,
                             tile_gsd=grid.get('tile_gsd', .2) if args.gsd is None else args.gsd,
                             tile_angle_deg=angle, tile_min_coverage=grid.get('tile_min_coverage', 0.)) as manager:
-        runner = Terra3rStreaming(model, manager, prior,
+        runner = Terra3rStreaming(model, manager, prior, window=layout,
                     initial_padding_m=grid.get('initial_padding_m'),
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
                     calls=args.calls, canonical_options=config.get('canonical_options', {}),
                     graph_windows=config.get('stream_windows', 5))
-        indices = list(chunk_indices(len(paths)))
+        indices = list(layout.chunk_indices(len(paths)))
         if not indices:
-            raise ValueError('At least eight frames are needed for bootstrap')
+            raise ValueError(f'At least {layout.window_size} frames are needed for bootstrap')
         unused = len(paths) - indices[-1][-1] - 1
         if unused:
             print(f'Skipping {unused} trailing frames outside complete windows')
         pending = deque()
         with (out / 'windows.jsonl').open('w') as log:
             for ids in indices:
-                fresh = ids[-WINDOW_STEP:] if runner.windows else ids
+                fresh = ids[-layout.window_step:] if runner.windows else ids
                 batch = load_images([paths[i] for i in fresh], tuple(args.image_size)).to(args.device)
-                images = torch.cat((images[WINDOW_STEP:], batch)) if runner.windows else batch
+                images = torch.cat((images[layout.window_step:], batch)) if runner.windows else batch
                 result = runner.process(images, ids)
                 log.write(json.dumps(result['record'], allow_nan=False) + '\n'); log.flush()
                 crop, canonical = result['crop'], result['canonical']
                 # Same ownership as Sim3Graph.track. Future windows own the shared suffix.
                 last = ids == indices[-1]
-                owned = ids if last else ids[:WINDOW_STEP]
+                owned = ids if last else ids[:layout.window_step]
                 edges = depth_edges(result['output']['depth'][:len(owned), ..., 0].float()).cpu()
                 points = canonical['points'][:len(owned)].clone()
                 rgb = images[:len(owned)].movedim(1, -1).cpu()

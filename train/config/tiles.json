@@ -3,6 +3,11 @@
     "tile_size": 252,
     "decode_chunk_size": 4
   },
+  "window": {
+    "window_size": 8,
+    "overlap": 2,
+    "window_step": 6
+  },
   "paths": {
     "split": "train/config/movingdrone.json",
     "checkpoint": "checkpoints/solv3r.safetensors"
@@ -31,7 +36,6 @@
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "stream_windows": 5,
-    "min_train_overlap": 2,
     "output": "experiments/terra3r_sim3",
     "height_lr": 0.0001,
     "geometry_head_lr": 3e-06
