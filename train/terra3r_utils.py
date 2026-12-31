@@ -13,7 +13,7 @@ import torch
 from safetensors.torch import load_file
 
 from terra3r.network.layers import ActivationCache
-from terra3r.network.sah import AbsoluteAlignmentHead, CorrespondenceTransformer
+from terra3r.network.sah import AbsoluteAlignmentHead, CorrespondenceTransformer, DecoupledAbsoluteAlignmentHead
 from terra3r.network.satellite_enc import TileMemory
 from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import WindowConfig, observe, window_features
@@ -23,6 +23,8 @@ _ARCHITECTURE = 'terra_ortho_geometry_v27'
 
 
 def architecture_for(model):
+    if isinstance(model.alignment_head, DecoupledAbsoluteAlignmentHead):
+        return 'terra_ortho_geometry_v31'
     if isinstance(model.alignment_head, AbsoluteAlignmentHead):
         return 'terra_ortho_geometry_v30'
     if isinstance(model.alignment_head.xy_head, CorrespondenceTransformer):
@@ -61,6 +63,17 @@ def load_base(model, path):
         saved = torch.load(path, map_location='cpu', weights_only=False)
         weights = saved['model']
         architecture = saved.get('architecture')
+        if isinstance(model.alignment_head, DecoupledAbsoluteAlignmentHead):
+            if architecture == 'terra_ortho_geometry_v30':
+                prefix = 'alignment_head.'
+                shared = {k: v for k, v in weights.items() if not k.startswith(prefix)}
+                for name, initial in model.alignment_head.state_dict().items():
+                    source = name.replace('grav_spatial_blocks.', 'spatial_blocks.').replace(
+                        'match_read.', 'read.').replace('match_temporal.', 'temporal.')
+                    shared[prefix + name] = weights.get(prefix + source, initial)
+                weights = shared
+            model.load_state_dict(weights)
+            return
         if isinstance(model.alignment_head, AbsoluteAlignmentHead) and architecture != architecture_for(model):
             # Transfer shared feature extractors only. Never interpret a residual head as absolute.
             prior_head = {k.removeprefix('alignment_head.'): weights.pop(k)
@@ -232,7 +245,7 @@ class TrainingStep(torch.nn.Module):
         calls = self.args.solver_calls
         state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
         cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
-        pair = None if isinstance(model.alignment_head, AbsoluteAlignmentHead) else getattr(self.args, 'xy_pair', None)
+        pair = None if isinstance(model.alignment_head, (AbsoluteAlignmentHead, DecoupledAbsoluteAlignmentHead)) else getattr(self.args, 'xy_pair', None)
         extra_xy = paired_xy(sample, pair)
         self.rollout_info['xy_paired'] = extra_xy is not None
         pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
@@ -322,6 +335,8 @@ def make_args():
     parser.set_defaults(**config['paths'], **config['train'], **config['validation'])
     args = parser.parse_args()
     args.model = config['model']
+    if config['loss'].get('decoupled_stepwise_loss') and not args.model.get('decoupled_alignment'):
+        parser.error('decoupled_stepwise_loss requires model.decoupled_alignment')
     args.window = config['window']
     try:
         WindowConfig(**args.window)

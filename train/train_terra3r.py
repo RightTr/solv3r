@@ -56,7 +56,7 @@ def main():
         raise ValueError(f'Output directory is not empty: {output}. Choose a new --output or use --resume')
     device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
     torch.cuda.set_device(device)
-    dist.init_process_group(backend='nccl')
+    dist.init_process_group(backend='gloo' if int(os.environ['WORLD_SIZE']) == 1 else 'nccl')
     rank, world_size = dist.get_rank(), dist.get_world_size()
     random.seed(args.seed + rank)
     torch.manual_seed(args.seed + rank)

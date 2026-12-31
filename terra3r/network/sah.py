@@ -16,13 +16,15 @@ SAH_DISTANCE_M = 50.  # Height reference and initial metric scale.
 _MAX_LOG_AGL_STEP = math.log(1.25)  # one step can undo a 20% underestimate
 
 
+def _unit(value, default):
+    value = value.float()
+    valid = value.norm(dim=-1, keepdim=True) > 1e-8
+    return F.normalize(torch.where(valid, value, value.new_tensor(default)), dim=-1)
+
+
 def activate_phi(raw):
-    gravity, yaw = raw[..., :3].float(), raw[..., 3:5].float()
-    gravity = torch.where(gravity.norm(dim=-1, keepdim=True) > 1e-8, gravity,
-                          gravity.new_tensor((0., 0., 1.)))
-    yaw = torch.where(yaw.norm(dim=-1, keepdim=True) > 1e-8, yaw,
-                      yaw.new_tensor((1., 0.)))
-    return torch.cat((F.normalize(gravity, dim=-1), F.normalize(yaw, dim=-1), raw[..., 5:].float()), dim=-1)
+    return torch.cat((_unit(raw[..., :3], (0., 0., 1.)), _unit(raw[..., 3:5], (1., 0.)),
+                      raw[..., 5:].float()), dim=-1)
 
 
 def rotate_xy(xy, yaw, inverse=False):
@@ -148,9 +150,8 @@ class CorrespondenceTransformer(nn.Module):
         return torch.where(valid.any(), raw, torch.zeros_like(raw))
 
 
-class AbsoluteAlignmentHead(nn.Module):
-    """Read a single absolute alignment from the whole window, without pose inputs."""
-    xy_head = None
+class _AbsoluteInputs(nn.Module):
+    """Shared input projections for both absolute readouts."""
 
     def __init__(self, embed_dim, satellite_frame, *, patch_size):
         super().__init__()
@@ -165,6 +166,14 @@ class AbsoluteAlignmentHead(nn.Module):
         self.fusion = nn.Linear(embed_dim + 64, embed_dim, bias=False)
         self.spatial_blocks = nn.ModuleList(
             GatedAttentionBlock(embed_dim, heads, rope=rope, init_values=.1) for _ in range(2))
+
+
+class AbsoluteAlignmentHead(_AbsoluteInputs):
+    xy_head = None
+
+    def __init__(self, embed_dim, satellite_frame, *, patch_size):
+        super().__init__(embed_dim, satellite_frame, patch_size=patch_size)
+        heads = satellite_frame.attn.num_heads
         self.scene_token = nn.Parameter(torch.randn(1, 1, embed_dim) * .02)
         self.read = GatedAttentionBlock(embed_dim, heads, init_values=1.)
         self.temporal = GatedAttentionBlock(embed_dim, heads, init_values=1.)
@@ -321,3 +330,74 @@ def satellite_projection(phi):
         return scale * xy + phi[6:8]
 
     return project
+
+
+def recover_origin_xy(up, yaw, log_scale, xy_center, points_center):
+    """Invert the projected offset from the first camera to the cloud centre."""
+    axes = chunk_axes(activate_phi(torch.cat((up, yaw))))[:2]
+    offset = (axes * points_center.float()).sum(-1)
+    return xy_center - log_scale.reshape(()).exp() * offset
+
+
+def centered_satellite_projection(up, yaw, log_scale, xy_center, points_center):
+    # Expand s R (p - centre) + xy once. Both interfaces now use the same
+    # FP32 addition order even for large raster coordinates.
+    origin = recover_origin_xy(up, yaw, log_scale, xy_center, points_center)
+    return satellite_projection(torch.cat((up, yaw, log_scale.reshape(1), origin)))
+
+
+class DecoupledAbsoluteAlignmentHead(_AbsoluteInputs):
+    """Separate spatial readouts on the shared Solver features, with a one-way gravity context."""
+    def __init__(self, embed_dim, satellite_frame, *, patch_size, use_up_aux=False):
+        super().__init__(embed_dim, satellite_frame, patch_size=patch_size)
+        heads = satellite_frame.attn.num_heads
+        self.grav_spatial_blocks = deepcopy(self.spatial_blocks)
+        for role in ('grav', 'scale', 'yaw', 'xy'):
+            setattr(self, 'q_' + role, nn.Parameter(torch.randn(1, 1, embed_dim) * .02))
+        self.grav_read = GatedAttentionBlock(embed_dim, heads, init_values=1.)
+        self.grav_temporal = GatedAttentionBlock(embed_dim, heads, init_values=1.)
+        self.match_read = GatedAttentionBlock(embed_dim, heads, init_values=1.)
+        self.match_temporal = GatedAttentionBlock(embed_dim, heads, init_values=1.)
+        self.gravity_head = alignment_mlp(embed_dim, 3, bias=[0., 0., -1.])
+        self.scale_head = alignment_mlp(embed_dim, 2, bias=[math.log(SAH_DISTANCE_M)] * 2)
+        self.yaw_head = alignment_mlp(embed_dim, 2, bias=[1., 0.])
+        self.xy_head = alignment_mlp(embed_dim, 2, bias=[1., 1.])
+        self.up_aux_head = nn.Linear(embed_dim, 2) if use_up_aux else None
+
+    def forward(self, view, spatial, pos, mask, uav, uav_pos, camera_tokens, intrinsics,
+                *, gsd, supervised=False):
+        dim = uav.shape[-1]
+        with torch.autocast(device_type=uav.device.type, enabled=False):
+            rays = patch_rays(uav_pos, intrinsics, self.patch_size)
+            location = (pos.flip(-1).float() - .5) * self.patch_size - .5
+            pe = self.map_pe(location / 512.)
+        visual, _, matching = self.matcher(uav, spatial, None, None, pe, mask, pos, supervised)
+        geometry = uav + self.ray_pe(rays)
+        cameras = F.layer_norm(camera_tokens, (dim,))
+        positions = F.pad(uav_pos, (0, 0, 1, 0))
+
+        def spatial_stream(patches, blocks):
+            tokens = torch.cat((cameras, patches), dim=1)
+            for block in blocks:
+                tokens = block(tokens, pos=positions)
+            return tokens
+
+        geom = spatial_stream(geometry, self.grav_spatial_blocks)
+        grav = self.grav_read(self.q_grav, context=geom[:, 1:].reshape(1, -1, dim))
+        state = self.grav_temporal(torch.cat((grav, geom[:, 0][None]), 1))[0, 0]
+        aux = None
+        if self.training and self.up_aux_head is not None:
+            aux = F.normalize(self.up_aux_head(geom[:, 1:]).float(), dim=-1)
+
+        tokens = spatial_stream(geometry + self.fusion(visual), self.spatial_blocks)
+        queries = torch.cat((self.q_scale, self.q_yaw, self.q_xy), 1) + F.layer_norm(view, (dim,))
+        scene = self.match_read(queries, context=tokens[:, 1:].reshape(1, -1, dim))
+        seq = torch.cat((scene, state.detach().reshape(1, 1, dim), tokens[:, 0][None]), 1)
+        scale, heading, center = self.match_temporal(seq)[0, :3].unbind()
+        with torch.autocast(device_type=uav.device.type, enabled=False):
+            up = _unit(self.gravity_head(state.float()), (0., 0., 1.))
+            yaw = _unit(self.yaw_head(heading.float()), (1., 0.))
+            sizes = self.scale_head(scale.float()) - torch.as_tensor(gsd, device=uav.device).float().reshape(()).log()
+            return dict(up=up, yaw=yaw, log_scale=sizes[:1],
+                        xy_center=self.xy_head(center.float()) * 512., agl_px=sizes[1].exp(),
+                        matching=matching, up_aux=aux)

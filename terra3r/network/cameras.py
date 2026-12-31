@@ -126,11 +126,14 @@ def canonicalize_geometry(world_points, pose_enc, grid_size=64, min_scale=1e-4):
     origin = cameras[0]
     distances = _sample_offsets(points[:1], cameras[:1], grid_size).norm(dim=-1)
     valid = torch.isfinite(distances)
-    if not valid.any():
-        raise ValueError('Canonical scale requires finite first-view points and camera origin')
-    raw_scale = distances[valid].median()
+    raw_scale = distances[valid].median() if valid.any() else distances.new_zeros(())
     scale = raw_scale.clamp_min(min_scale)
-    return {'points': (points - origin) / scale, 'cameras': (cameras - origin) / scale,
+    norm_points = (points - origin) / scale
+    with torch.no_grad():
+        samples = _sample_offsets(norm_points, torch.zeros_like(cameras), grid_size).reshape(-1, 3)
+        samples = samples[torch.isfinite(samples).all(-1)]
+        center = samples.median(dim=0).values if len(samples) else origin.new_zeros(3)
+    return {'points': norm_points, 'points_center': center, 'cameras': (cameras - origin) / scale,
             'origin': origin, 'scale': scale, 'raw_scale': raw_scale,
             'scale_valid': raw_scale >= min_scale, 'valid_points': valid.sum(),
             'sampled_points': distances.numel()}

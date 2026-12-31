@@ -1,11 +1,13 @@
 """Terra3R validation metrics and satellite ablations."""
 import json
 import math
+from statistics import median
 from itertools import zip_longest
 
 import torch
 import torch.nn.functional as F
 
+from terra3r.loss.decoupled import alignment_diagnostics, target_phi
 from terra3r.loss.geometry import _relative_poses, _rotation_error
 from terra3r.network.sah import satellite_projection
 from terra3r.network.cameras import pose_enc_to_extri_intri, canonicalize_geometry, pixel_grid, valid_depth
@@ -158,7 +160,9 @@ def average_metrics(rows):
     result = {}
     for key in set().union(*(row.keys() for row in rows)):
         values = [row[key] for row in rows if key in row]
-        if isinstance(values[0], list):
+        if key in ('scale_ratio_median', 'yaw_err_median_deg'):
+            result[key] = median(values)
+        elif isinstance(values[0], list):
             # Short windows contribute only to frame positions they contain.
             result[key] = []
             for column in zip_longest(*values):
@@ -316,6 +320,10 @@ def _evaluate_window(model, criterion, sample, calls, canonical, probe_xy=False)
             losses['chunk_gravity_error_deg'] = torch.rad2deg((phi[:3] @ up).clamp(-1, 1).acos())
         scale = losses.get('geo_gt_scale_m')
         if scale is not None and scale > 0:
+            if 'xy_center_err_m' not in losses:
+                gt = target_phi(pred, sample, scale)
+                losses.update(alignment_diagnostics(phi, gt, pred['canonical']['points_center'],
+                                                    sample, pred['pose_enc']))
             losses['chunk_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
             **(xy_probe_metrics(pred, sample, positions) if probe_xy else {}),
@@ -338,7 +346,10 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
         metrics = dict(solver_calls=args.solver_calls, **average_metrics(records))
         report['results'].append(metrics)
         write_log(dict(split='validation', step=step, **metrics))
-        tqdm.write(f"step={step} solver_calls={args.solver_calls} val={metrics['total']:.4f}")
+        diagnostics = ('xy_center_err_m', 'c0_xy_err_m', 'along_axis_bias_c0_m', 'along_axis_bias_center_m',
+                       'scale_ratio_median', 'gravity_pitch_signed_deg', 'yaw_err_mean_deg', 'yaw_err_median_deg')
+        extra = ''.join(f' {k}={metrics[k]:.4f}' for k in diagnostics if k in metrics)
+        tqdm.write(f"step={step} solver_calls={args.solver_calls} val={metrics['total']:.4f}{extra}")
     (output / 'val').mkdir(exist_ok=True)
     (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
     return metrics['total'] if records else None

@@ -15,7 +15,8 @@ from .heads import CameraHead, DecoderHead
 from .layers import PatchEmbed, recompute
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import AbsoluteAlignmentHead, SatelliteAlignmentHead
+from .sah import (AbsoluteAlignmentHead, DecoupledAbsoluteAlignmentHead, SatelliteAlignmentHead,
+                  recover_origin_xy)
 
 
 class Terra3RNetwork(nn.Module):
@@ -23,7 +24,7 @@ class Terra3RNetwork(nn.Module):
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
                  head_heads=6, decode_chunk_size=8, tile_size=252, patch_xy=False,
-                 joint_alignment=False, absolute_alignment=False):
+                 joint_alignment=False, absolute_alignment=False, decoupled_alignment=False, use_up_aux=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -47,10 +48,18 @@ class Terra3RNetwork(nn.Module):
             module.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
+        if decoupled_alignment and not absolute_alignment:
+            raise ValueError('decoupled_alignment requires absolute_alignment')
+        if use_up_aux and not decoupled_alignment:
+            raise ValueError('use_up_aux requires decoupled_alignment')
         if absolute_alignment:
             if patch_xy or joint_alignment:
                 raise ValueError('Absolute SAH cannot be combined with a prior-based readout')
-            self.alignment_head = AbsoluteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size)
+            if decoupled_alignment:
+                self.alignment_head = DecoupledAbsoluteAlignmentHead(
+                    embed_dim, self.block.frame_attn, patch_size=patch_size, use_up_aux=use_up_aux)
+            else:
+                self.alignment_head = AbsoluteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size)
         else:
             self.alignment_head = SatelliteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size,
                                                          patch_xy=patch_xy, joint_alignment=joint_alignment)
@@ -90,7 +99,8 @@ class Terra3RNetwork(nn.Module):
     def decode_aligned(self, z, pos, sat, coords, encoded, mask, prior=None, agl_px=None, image_hw=None, *, intrinsics, gsd,
                        supervised=False, canonical_options=None, extra_xy=None):
         """Read all views in one canonical frame, with the same scale as the losses."""
-        absolute = isinstance(self.alignment_head, AbsoluteAlignmentHead)
+        decoupled = isinstance(self.alignment_head, DecoupledAbsoluteAlignmentHead)
+        absolute = decoupled or isinstance(self.alignment_head, AbsoluteAlignmentHead)
         if absolute and extra_xy is not None:
             raise ValueError('XY prior probes are not applicable to absolute alignment')
         output = self.decode(z, *image_hw, pos)
@@ -102,9 +112,18 @@ class Terra3RNetwork(nn.Module):
             c2w, _ = pose_enc_to_extri_intri(output['pose_enc'].float())
 
         if absolute:
-            phi, agl, matching = self.alignment_head(
+            result = self.alignment_head(
                 sat[:, :1], patches, positions, valid, z[:, self.patch_start_idx:],
                 pos[:, self.patch_start_idx:], z[:, :1], intrinsics, gsd=gsd, supervised=supervised)
+            if decoupled:
+                center = canonical['points_center'].detach()
+                result['points_center'] = center
+                up, yaw, log_s = result['up'], result['yaw'], result['log_scale']
+                origin = recover_origin_xy(up, yaw, log_s, result['xy_center'], center)
+                phi = torch.cat((up, yaw, log_s, origin))
+                agl, matching = result['agl_px'], result['matching']
+            else:
+                phi, agl, matching = result
             # Only for the existing per-frame auxiliary losses. Pose decoding
             # never feeds into the absolute readout.
             with torch.autocast(device_type=z.device.type, enabled=False):
@@ -144,6 +163,8 @@ class Terra3RNetwork(nn.Module):
         height = self.satellite_height_head.tiled_height(
             patches, positions, valid[0], encoded['grid_size'], self.satellite_encoder.side, self.decode_chunk_size)
         output['geo_state'] = dict(phi=phi, agl_px=agl, satellite_height=height[0])
+        if decoupled:
+            output['geo_state']['decoupled'] = result
         if supervised:
             output['geo_state']['matching'] = matching
         return output
