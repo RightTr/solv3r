@@ -82,7 +82,7 @@ class TerraDataset(Dataset):
             return result[0]
 
         # Only training can skip an empty crop. Never draw the same window twice.
-        original, frames, seed, max_step = index
+        original, frames, seed, max_step = index[:4]
         rng = Random(seed)
         for other in rng.sample(range(len(self) - 1), min(4, len(self) - 1)):
             replacement = other + int(other >= original)
@@ -94,7 +94,7 @@ class TerraDataset(Dataset):
     def window_with_prior(self, index, *, full_map=False):
         """Expose the exact initial crop and noisy prior for recursive evaluation."""
         sample = self.dataset[index]
-        training = isinstance(index, tuple) and len(index) == 4
+        training = isinstance(index, tuple) and len(index) in (4, 5)
         if training:
             sample_seed = index[2]
         elif self.crop_seed is None:

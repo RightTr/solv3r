@@ -103,14 +103,6 @@ def main():
                                         gradient_as_bucket_view=True, find_unused_parameters=True)
     # Keep the original LR schedule when stopping a short ablation early.
     end = min(args.steps, getattr(args, 'stop_at', args.steps))
-    if getattr(args, 'xy_pair', None) and args.resume and start < args.noise_steps:
-        if rank == 0 and not (output / 'val' / f'step_{start:06d}.json').exists():
-            model.eval()
-            with torch.random.fork_rng(devices=[device]):
-                run_validation(model, criterion, validation_windows(args), args, start, output, write_log)
-            model.train()
-            keep_frozen_eval(model)
-        dist.barrier()
     progress = tqdm(range(start, end), initial=start, total=end, desc='Terra3R', disable=rank != 0)
     last_time = time.monotonic()
     processed = 0
@@ -134,13 +126,18 @@ def main():
             events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
             events[0].record()
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            losses = train(sample, step=number)
+            losses = train(sample)
         processed += 1
         if measure:
             events[1].record()
         losses['total'].backward()
         if measure:
             events[2].record()
+            for name in ('scale_head', 'agl_head'):
+                head = getattr(model.alignment_head, name)
+                losses[name + '_grad_norm'] = torch.stack([
+                    p.grad.detach().norm() for p in head.parameters() if p.grad is not None]).norm()
+            losses['up_aux_grad_norm'] = model.alignment_head.up_aux_head.weight.grad.detach().norm()
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()

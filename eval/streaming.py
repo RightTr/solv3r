@@ -25,8 +25,12 @@ from train.terra3r_utils import WindowInference
 
 def load_inference_model(weights, config):
     config = dict(config)
-    config.pop('overlap', None)  # Older checkpoints stored the inference overlap.
+    # Old V32 snapshots stored architecture switches alongside shape parameters.
+    for key in ('overlap', 'absolute_alignment', 'decoupled_alignment', 'split_scale_agl', 'use_up_aux'):
+        config.pop(key, None)
     model = Terra3RNetwork(**config)
+    from train.terra3r_utils import _add_up_aux
+    _add_up_aux(model, {'model': weights})
     model.load_state_dict(weights)
     return model
 

@@ -277,40 +277,12 @@ def trajectory_metrics(outputs, targets, canonical_options=None):
     return metrics
 
 
-def xy_probe_positions(sample, radius_m=5.):
-    center = sample['satellite_camera_pixels'][0].float()
-    offsets = center.new_tensor([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
-    return center + offsets * (radius_m / sample['satellite_gsd'])
-
-
-def xy_probe_metrics(pred, sample, positions):
-    center, xm, xp, ym, yp = pred['extra_xy'].float()
-    step = positions[2, 0] - positions[1, 0]
-    response = 1. - torch.stack((xp[0] - xm[0], yp[1] - ym[1])) / step
-    prior = sample['alignment_init'].reshape(8)[6:].float()
-    correction = pred['geo_state']['phi'][6:8].float() - prior
-    # Evaluate both directions of each axis on the same crop and solver state.
-    shifted = pred['extra_xy'][1:].float()
-    target = positions[0] - positions[1:]
-    toward_gt = ((shifted - positions[1:]) * target).sum(-1) > 0
-    error = (shifted - positions[0]).norm(dim=-1)
-    return dict(xy_prior_response=float(response.mean()),
-                xy_probe_direction_accuracy=float(toward_gt.float().mean()),
-                xy_probe_both_directions=float(toward_gt.reshape(2, 2).all(-1).float().mean()),
-                xy_probe_error_m=float(error.mean() * sample['satellite_gsd']),
-                xy_probe_success=float((error < target.norm(dim=-1)).float().mean()),
-                xy_prior_response_x=float(response[0]), xy_prior_response_y=float(response[1]),
-                xy_perfect_prior_error_m=float((center - positions[0]).norm() * sample['satellite_gsd']),
-                xy_correction_direction_accuracy=float((correction @ (positions[0] - prior)) > 0))
-
-
-def _evaluate_window(model, criterion, sample, calls, canonical, probe_xy=False):
+def _evaluate_window(model, criterion, sample, calls, canonical):
     """Decode once after the configured solver iterations."""
     cross = {}
     inputs = window_inputs(model, sample)
-    positions = xy_probe_positions(sample) if probe_xy else None
     pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross,
-                      canonical_options=canonical, extra_xy=positions)[0]
+                      canonical_options=canonical)[0]
     losses = criterion(pred, sample, canonical=pred['canonical'])
     with torch.autocast(device_type=pred['pose_enc'].device.type, enabled=False):
         phi = pred['geo_state']['phi'].float()
@@ -326,7 +298,6 @@ def _evaluate_window(model, criterion, sample, calls, canonical, probe_xy=False)
                                                     sample, pred['pose_enc']))
             losses['chunk_scale_rel_error'] = (phi[5].exp() * sample['satellite_gsd'] / scale - 1).abs()
     return {**{k: float(v) for k, v in losses.items()}, **geometry_metrics(pred, sample),
-            **(xy_probe_metrics(pred, sample, positions) if probe_xy else {}),
             **trajectory_metrics(pred, sample, canonical), **alignment_metrics(pred, sample, canonical),
             **{k: float(v) for k, v in cross.items()}}
 
@@ -338,8 +309,7 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     for sample in tqdm(loader, desc='Validation', unit='window', leave=False):
         sample = move(sample, device)
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            records.append(_evaluate_window(model, criterion, sample, args.solver_calls, args.canonical_options,
-                                            probe_xy=bool(getattr(args, 'xy_pair', None)) and not args.model.get('absolute_alignment')))
+            records.append(_evaluate_window(model, criterion, sample, args.solver_calls, args.canonical_options))
 
     report = dict(step=step, results=[])
     if records:

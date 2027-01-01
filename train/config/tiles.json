@@ -1,6 +1,5 @@
 {
   "model": {
-    "absolute_alignment": true,
     "tile_size": 252,
     "decode_chunk_size": 4
   },
@@ -18,28 +17,30 @@
     "noise_steps": 55000,
     "stride": 6,
     "max_frame_step": 5,
-    "tile_gsd_range": [0.15, 0.30],
-    "image_size": [
-      252,
-      448
-    ],
+    "tile_gsd_range": [0.15, 0.3],
+    "image_size": [252, 448],
     "crop_max_side": 1036,
     "warmup": 500,
-    "stage2_lr": 1e-5,
+    "stage2_lr": 1e-05,
     "weight_decay": 0.01,
     "grad_clip": 1.0,
-    "seed": 42,
+    "seed": 20251,
     "num_workers": 4,
     "log_every": 25,
     "solver_calls": 16,
-    "gpu_target_gib": 20,
+    "gpu_target_gib": 14,
     "satellite_lr": 2e-05,
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "stream_windows": 5,
-    "output": "experiments/terra3r_absolute_sah",
+    "output": "experiments/terra3r_v32_balanced_up",
     "height_lr": 0.0001,
-    "geometry_head_lr": 3e-06
+    "geometry_head_lr": 3e-06,
+    "pose_sampling": {
+      "pitch_edges": [45, 65, 72],
+      "pitch_weights": [0.15, 0.3, 0.1, 0.45],
+      "height_edges": [150, 250]
+    }
   },
   "validation": {
     "validate_every": 500,
@@ -51,28 +52,9 @@
     }
   },
   "loss": {
-    "alignment_weights": {
-      "first_agl": 0.5,
-      "first_xy": 1.0,
-      "first_yaw": 0.5,
-      "camera_xy": 1.0,
-      "point_3d": 1.0
-    },
-    "geometry_weights": {
-      "point_weight": 10.0,
-      "relative_weight": 10.0,
-      "ray_weight": 1.0,
-      "translation_weight": 1.0,
-      "rotation_weight": 1.0,
-      "normal_weight": 0.1,
-      "canonical_weight": 1.0,
-      "gravity_weight": 0.5,
-      "scale_weight": 0.5,
-      "normal_depth_threshold": 0.05
-    }
-  },
-  "canonical": {
-    "min_scale": 0.0001
+    "c0_weight": 0.5,
+    "agl_weight": 10.0,
+    "agl_beta": 0.1
   },
   "satellite_crop": {
     "crop_expansion_ratio": 1.1,
@@ -82,8 +64,6 @@
     "heading_noise_max_deg": 20.0,
     "tilt_noise_max_deg": 10.0,
     "agl_relative_noise_max": 0.2,
-    "tile_gsd": 0.2,
-    "tile_min_coverage": 0.0,
-    "tile_angle_deg": 0.0
+    "tile_gsd": 0.2
   }
 }

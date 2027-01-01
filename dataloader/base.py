@@ -62,10 +62,17 @@ class BaseSequenceDataset(Dataset):
         sequence, _ = self.index[self.indices_by_scene[scene][0]]
         return {"name": scene, "path": str(sequence), "variant": sequence.name}
 
-    def training_frames(self, sequence, count, seed, max_step):
+    def training_frames(self, sequence, count, seed, max_step, first=None):
         """Draw a uniform feasible step, then a uniform start over valid runs."""
         rng = Random(f'frames:{seed}')
         runs = self.frame_runs[sequence]
+        if first is not None:
+            # A balanced request already selected the first frame. Randomize
+            # the stride without moving that frame or crossing a sequence gap.
+            end = next(start + n for start, n in runs if start <= first < start + n)
+            limit = min(max_step, (end - first - 1) // (count - 1))
+            step = rng.randint(1, limit)
+            return range(first, first + count * step, step)
         limit = (max(length for _, length in runs) - 1) // (count - 1)
         step = rng.randint(1, min(max_step, limit))
         span = (count - 1) * step

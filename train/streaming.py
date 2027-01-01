@@ -1,5 +1,9 @@
 """Clip-level streaming training and fixed-trajectory evaluation."""
 import json
+import math
+from bisect import bisect_right
+from collections import defaultdict
+from random import Random
 from pathlib import Path
 
 import torch
@@ -71,6 +75,40 @@ def validation_windows(args):
     return DataLoader(Subset(dataset, indices.tolist()), batch_size=None, **loader_options(args))
 
 
+class BalancedStarts:
+    """Select clip starts by depression angle, then uniformly over occupied AGL bins."""
+    def __init__(self, dataset, frames, pitch_edges, pitch_weights, height_edges):
+        if (len(pitch_weights) != len(pitch_edges) + 1 or min(pitch_weights) < 0
+                or pitch_edges != sorted(pitch_edges) or height_edges != sorted(height_edges)):
+            raise ValueError('Invalid pose sampling bins')
+        source = dataset.dataset
+        bins = [defaultdict(list) for _ in pitch_weights]
+        # The index selects the sequence; the fifth request field fixes its
+        # actual start. All valid starts remain eligible, including off-stride ones.
+        first_index = {}
+        for i, (sequence, _) in enumerate(source.index):
+            first_index.setdefault(sequence, i)
+        for sequence, index in first_index.items():
+            poses = source.load_poses(sequence)
+            for start, n in source.frame_runs[sequence]:
+                for fid in range(start, start + n - frames + 1):
+                    pose = poses[fid][0]
+                    pitch = math.degrees(math.asin(max(-1., min(1., -pose[2, 2]))))
+                    height = pose[2, 3] - dataset.ground_z
+                    angle_bin = bisect_right(pitch_edges, round(pitch, 5))
+                    bins[angle_bin][bisect_right(height_edges, height)].append((index, fid))
+        self.groups = [list(group.values()) for group in bins if group]
+        self.weights = [w for w, group in zip(pitch_weights, bins) if group]
+        if not sum(self.weights):
+            raise ValueError('No eligible clip starts for pose sampling')
+
+    def request(self, seed, frames, max_step):
+        rng = Random(f'pose:{seed}')
+        group = rng.choices(self.groups, weights=self.weights)[0]
+        index, start = rng.choice(rng.choice(group))
+        return index, frames, seed, max_step, start
+
+
 def training_clips(args, start):
     paths = json.loads(Path(args.split).read_text())['train']
     streaming = start >= args.noise_steps
@@ -81,6 +119,7 @@ def training_clips(args, start):
                              tile_gsd_range=getattr(args, 'tile_gsd_range', None))
     # Stage 2 shares the map and tile memory across windows on the host.
     source = dataset.dataset if streaming else dataset
+    starts = BalancedStarts(dataset, frames, **args.pose_sampling)
     sampler = DistributedSampler(source, seed=args.seed)
     requests = []
     loader = DataLoader(source, sampler=requests, batch_size=None,
@@ -91,7 +130,7 @@ def training_clips(args, start):
         sampler.set_epoch(epoch)
         epoch_seed = args.seed + epoch * len(dataset)
         indices = list(sampler)[skip:]
-        requests[:] = [(i, frames, epoch_seed + i, args.max_frame_step) for i in indices]
+        requests[:] = [starts.request(epoch_seed + i, frames, args.max_frame_step) for i in indices]
         if streaming:
             for i, clip in zip(indices, loader):
                 yield from StreamClip(window).windows(clip, dataset, epoch_seed + i)

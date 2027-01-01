@@ -1,10 +1,7 @@
 {
   "model": {
-    "absolute_alignment": true,
     "tile_size": 252,
-    "decode_chunk_size": 4,
-    "decoupled_alignment": true,
-    "use_up_aux": false
+    "decode_chunk_size": 4
   },
   "window": {
     "window_size": 8,
@@ -13,21 +10,15 @@
   },
   "paths": {
     "split": "train/config/movingdrone.json",
-    "checkpoint": "experiments/terra3r_v30_absolute_sah_20261230_2329/ablation_38k/step38000.pt"
+    "resume": "experiments/terra3r_v32_split_scale_agl_from44k/diagnose_xy/46500.pt"
   },
   "train": {
     "steps": 80000,
     "noise_steps": 55000,
     "stride": 6,
     "max_frame_step": 5,
-    "tile_gsd_range": [
-      0.15,
-      0.3
-    ],
-    "image_size": [
-      252,
-      448
-    ],
+    "tile_gsd_range": [0.15, 0.3],
+    "image_size": [252, 448],
     "crop_max_side": 1036,
     "warmup": 500,
     "stage2_lr": 1e-05,
@@ -42,10 +33,14 @@
     "qkv_lr": 0.0001,
     "alignment_lr": 0.0001,
     "stream_windows": 5,
-    "output": "experiments/terra3r_v31_decoupled_from38k",
+    "output": "experiments/terra3r_v32_balanced_up_from46500",
     "height_lr": 0.0001,
     "geometry_head_lr": 3e-06,
-    "start_step": 38000
+    "pose_sampling": {
+      "pitch_edges": [45, 65, 72],
+      "pitch_weights": [0.15, 0.3, 0.1, 0.45],
+      "height_edges": [150, 250]
+    }
   },
   "validation": {
     "validate_every": 500,
@@ -57,31 +52,9 @@
     }
   },
   "loss": {
-    "alignment_weights": {
-      "first_agl": 0.5,
-      "first_xy": 1.0,
-      "first_yaw": 0.5,
-      "camera_xy": 1.0,
-      "point_3d": 1.0
-    },
-    "geometry_weights": {
-      "point_weight": 10.0,
-      "relative_weight": 10.0,
-      "ray_weight": 1.0,
-      "translation_weight": 1.0,
-      "rotation_weight": 1.0,
-      "normal_weight": 0.1,
-      "canonical_weight": 1.0,
-      "gravity_weight": 0.5,
-      "scale_weight": 0.5,
-      "normal_depth_threshold": 0.05
-    },
-    "decoupled_stepwise_loss": true,
-    "joint_geo_weight": 0.0,
-    "detached_base_prob": 0.0
-  },
-  "canonical": {
-    "min_scale": 0.0001
+    "c0_weight": 0.5,
+    "agl_weight": 10.0,
+    "agl_beta": 0.1
   },
   "satellite_crop": {
     "crop_expansion_ratio": 1.1,
@@ -91,8 +64,6 @@
     "heading_noise_max_deg": 20.0,
     "tilt_noise_max_deg": 10.0,
     "agl_relative_noise_max": 0.2,
-    "tile_gsd": 0.2,
-    "tile_min_coverage": 0.0,
-    "tile_angle_deg": 0.0
+    "tile_gsd": 0.2
   }
 }
