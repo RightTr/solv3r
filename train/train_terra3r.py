@@ -67,6 +67,10 @@ def main():
     model = Terra3RNetwork(**args.model)
     if not args.resume:
         load_base(model, args.checkpoint)
+    if not hasattr(model.alignment_head, "prior_read"):
+        model.alignment_head.enable_prior()
+    if getattr(args, 'view_xy', False) and not hasattr(model.alignment_head, 'xy_read'):
+        model.alignment_head.enable_view_xy(model.refiner)
     configure_trainable(model)
     model.to(device).train()
     keep_frozen_eval(model)
@@ -133,7 +137,7 @@ def main():
         losses['total'].backward()
         if measure:
             events[2].record()
-            for name in ('scale_head', 'agl_head'):
+            for name in ('scale_head', 'agl_head', 'xy_head'):
                 head = getattr(model.alignment_head, name)
                 losses[name + '_grad_norm'] = torch.stack([
                     p.grad.detach().norm() for p in head.parameters() if p.grad is not None]).norm()
@@ -175,6 +179,8 @@ def main():
             model.eval()
             if streaming:
                 score = validate_stream(model, args, number, output, write_log)
+                if getattr(args, 'view_xy', False):
+                    run_validation(model, criterion, validation_windows(args), args, number, output, write_log)
             else:
                 score = run_validation(model, criterion, validation_windows(args), args, number, output, write_log)
             model.train()

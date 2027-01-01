@@ -62,10 +62,10 @@ def loader_options(args):
     return options
 
 
-def window_dataset(args, paths, stride, frames=None, *, tile_gsd_range=None):
+def window_dataset(args, paths, stride, frames=None, *, tile_gsd_range=None, stratified_xy=False):
     return TerraDataset(paths, frames=args.window['window_size'] if frames is None else frames, stride=stride, image_size=args.image_size,
                         crop_max_side=args.crop_max_side, crop_seed=args.seed,
-                        tile_gsd_range=tile_gsd_range, **args.satellite_crop)
+                        stratified_xy=stratified_xy, tile_gsd_range=tile_gsd_range, **args.satellite_crop)
 
 
 def validation_windows(args):
@@ -116,7 +116,7 @@ def training_clips(args, start):
     window = WindowConfig(**args.window)
     frames = window.frame_count(windows)
     dataset = window_dataset(args, paths, args.stride, frames,
-                             tile_gsd_range=getattr(args, 'tile_gsd_range', None))
+                             tile_gsd_range=getattr(args, 'tile_gsd_range', None), stratified_xy=True)
     # Stage 2 shares the map and tile memory across windows on the host.
     source = dataset.dataset if streaming else dataset
     starts = BalancedStarts(dataset, frames, **args.pose_sampling)

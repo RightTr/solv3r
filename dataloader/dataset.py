@@ -46,7 +46,7 @@ class TerraDataset(Dataset):
                  agl_relative_noise_max=.2, crop_expansion_ratio=1.3, crop_padding_m=10.,
                  crop_seed=None, ground_z=0., tilt_noise_max_deg=10.,
                  tile_size=252, tile_gsd=.2, tile_angle_deg=0.,
-                 initial_padding_m=None, tile_min_coverage=0., tile_gsd_range=None):
+                 initial_padding_m=None, tile_min_coverage=0., tile_gsd_range=None, stratified_xy=False):
         self.dataset = MovingDroneDataset(paths, output='training', mode='window',
                                           window_size=frames, stride=stride, frame_step=frame_step,
                                           image_size=image_size)
@@ -54,7 +54,7 @@ class TerraDataset(Dataset):
         self.tile_options = dict(tile_size=tile_size, tile_angle_deg=tile_angle_deg, tile_min_coverage=tile_min_coverage,
                                  expansion_ratio=float(crop_expansion_ratio), padding_m=float(crop_padding_m),
                                  max_side=int(crop_max_side))
-        self.prior_options = dict(xy_noise_max_m=float(xy_noise_max_m), heading_noise_max_deg=float(heading_noise_max_deg),
+        self.prior_options = dict(stratified_xy=stratified_xy, xy_noise_max_m=float(xy_noise_max_m), heading_noise_max_deg=float(heading_noise_max_deg),
                                   tilt_noise_max_deg=float(tilt_noise_max_deg), initial_padding_m=initial_padding_m,
                                   agl_relative_noise_max=float(agl_relative_noise_max))
         self.full_dop_cache_size = int(full_dop_cache_size)
@@ -134,7 +134,8 @@ class TerraDataset(Dataset):
         if self.tile_gsd_range is not None:
             gsd = Random(f'gsd:{sample_seed}').uniform(*self.tile_gsd_range)
         manager = SatelliteCropManager(source, pixel_to_global, tile_gsd=gsd, **self.tile_options)
-        return PriorAssistedInitializer(manager, seed=sample_seed, ground_z=self.ground_z, **self.prior_options)
+        return PriorAssistedInitializer(manager, seed=sample_seed, ground_z=self.ground_z,
+                                        **self.prior_options)
 
     def supervise_crop(self, sample, manager, crop, noisy_prior, *, full_map=False):
         pose = sample['absolute_poses'][0]

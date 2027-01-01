@@ -134,7 +134,10 @@ class Attention(QKVProjection):
             out = torch.cat((view, patches), dim=2)
         else:
             if self.rope is not None and pos is not None:
-                q, k = self.rope(q, pos, k)
+                if context is not None:
+                    k = self.rope(k, pos)  # Queries are at the prior origin.
+                else:
+                    q, k = self.rope(q, pos, k)
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = self.proj(out.transpose(1, 2).reshape(B, -1, C))
         return out

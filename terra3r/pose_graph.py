@@ -53,9 +53,10 @@ def _so3_log(rotation):
 
 @dataclass
 class Sim3Edge:
-    """Rigid camera measurement between consecutive windows."""
+    """Camera measurement from right to left canonical coordinates."""
     translation: torch.Tensor
     rotation: torch.Tensor
+    log_ratio: torch.Tensor | None = None
 
 
 def _camera_edge(left, right, overlap):
@@ -90,6 +91,8 @@ def _edge_residual(left, right, edge, eye, weights):
     delta = right.translation[0] - left.translation[0] - arm
     inverse_rotation = (left.rotation[0] @ edge.rotation).T
     log_s = left.log_scale[0]
+    if edge.log_ratio is not None:
+        log_s = log_s + edge.log_ratio
     inverse = (-log_s).exp() * inverse_rotation
     omega = _so3_log(inverse_rotation @ right.rotation[0])
     sigma = right.log_scale[0] - log_s
@@ -150,12 +153,18 @@ class Sim3Graph:
         return "camera" if self.edges else None
 
     @torch.no_grad()
-    def push(self, node):
+    def push(self, node, *, depth_ratio=None):
         if len(self.nodes) == self.windows:
             self.boundary = self.solved[0], self.edges.pop(0)
             self.nodes.pop(0)
         if self.nodes:
             edge = _camera_edge(self.nodes[-1], node, self.window.overlap)
+            if depth_ratio is not None:
+                k = self.window.overlap
+                ratio = depth_ratio.to(node.centers)
+                edge.log_ratio = ratio.log()
+                edge.translation = (self.nodes[-1].centers[-k:] -
+                                    ratio * (node.centers[:k] @ edge.rotation.T)).mean(0)
             self.edges.append(edge)
             node = node.with_z(self.solved[-1].transform(edge.translation)[2])
         self.nodes.append(node)

@@ -281,8 +281,29 @@ def _evaluate_window(model, criterion, sample, calls, canonical):
     """Decode once after the configured solver iterations."""
     cross = {}
     inputs = window_inputs(model, sample)
-    pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross,
-                      canonical_options=canonical)[0]
+    head = model.alignment_head
+    captured = []
+    if hasattr(head, 'xy_read'):
+        hook = head.register_forward_pre_hook(lambda _, xs: captured.append(xs[:4]))
+    try:
+        pred = run_window(model, sample, inputs, calls, supervised=True, cross_metrics=cross,
+                          canonical_options=canonical)[0]
+    finally:
+        if hasattr(head, 'xy_read'):
+            hook.remove()
+    if captured:
+        prior = sample['alignment_init'].float().reshape(8).clone()
+        prior[6:] = sample['satellite_camera_pixels'][0]
+        gsd = sample['satellite_gsd']
+        def correction(offset):
+            shifted = prior.clone()
+            shifted[6:] += offset / gsd
+            return head.read_view_xy(*captured[0], shifted) * gsd
+        clean = correction(0.)
+        shifts = prior.new_tensor([[10., 0.], [-10., 0.], [0., 10.], [0., -10.]])
+        delta = torch.stack([correction(s) for s in shifts]) - clean
+        cross['xy_clean_error_m'] = clean.norm()
+        cross['xy_response_10m'] = -(delta * shifts).sum(-1).mean() / 100.
     losses = criterion(pred, sample, canonical=pred['canonical'])
     with torch.autocast(device_type=pred['pose_enc'].device.type, enabled=False):
         phi = pred['geo_state']['phi'].float()
@@ -314,6 +335,12 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
     report = dict(step=step, results=[])
     if records:
         metrics = dict(solver_calls=args.solver_calls, **average_metrics(records))
+        for lo, hi in ((0, 2), (2, 5), (5, 10), (10, 20), (20, 40)):
+            group = [r['first_camera_xy_improvement_m'] for r in records
+                     if lo <= r.get('initial_first_camera_xy_error_m', -1) < hi]
+            if group:
+                metrics[f'prior_{lo}_{hi}_count'] = len(group)
+                metrics[f'prior_{lo}_{hi}_gain_m'] = sum(group) / len(group)
         report['results'].append(metrics)
         write_log(dict(split='validation', step=step, **metrics))
         diagnostics = ('xy_center_err_m', 'c0_xy_err_m', 'along_axis_bias_c0_m', 'along_axis_bias_center_m',

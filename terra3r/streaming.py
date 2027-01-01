@@ -54,7 +54,7 @@ class Window:
     def with_z(self, z):
         return replace(self, translation=torch.cat((self.translation[:, :2], z.reshape(1, 1)), -1))
 
-    def transform(self, points):
+    def transform(self, points, frames=None):
         """Apply the chunk transform to any subset of camera centers or points."""
         rotated = points.to(self.rotation) @ self.rotation[0].T
         return self.translation[0] + self.log_scale[0].exp() * rotated
@@ -97,7 +97,7 @@ def next_window_state(node, canonical, prior, step):
     roll, pitch = roll_pitch_from_up(rotation[2])
     right = rotation[:2, 0]
     heading = float(torch.atan2(right[1], right[0])) if right.norm() > 1e-8 else prior.heading
-    points = node.transform(canonical['points'][step:])
+    points = node.transform(canonical['points'][step:], frames=slice(step, None))
     # Keep the same DOP plane as the first camera, even over roofs and trees.
     agl = max(1e-3, float(node.agl_m) + float(xyz[step, 2] - xyz[0, 2]))
     updated = replace(prior, xy=xyz[step, :2].clone(), heading=heading,

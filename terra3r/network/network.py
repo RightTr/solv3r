@@ -15,7 +15,7 @@ from .heads import CameraHead, DecoderHead
 from .layers import PatchEmbed, recompute
 from .rope import PositionGetter, RotaryPositionEmbedding2D
 from .satellite_enc import SatelliteEnc
-from .sah import DecoupledAbsoluteAlignmentHead, recover_origin_xy
+from .sah import DecoupledAbsoluteAlignmentHead, recover_origin_xy, satellite_projection
 
 
 class Terra3RNetwork(nn.Module):
@@ -80,7 +80,7 @@ class Terra3RNetwork(nn.Module):
         pos = self.position_getter(S, H // self.patch_size, W // self.patch_size, device) + 1
         return F.pad(pos, (0, 0, self.patch_start_idx, 0))
 
-    def decode_aligned(self, z, pos, sat, coords, encoded, mask, image_hw, *, intrinsics, gsd,
+    def decode_aligned(self, z, pos, sat, coords, encoded, mask, image_hw, *, intrinsics, gsd, prior=None,
                        supervised=False, canonical_options=None):
         """Read all views in one canonical frame, with the same scale as the losses."""
         output = self.decode(z, *image_hw, pos)
@@ -93,11 +93,15 @@ class Terra3RNetwork(nn.Module):
 
         result = self.alignment_head(
             sat[:, :1], patches, positions, valid, z[:, self.patch_start_idx:],
-            pos[:, self.patch_start_idx:], z[:, :1], intrinsics, gsd=gsd, supervised=supervised)
+            pos[:, self.patch_start_idx:], z[:, :1], intrinsics, gsd=gsd, supervised=supervised, prior=prior)
         center = canonical['points_center'].detach()
         result['points_center'] = center
         up, yaw, log_s = result['up'], result['yaw'], result['log_scale']
-        origin = recover_origin_xy(up, yaw, log_s, result['xy_center'], center)
+        if 'xy_c0' in result:
+            origin = result['xy_c0']
+            result['xy_center'] = satellite_projection(torch.cat((up, yaw, log_s, origin)))(center)
+        else:
+            origin = recover_origin_xy(up, yaw, log_s, result['xy_center'], center)
         phi = torch.cat((up, yaw, log_s, origin))
         agl, matching = result['agl_px'], result['matching']
         # Only for the existing per-frame auxiliary losses. Pose decoding

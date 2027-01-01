@@ -86,10 +86,12 @@ def decoupled_stepwise_loss(outputs, targets, canonical, scale_m, patch_size, *,
     y_dir = (1 - yaw @ gt[3:5]).clamp_min(0.)
     y_axes = chunk_axes(torch.cat((gt[:3], yaw)))
     y_geo = metric(distance * (local @ y_axes[:2].T), target[:, :2])
-    xy = metric((d['xy_center'] - gt_center) * gsd, torch.zeros_like(gt_center))
+    # Under fixed GT axes and scale, centre and origin translation errors coincide.
+    shift = d['xy_c0'] - gt[6:] if 'xy_c0' in d else d['xy_center'] - gt_center
+    xy = metric(shift * gsd, torch.zeros_like(gt_center))
     aux = _up_loss(d['up_aux'], targets, patch_size) if d.get('up_aux') is not None else up.new_zeros(())
     losses = dict(sat_gravity=g_dir + valid * g_geo + .1 * aux, sat_scale=s_dir + valid * s_geo,
-                  sat_yaw=y_dir + valid * y_geo, sat_xy_center=valid * xy)
+                  sat_yaw=y_dir + valid * y_geo, sat_xy_center=xy if 'xy_c0' in d else valid * xy)
     losses['sat_total'] = sum(losses.values())
     if c0_weight:
         # Hold the true cloud centre fixed. Each term measures one parameter's

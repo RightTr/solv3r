@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from terra3r.images import list_images, load_images
 from terra3r.network import Terra3RNetwork
 from terra3r.streaming import WindowConfig, next_window_state
+from terra3r.frame_graph import FrameGraph, FrameWindow
 from terra3r.pose_graph import Sim3Graph
 from terra3r.satellite.initializer import InitialPosePrior, PriorAssistedInitializer
 from terra3r.satellite.geotiff import GeoTIFFCropManager
@@ -25,12 +26,17 @@ from train.terra3r_utils import WindowInference
 
 def load_inference_model(weights, config):
     config = dict(config)
+    weights = weights.copy()
     # Old V32 snapshots stored architecture switches alongside shape parameters.
     for key in ('overlap', 'absolute_alignment', 'decoupled_alignment', 'split_scale_agl', 'use_up_aux'):
         config.pop(key, None)
     model = Terra3RNetwork(**config)
-    from train.terra3r_utils import _add_up_aux
-    _add_up_aux(model, {'model': weights})
+    if 'alignment_head.prior_read.attn.qkv.weight' in weights:
+        model.alignment_head.enable_prior()
+    if 'alignment_head.xy_gates' in weights:
+        model.alignment_head.enable_view_xy(model.refiner)
+    from train.terra3r_utils import _migrate_alignment
+    _migrate_alignment(model, {'model': weights})
     model.load_state_dict(weights)
     return model
 
@@ -86,11 +92,14 @@ class Terra3rStreaming(WindowInference):
 
     def __init__(self, model, manager, prior, *, window, calls=16,
                  canonical_options=None, infer=None,
-                 initial_crop=None, tile_cache=None, initial_padding_m=None, graph_windows=5):
+                 initial_crop=None, tile_cache=None, initial_padding_m=None, graph_windows=None, depth_ratio_edges=False):
         super().__init__(model, calls, canonical_options, window, infer, tile_cache)
         self.manager, self.prior, self.initial_crop = manager, prior, initial_crop
         self.initializer = PriorAssistedInitializer(manager, initial_padding_m=initial_padding_m)
-        self.graph = Sim3Graph(window, graph_windows)
+        self.per_frame = graph_windows is None and not depth_ratio_edges
+        self.graph = FrameGraph(window) if self.per_frame else Sim3Graph(window, graph_windows or 5)
+        self.depth_ratio_edges = depth_ratio_edges
+        self.tail_depth = None
         self.pending_ids = []
         self.raw_trajectory = {}
         self.xyz = {}
@@ -117,7 +126,21 @@ class Terra3rStreaming(WindowInference):
         reused = [key for key in candidate.tile_ids if key in self.tile_memory.hidden]
         sample, output, canonical, raw = self.infer_window(images, candidate, prior, features)
         xy = raw.xyz[:, :2].cpu()
-        previous, current = self.graph.push(raw)
+        ratio = None
+        if self.depth_ratio_edges:
+            # Use the same grid and alternating shared frames as overlap_edges.B.
+            depth = output['depth'][:, ::8, ::8].float() / canonical['scale']
+            if self.tail_depth is not None:
+                current_depth = depth[:k:2]
+                ratios = self.tail_depth / current_depth
+                valid = torch.isfinite(ratios) & (ratios > 0)
+                if valid.any():
+                    ratio = ratios[valid].double().median()
+            self.tail_depth = depth[-k::2].clone()
+        if self.per_frame:
+            previous, current = self.graph.push(FrameWindow.from_chunk(raw, canonical['points']))
+        else:
+            previous, current = self.graph.push(raw, depth_ratio=ratio)
         next_prior, self.footprint = next_window_state(current, canonical, prior, self.window.window_step)
         prefix = (len(self.graph.solved) - 1) * self.window.window_step
         ids = self.pending_ids[len(self.pending_ids) - prefix:] + frame_ids
@@ -143,7 +166,7 @@ class Terra3rStreaming(WindowInference):
                   'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
                   'alignment_init': sample['alignment_init'].cpu().tolist(),
                   'phi': state['phi'].tolist(), 'camera_xy_m': xy.tolist(),
-                  'overlap_error_m': errors,
+                  'overlap_error_m': errors, 'depth_ratio': None if ratio is None else float(ratio),
                   'next_prior': dict(frame_id=frame_ids[self.window.window_step], **pose_fields(next_prior))}
         rotations = self.graph.track(lambda node: node.rotations)
         scales = self.graph.track(lambda node: node.log_scale.expand(len(node.centers)))
@@ -151,7 +174,7 @@ class Terra3rStreaming(WindowInference):
                       graph_frame_ids=ids, graph_xy_m=updated[:, :2].tolist(), graph_xyz_m=updated.tolist(),
                       graph_z_reference='first_camera', graph_rotations=rotations.tolist(),
                       graph_scales_m=scales.exp().tolist(),
-                      graph_scale_basis='window')
+                      graph_scale_basis='frame' if self.per_frame else 'window')
         record.update(tile_ids=candidate.tile_ids, inherited_tiles=reused, tile_slots=candidate.tile_slots,
                       encoded_tiles=self.tile_memory.encoded_last,
                       cached_tiles=len(self.tile_memory.features), tile_angle_rad=candidate.heading_rad)
@@ -244,7 +267,7 @@ def main():
                     initial_padding_m=grid.get('initial_padding_m'),
                     tile_cache=tile_cache_directory(args.tile_cache, manager, args.dop, args.checkpoint),
                     calls=args.calls, canonical_options=config.get('canonical_options', {}),
-                    graph_windows=config.get('stream_windows', 5))
+                    graph_windows=None)
         indices = list(layout.chunk_indices(len(paths)))
         if not indices:
             raise ValueError(f'At least {layout.window_size} frames are needed for bootstrap')

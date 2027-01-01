@@ -52,9 +52,10 @@ class PriorAssistedInitializer:
     """Training and validation share one prior distribution. Inference defaults to zero noise."""
     def __init__(self, manager: SatelliteCropManager, *, seed=42, xy_noise_max_m=0.,
                  heading_noise_max_deg=0., agl_relative_noise_max=0.,
-                 tilt_noise_max_deg=0., ground_z=0., initial_padding_m=None):
+                 tilt_noise_max_deg=0., ground_z=0., initial_padding_m=None, stratified_xy=False):
         self.manager, self.ground_z = manager, ground_z
         self.generator = torch.Generator(device='cpu').manual_seed(seed)
+        self.stratified_xy = stratified_xy
         self.xy_noise_max_m = xy_noise_max_m
         self.heading_noise_max = math.radians(heading_noise_max_deg)
         self.agl_relative_noise_max = agl_relative_noise_max
@@ -69,6 +70,14 @@ class PriorAssistedInitializer:
         u, v, yaw_noise, roll_noise, pitch_noise, height_noise = torch.rand(
             6, generator=self.generator, dtype=torch.float64).tolist()
         radius = self.xy_noise_max_m * u
+        if self.stratified_xy:
+            # Piecewise inverse CDF keeps the other seeded perturbations unchanged.
+            prev, low = 0., 0.
+            for prob, high in ((.15, 2.), (.35, 5.), (.60, 10.), (.85, 20.), (1., 40.)):
+                if u <= prob:
+                    radius = low + (high-low) * (u-prev) / (prob-prev)
+                    break
+                prev, low = prob, high
         angle = math.tau * v
         xy = xy + xy.new_tensor((radius * math.cos(angle), radius * math.sin(angle)))
         heading = prior.heading + (2 * yaw_noise - 1) * self.heading_noise_max

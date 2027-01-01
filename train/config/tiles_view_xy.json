@@ -1,0 +1,89 @@
+{
+  "model": {
+    "tile_size": 252,
+    "decode_chunk_size": 4
+  },
+  "window": {
+    "window_size": 8,
+    "overlap": 2,
+    "window_step": 6
+  },
+  "paths": {
+    "split": "train/config/movingdrone.json",
+    "checkpoint": "experiments/terra3r_v33_prior_from63500/best.pt"
+  },
+  "train": {
+    "steps": 11000,
+    "noise_steps": 5000,
+    "stride": 6,
+    "max_frame_step": 5,
+    "tile_gsd_range": [
+      0.15,
+      0.3
+    ],
+    "image_size": [
+      252,
+      448
+    ],
+    "crop_max_side": 1036,
+    "warmup": 200,
+    "stage2_lr": 5e-06,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "seed": 20251,
+    "num_workers": 4,
+    "log_every": 25,
+    "solver_calls": 16,
+    "gpu_target_gib": 14,
+    "satellite_lr": 2e-05,
+    "qkv_lr": 1e-05,
+    "alignment_lr": 5e-05,
+    "stream_windows": 5,
+    "output": "experiments/terra3r_v34_view_xy_from8000",
+    "height_lr": 0.0001,
+    "geometry_head_lr": 1e-06,
+    "pose_sampling": {
+      "pitch_edges": [
+        45,
+        65,
+        72
+      ],
+      "pitch_weights": [
+        0.15,
+        0.3,
+        0.1,
+        0.45
+      ],
+      "height_edges": [
+        150,
+        250
+      ]
+    },
+    "view_xy": true,
+    "start_step": 8000
+  },
+  "validation": {
+    "validate_every": 500,
+    "val_stride": 24,
+    "val_max_windows": 36,
+    "stream_val_windows": {
+      "default": 10,
+      "industrial9": 50
+    }
+  },
+  "loss": {
+    "c0_weight": 0.5,
+    "agl_weight": 10.0,
+    "agl_beta": 0.1
+  },
+  "satellite_crop": {
+    "crop_expansion_ratio": 1.1,
+    "crop_padding_m": 0.0,
+    "initial_padding_m": 20.0,
+    "xy_noise_max_m": 10.0,
+    "heading_noise_max_deg": 20.0,
+    "tilt_noise_max_deg": 10.0,
+    "agl_relative_noise_max": 0.2,
+    "tile_gsd": 0.2
+  }
+}

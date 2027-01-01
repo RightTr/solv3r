@@ -18,7 +18,7 @@ from terra3r.satellite.initializer import crop_sample
 from terra3r.streaming import WindowConfig, observe, window_features
 
 
-_ARCHITECTURE = 'terra_ortho_geometry_v32'
+_ARCHITECTURE = 'terra_ortho_geometry_v33'
 
 
 def remap_checkpoint(state_dict):
@@ -102,11 +102,19 @@ def _split_v31(model, state, optimizer=None):
     group['params'] = ids
 
 
-def _add_up_aux(model, state, *, resume=False):
-    """Append the patch-up head for older snapshots, keeping existing Adam IDs intact."""
+def _migrate_alignment(model, state, *, resume=False):
+    """Migrate legacy alignment parameters and their Adam slots in memory."""
     aux = model.alignment_head.up_aux_head
     prefix = 'alignment_head.up_aux_head.'
     weights = state['model']
+    removed = weights.pop('alignment_head.relative_xy_proj.weight', None)
+    if removed is not None and resume:
+        # Old enable_prior registered the bias-free projection last.
+        opt = state['optimizer']
+        group = next(g for g in opt['param_groups'] if g['name'] == 'alignment')
+        if len(group['params']) != len(list(model.alignment_head.parameters())) + 1:
+            raise ValueError('Unexpected legacy prior optimizer layout')
+        opt['state'].pop(group['params'].pop(), None)
     if any(k.startswith(prefix) for k in weights):
         return
     weights.update({prefix + k: v for k, v in aux.state_dict().items()})
@@ -126,6 +134,10 @@ def load_base(model, path):
         saved = torch.load(path, map_location='cpu', weights_only=False)
         weights = saved['model']
         architecture = saved.get('architecture')
+        if architecture in (_ARCHITECTURE, 'terra_ortho_geometry_v34'):
+            model.alignment_head.enable_prior()
+        if 'alignment_head.xy_gates' in weights:
+            model.alignment_head.enable_view_xy(model.refiner)
         if architecture == 'terra_ortho_geometry_v31':
             _split_v31(model, saved)
         if architecture == 'terra_ortho_geometry_v30':
@@ -137,7 +149,7 @@ def load_base(model, path):
                 shared[prefix + name] = weights.get(prefix + source, initial)
             weights = shared
         else:
-            _add_up_aux(model, saved)
+            _migrate_alignment(model, saved)
         model.load_state_dict(weights)
         return
     state = remap_checkpoint(load_file(str(path)))
@@ -194,7 +206,7 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
     pred = model.decode_aligned(z, pos, sat, coords, encoded, mask,
                                 sample['rgb'].shape[-2:],
                                 supervised=supervised, canonical_options=canonical_options,
-                                intrinsics=intrinsics, gsd=sample['satellite_gsd'])
+                                intrinsics=intrinsics, gsd=sample['satellite_gsd'], prior=sample['alignment_init'])
     if not supervised and 'overlap_offset' in sample:
         step = sample['window_step']
         pred['overlap_offset'] = (z[step:] - x0[step:]).detach()
@@ -265,6 +277,14 @@ class TrainingStep(torch.nn.Module):
                                  checkpointed_calls=calls-cache.cached)
         canonical = pred['canonical']
         losses = self.criterion(pred, sample, canonical=canonical)
+        with torch.no_grad():
+            target = sample['satellite_camera_pixels'][0]
+            prior_xy = sample['alignment_init'][6:]
+            xy = pred['geo_state']['phi'][6:]
+            gsd = sample['satellite_gsd']
+            losses['prior_xy_m'] = (prior_xy-target).norm()*gsd
+            losses['correction_m'] = (xy-prior_xy).norm()*gsd
+            losses['gain_xy_m'] = losses['prior_xy_m'] - (xy-target).norm()*gsd
         if stream is not None:
             self.rollout_info.update(stream_window=stream.index, stream_overlap=stream.overlap,
                                      xy_prior_error_m=stream.prior_error_m,
@@ -285,7 +305,7 @@ def move(sample, device):
 def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_rng=None, best_score=None, best=False):
     state = dict(model=model.state_dict(), criterion=criterion.state_dict(), optimizer=optimizer.state_dict(),
                  scheduler=scheduler.state_dict(), step=step, args=vars(args),
-                 architecture=_ARCHITECTURE,
+                 architecture=_architecture(model),
                  rank_rng=rank_rng, best_score=best_score)
     path = output / 'latest.pt'
     temporary = output / 'latest.pt.tmp'
@@ -297,13 +317,15 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
         temporary.replace(output / 'best.pt')
 
 
+def _architecture(model):
+    return 'terra_ortho_geometry_v34' if hasattr(model.alignment_head, 'xy_read') else _ARCHITECTURE
+
+
 def load_training_state(path, model, criterion, optimizer, scheduler, args, rank):
     state = torch.load(path, map_location='cpu', weights_only=False)
-    if state.get('architecture') == 'terra_ortho_geometry_v31':
-        _split_v31(model, state, optimizer)
-    elif state.get('architecture') != _ARCHITECTURE:
-        raise ValueError(f'Resume requires a {_ARCHITECTURE} checkpoint.')
-    _add_up_aux(model, state, resume=True)
+    if state.get('architecture') != _architecture(model):
+        raise ValueError(f'Resume requires a {_architecture(model)} checkpoint.')
+    _migrate_alignment(model, state, resume=True)
     old = state['args']
     if args.noise_steps is None:
         args.noise_steps = old.get('noise_steps', 0)

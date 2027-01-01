@@ -14,7 +14,7 @@ from train.terra3r_utils import move, predict
 from train.validation import first_camera_metrics, satellite_ablation_inputs
 
 
-def sliding(model, sample, manager, prior, dataset, index, name, options, calls, layout, graph_windows=5):
+def sliding(model, sample, manager, prior, dataset, index, name, options, calls, layout, graph_windows=None):
     """Project every window into the first crop's pixels. Newer overlap predictions win."""
     first = sample['satellite_crop']
 
@@ -110,7 +110,7 @@ def render(model, dataset, index, config, args, out):
     results = {}
     for name, data in variants.items():
         cameras, points, records = sliding(model, {**sample, **data}, manager, prior, dataset, index,
-                                           name, options, calls, args.window, config.get('stream_windows', 5))
+                                           name, options, calls, args.window)
         results[name] = evaluate(sample, cameras, points, ids, records)
 
     frames = sample['frame_ids'].tolist()
