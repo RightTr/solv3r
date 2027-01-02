@@ -134,10 +134,18 @@ def load_base(model, path):
         saved = torch.load(path, map_location='cpu', weights_only=False)
         weights = saved['model']
         architecture = saved.get('architecture')
-        if architecture in (_ARCHITECTURE, 'terra_ortho_geometry_v34'):
+        if architecture in (_ARCHITECTURE, 'terra_ortho_geometry_v34', 'terra_ortho_geometry_v35'):
             model.alignment_head.enable_prior()
         if 'alignment_head.xy_gates' in weights:
             model.alignment_head.enable_view_xy(model.refiner)
+            if weights['alignment_head.xy_head.3.weight'].shape[0] == 3:
+                model.alignment_head.enable_joint_xy_yaw()
+                if 'alignment_head.xy_match_read.attn.qkv.weight' in weights:
+                    model.alignment_head.enable_fused_read()
+        if 'alignment_head.registration.queries' in weights:
+            model.alignment_head.enable_registration()
+        if 'alignment_head.xy_view_skip' in weights:
+            model.alignment_head.enable_response_xy()
         if architecture == 'terra_ortho_geometry_v31':
             _split_v31(model, saved)
         if architecture == 'terra_ortho_geometry_v30':
@@ -150,6 +158,9 @@ def load_base(model, path):
             weights = shared
         else:
             _migrate_alignment(model, saved)
+        if model.alignment_head.relative_height:
+            weights = {k: v for k, v in weights.items()
+                       if not k.startswith(('alignment_head.q_agl', 'alignment_head.agl_'))}
         model.load_state_dict(weights)
         return
     state = remap_checkpoint(load_file(str(path)))
@@ -207,7 +218,7 @@ def run_window(model, sample, inputs, steps, *, supervised=False, cache=None, cr
                                 sample['rgb'].shape[-2:],
                                 supervised=supervised, canonical_options=canonical_options,
                                 intrinsics=intrinsics, gsd=sample['satellite_gsd'], prior=sample['alignment_init'])
-    if not supervised and 'overlap_offset' in sample:
+    if not supervised and 'overlap_offset' in sample and 'stream' not in sample:
         step = sample['window_step']
         pred['overlap_offset'] = (z[step:] - x0[step:]).detach()
     return pred, z, sat
@@ -241,6 +252,57 @@ class WindowInference:
         return sample, output, canonical, observe(output, crop, canonical)
 
 
+def response_loss(head, features, sample, shifts=None):
+    """Same crop, same yaw, same features. Only the XY prior changes."""
+    prior = sample['alignment_init'].float().reshape(8)
+    target = sample['satellite_camera_pixels'][0].float()
+    gsd = torch.as_tensor(sample['satellite_gsd'], device=target.device, dtype=torch.float32).reshape(())
+    if shifts is None:
+        theta = torch.rand((), device=target.device) * math.tau
+        unit = torch.stack((theta.cos(), theta.sin()))
+        offset = unit * target.new_empty(()).uniform_(3., 15.)
+        shifts = torch.stack((offset, -offset))
+    errors = torch.cat((((prior[6:] - target) * gsd)[None], target.new_zeros(1, 2), shifts))
+    corrections = torch.stack([
+        head.read_view_xy(*features, torch.cat((prior[:6], target + err / gsd))) * gsd
+        for err in errors])
+    residual = corrections + errors
+    paired = residual[2:] - corrections[1]
+    huber = torch.nn.functional.smooth_l1_loss
+    absolute = huber(residual, torch.zeros_like(residual))
+    response = huber(paired, torch.zeros_like(paired))
+    gain = 1 - (paired * shifts).sum(-1) / shifts.square().sum(-1)
+    return dict(total=absolute + response, xy_absolute=absolute, xy_pair=response,
+                xy_response=gain.mean(), xy_clean_error_m=corrections[1].norm())
+
+
+def registration_correction_loss(head, features, x, sample):
+    """One fixed crop, five prior radii. Only the alignment readout is replayed."""
+    from terra3r.network.sah import rotate_xy
+    init = sample['alignment_init'].float().reshape(8)
+    gt = sample['satellite_camera_pixels'][0].float()
+    gsd = torch.as_tensor(sample['satellite_gsd'], device=gt.device).float().reshape(())
+    edges = gt.new_tensor([0., 2., 5., 10., 20.])
+    radii = edges[:-1] + edges.diff() * torch.rand(4, device=gt.device)
+    theta = torch.rand(4, device=gt.device) * math.tau
+    errors = torch.cat((gt.new_zeros(1, 2), radii[:, None] * torch.stack((theta.cos(), theta.sin()), -1)))
+    shifts = errors - (init[6:] - gt) * gsd
+    with torch.no_grad():
+        yaws = []
+        for err in errors:
+            prior = torch.cat((init[:6], gt + err / gsd))
+            _, angle = head.read_view_delta(*features, prior)
+            yaws.append(rotate_xy(torch.cat((angle.cos(), angle.sin())), prior[3:5]))
+    with torch.autocast(device_type=gt.device.type, enabled=False):
+        batch = {k: v.expand(len(errors), *v.shape[1:]) for k, v in x.items()}
+        batch['yaw'] = torch.stack(yaws)
+        delta = head.registration(batch, shifts)
+        loss = torch.nn.functional.smooth_l1_loss(delta, -errors, reduction='none').mean(1)
+        residual = (delta.detach() + errors).norm(dim=1)
+        stats = dict(zip(('clean', '0_2', '2_5', '5_10', '10_20'), residual.unbind()))
+        return loss @ gt.new_tensor([.15, .15, .25, .25, .20]), stats
+
+
 class TrainingStep(torch.nn.Module):
     def __init__(self, model, criterion, args):
         super().__init__()
@@ -268,15 +330,47 @@ class TrainingStep(torch.nn.Module):
         inputs = window_inputs(model, sample)
         x0, encoded, mask = inputs.x0, inputs.encoded, inputs.mask
         calls = self.args.solver_calls
-        state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
-        cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
-        pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
-                                  canonical_options=self.args.canonical_options)
-        self.rollout_info.update(active_tiles=len(encoded['ids']), solver_cache_gib=round(cache.budget / 2**30, 3),
-                                 cached_calls=cache.cached, attention_cache_calls=cache.attention_calls,
-                                 checkpointed_calls=calls-cache.cached)
-        canonical = pred['canonical']
-        losses = self.criterion(pred, sample, canonical=canonical)
+        if getattr(self.args, 'response_xy', False):
+            captured = []
+            head = model.alignment_head
+            hook = head.register_forward_pre_hook(lambda _, xs: captured.append(xs[:4]))
+            try:
+                with torch.no_grad():
+                    pred, z, sat = run_window(model, sample, inputs, calls,
+                                              canonical_options=self.args.canonical_options)
+            finally:
+                hook.remove()
+            canonical = pred['canonical']
+            losses = response_loss(head, captured[0], sample)
+        else:
+            state_bytes = (x0.numel() + mask.numel() * x0.size(-1)) * 4
+            cache = ActivationCache(device, state_bytes, calls, self.target_gib - self.margin_gib if self.target_gib else None)
+            correction = getattr(self.args, 'registration_correction', False)
+            if correction:
+                head = model.alignment_head
+                features, reg = [], []
+                h1 = head.register_forward_pre_hook(lambda _, xs: features.append(xs[:4]))
+                h2 = head.registration.register_forward_pre_hook(lambda _, xs: reg.append(xs[0]))
+            try:
+                pred, z, sat = run_window(model, sample, inputs, calls, supervised=True, cache=cache,
+                                          canonical_options=self.args.canonical_options)
+            finally:
+                if correction:
+                    h1.remove()
+                    h2.remove()
+            self.rollout_info.update(active_tiles=len(encoded['ids']), solver_cache_gib=round(cache.budget / 2**30, 3),
+                                     cached_calls=cache.cached, attention_cache_calls=cache.attention_calls,
+                                     checkpointed_calls=calls-cache.cached)
+            canonical = pred['canonical']
+            losses = self.criterion(pred, sample, canonical=canonical)
+            if correction:
+                balanced, stats = registration_correction_loss(head, features[0], reg[0], sample)
+                # Replace the original XY term exactly once, leaving the other tasks intact.
+                change = balanced - losses['sat_xy_center']
+                losses['total'] = losses['total'] + change
+                losses['sat_total'] = losses['sat_total'] + change
+                losses['sat_xy_center'] = balanced
+                losses.update({f'paired_{k}_error_m': v for k, v in stats.items()})
         with torch.no_grad():
             target = sample['satellite_camera_pixels'][0]
             prior_xy = sample['alignment_init'][6:]
@@ -290,7 +384,8 @@ class TrainingStep(torch.nn.Module):
                                      xy_prior_error_m=stream.prior_error_m,
                                      inherited_tiles=sum(k in stream.memory.hidden for k in encoded['ids']))
             with torch.no_grad():
-                model.satellite_encoder.remember(encoded, sat.detach(), mask)
+                if not getattr(self.args, "response_xy", False):
+                    model.satellite_encoder.remember(encoded, sat.detach(), mask)
                 current = observe(pred, sample['satellite_crop'], canonical)
                 stream.advance(current, canonical, z, x0, self.rollout_info)
                 losses['xy_anchor_error_m'] = (current.xyz[0, :2] - sample['absolute_poses'][0, :2, 3]).norm()
@@ -318,6 +413,16 @@ def save_state(output, model, criterion, optimizer, scheduler, step, args, rank_
 
 
 def _architecture(model):
+    if model.alignment_head.relative_height:
+        return 'terra_ortho_geometry_v39'
+    if hasattr(model.alignment_head, 'registration'):
+        return 'terra_ortho_geometry_v38'
+    if hasattr(model.alignment_head, 'xy_match_read'):
+        return 'terra_ortho_geometry_v37'
+    if not hasattr(model.alignment_head, 'yaw_head'):
+        return 'terra_ortho_geometry_v36'
+    if hasattr(model.alignment_head, 'xy_view_skip'):
+        return 'terra_ortho_geometry_v35'
     return 'terra_ortho_geometry_v34' if hasattr(model.alignment_head, 'xy_read') else _ARCHITECTURE
 
 

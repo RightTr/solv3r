@@ -10,11 +10,12 @@ from ..network.cameras import canonicalize_geometry
 
 
 class Terra3RLoss(nn.Module):
-    def __init__(self, canonical_options, patch_size, c0_weight=.5, agl_weight=10., agl_beta=.1):
+    def __init__(self, canonical_options, patch_size, c0_weight=.5, agl_weight=10., agl_beta=.1, relative_z_weight=1., relative_z_beta_m=1.):
         super().__init__()
-        if c0_weight < 0 or agl_weight < 0 or agl_beta <= 0:
+        if relative_z_weight < 0 or relative_z_beta_m <= 0 or c0_weight < 0 or agl_weight < 0 or agl_beta <= 0:
             raise ValueError('Invalid C0 or AGL loss parameters')
-        self.alignment_options = dict(c0_weight=c0_weight, agl_weight=agl_weight, agl_beta=agl_beta)
+        self.alignment_options = dict(c0_weight=c0_weight, agl_weight=agl_weight, agl_beta=agl_beta,
+                                      relative_z_weight=relative_z_weight, relative_z_beta_m=relative_z_beta_m)
         self.patch_size = patch_size
         self.canonical_options = canonical_options
 

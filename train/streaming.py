@@ -196,7 +196,9 @@ def validate_stream(model, args, step, output, write_log):
                    end_m=float(error[-1].norm()), overlap_m=sum(changes)/len(changes) if changes else None,
                    seam_rmse_m=_seam_rmse(error, window))
         gt_z = truth[:len(track), 2]
-        row.update(relative_z_mae_m=float((xyz[:, 2] - (gt_z - gt_z[0])).abs().mean()))
+        dz = (xyz[:, 2] - xyz[0, 2]) - (gt_z - gt_z[0])
+        row.update(relative_z_mae_m=float(dz.abs().mean()),
+                   relative_z_rmse_m=float(dz.square().mean().sqrt()))
         print('stream_val', step, row, flush=True)
         row.update(trajectory_xy=track.tolist(), truth_xy=target.tolist())
         row['trajectory_xyz'] = xyz.tolist()
@@ -207,7 +209,7 @@ def validate_stream(model, args, step, output, write_log):
     directory.mkdir(exist_ok=True)
     (directory / f'step_{step:06d}.json').write_text(json.dumps(report))
     complete = all(r['windows'] == r['requested'] for r in rows)
-    keys = ('xy_m', 'relative_z_mae_m', 'seam_rmse_m', 'overlap_m')
+    keys = ('xy_m', 'relative_z_mae_m', 'relative_z_rmse_m', 'seam_rmse_m', 'overlap_m')
     metrics = {key: sum(r[key] for r in rows) / len(rows) for key in keys
                if all(r.get(key) is not None for r in rows)}
     write_log(dict(split='stream_validation', step=step, complete=complete, **metrics))

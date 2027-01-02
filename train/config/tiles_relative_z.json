@@ -1,7 +1,8 @@
 {
   "model": {
     "tile_size": 252,
-    "decode_chunk_size": 4
+    "decode_chunk_size": 4,
+    "relative_height": true
   },
   "window": {
     "window_size": 8,
@@ -10,11 +11,11 @@
   },
   "paths": {
     "split": "train/config/movingdrone.json",
-    "checkpoint": "experiments/terra3r_v33_prior_from63500/best.pt"
+    "checkpoint": "experiments/terra3r_v36_stream5_joint_xy_yaw/registration_stream_2250/weights.pt"
   },
   "train": {
-    "steps": 11000,
-    "noise_steps": 5000,
+    "steps": 10000,
+    "noise_steps": 10000,
     "stride": 6,
     "max_frame_step": 5,
     "tile_gsd_range": [
@@ -32,15 +33,15 @@
     "grad_clip": 1.0,
     "seed": 20251,
     "num_workers": 4,
-    "log_every": 25,
+    "log_every": 10,
     "solver_calls": 16,
     "gpu_target_gib": 14,
-    "satellite_lr": 2e-05,
-    "qkv_lr": 1e-05,
-    "alignment_lr": 5e-05,
+    "satellite_lr": 5e-06,
+    "qkv_lr": 5e-06,
+    "alignment_lr": 2e-05,
     "stream_windows": 5,
-    "output": "experiments/terra3r_v34_view_xy_from8000",
-    "height_lr": 0.0001,
+    "output": "experiments/terra3r_v39_relative_z_10k",
+    "height_lr": 1e-05,
     "geometry_head_lr": 1e-06,
     "pose_sampling": {
       "pitch_edges": [
@@ -60,7 +61,10 @@
       ]
     },
     "view_xy": true,
-    "start_step": 8000
+    "start_step": 0,
+    "joint_source": "experiments/terra3r_stream5_stage2_8cf4f30/best.pt",
+    "registration_source": "experiments/terra3r_v36_stream5_joint_xy_yaw/registration_2250/I_0_600.pth",
+    "registration_correction": true
   },
   "validation": {
     "validate_every": 500,
@@ -73,8 +77,8 @@
   },
   "loss": {
     "c0_weight": 0.5,
-    "agl_weight": 10.0,
-    "agl_beta": 0.1
+    "relative_z_weight": 1.0,
+    "relative_z_beta_m": 1.0
   },
   "satellite_crop": {
     "crop_expansion_ratio": 1.1,

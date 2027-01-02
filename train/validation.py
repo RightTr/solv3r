@@ -282,7 +282,12 @@ def _evaluate_window(model, criterion, sample, calls, canonical):
     cross = {}
     inputs = window_inputs(model, sample)
     head = model.alignment_head
-    captured = []
+    captured, evidence, reg = [], [], []
+    if hasattr(head, 'registration'):
+        reg_hook = head.registration.register_forward_pre_hook(lambda _, xs: reg.append(xs[0]))
+    if hasattr(head, 'xy_match_read'):
+        evidence_hook = head.xy_match_read.register_forward_pre_hook(
+            lambda _, xs, kw: evidence.append(kw['context']), with_kwargs=True)
     if hasattr(head, 'xy_read'):
         hook = head.register_forward_pre_hook(lambda _, xs: captured.append(xs[:4]))
     try:
@@ -291,6 +296,10 @@ def _evaluate_window(model, criterion, sample, calls, canonical):
     finally:
         if hasattr(head, 'xy_read'):
             hook.remove()
+        if hasattr(head, 'registration'):
+            reg_hook.remove()
+        if hasattr(head, 'xy_match_read'):
+            evidence_hook.remove()
     if captured:
         prior = sample['alignment_init'].float().reshape(8).clone()
         prior[6:] = sample['satellite_camera_pixels'][0]
@@ -298,11 +307,25 @@ def _evaluate_window(model, criterion, sample, calls, canonical):
         def correction(offset):
             shifted = prior.clone()
             shifted[6:] += offset / gsd
-            return head.read_view_xy(*captured[0], shifted) * gsd
+            if reg:
+                from terra3r.network.sah import rotate_xy
+                _, angle = head.read_view_delta(*captured[0], shifted)
+                yaw = rotate_xy(torch.cat((angle.cos(), angle.sin())), shifted[3:5])
+                shift = (shifted[6:] - sample['alignment_init'].reshape(8)[6:]) * gsd
+                with torch.autocast(device_type=shift.device.type, enabled=False):
+                    return head.registration(dict(reg[0], yaw=yaw[None]), shift[None])[0]
+            return head.read_view_xy(*captured[0], shifted, *evidence) * gsd
         clean = correction(0.)
         shifts = prior.new_tensor([[10., 0.], [-10., 0.], [0., 10.], [0., -10.]])
         delta = torch.stack([correction(s) for s in shifts]) - clean
         cross['xy_clean_error_m'] = clean.norm()
+        if getattr(head, 'registration', None) is not None:
+            for radius in (5, 10, 20):
+                offsets = shifts * (radius / 10.)
+                corrections = delta + clean if radius == 10 else torch.stack([correction(s) for s in offsets])
+                error = (corrections + offsets).norm(dim=1)
+                cross[f'xy_remaining_{radius}m'] = error.mean()
+                cross[f'xy_success_{radius}m'] = (error < radius).float().mean()
         cross['xy_response_10m'] = -(delta * shifts).sum(-1).mean() / 100.
     losses = criterion(pred, sample, canonical=pred['canonical'])
     with torch.autocast(device_type=pred['pose_enc'].device.type, enabled=False):
@@ -349,4 +372,6 @@ def run_validation(model, criterion, loader, args, step, output, write_log):
         tqdm.write(f"step={step} solver_calls={args.solver_calls} val={metrics['total']:.4f}{extra}")
     (output / 'val').mkdir(exist_ok=True)
     (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(report, indent=2) + '\n')
+    if records and getattr(args, 'registration_correction', False):
+        return metrics['refined_first_camera_xy_error_m']
     return metrics['total'] if records else None

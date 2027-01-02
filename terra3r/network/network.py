@@ -22,7 +22,7 @@ class Terra3RNetwork(nn.Module):
     """Joint UAV and satellite solver with dense geometry and a shared map alignment."""
 
     def __init__(self, patch_size=14, embed_dim=768, num_heads=12, num_register_tokens=4, head_dim=384, head_depth=2,
-                 head_heads=6, decode_chunk_size=4, tile_size=252):
+                 head_heads=6, decode_chunk_size=4, tile_size=252, relative_height=False):
         super().__init__()
         self.patch_size = patch_size
         self.num_register_tokens = num_register_tokens
@@ -46,7 +46,7 @@ class Terra3RNetwork(nn.Module):
             module.requires_grad_(False)
         self.satellite_encoder = SatelliteEnc(patch_size=patch_size, embed_dim=embed_dim,
                                                num_register_tokens=num_register_tokens, tile_size=tile_size)
-        self.alignment_head = DecoupledAbsoluteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size)
+        self.alignment_head = DecoupledAbsoluteAlignmentHead(embed_dim, self.block.frame_attn, patch_size=patch_size, relative_height=relative_height)
         head_kw['rope'] = None
         self.satellite_height_head = DecoderHead(out_dim=1, head_type="conv", **head_kw)
 
@@ -103,7 +103,7 @@ class Terra3RNetwork(nn.Module):
         else:
             origin = recover_origin_xy(up, yaw, log_s, result['xy_center'], center)
         phi = torch.cat((up, yaw, log_s, origin))
-        agl, matching = result['agl_px'], result['matching']
+        matching = result['matching']
         # Only for the existing per-frame auxiliary losses. Pose decoding
         # never feeds into the absolute readout.
         with torch.autocast(device_type=z.device.type, enabled=False):
@@ -114,7 +114,14 @@ class Terra3RNetwork(nn.Module):
         patches = patches + encoded['anchor_features'].to(patches) * self.block.target_rms[3].to(patches)
         height = self.satellite_height_head.tiled_height(
             patches, positions, valid[0], encoded['grid_size'], self.satellite_encoder.side, self.decode_chunk_size)
-        output['geo_state'] = dict(phi=phi, agl_px=agl, satellite_height=height[0], decoupled=result)
+        output['geo_state'] = dict(phi=phi, satellite_height=height[0], decoupled=result)
+        if 'agl_px' in result:
+            output['geo_state']['agl_px'] = result['agl_px']
+        else:
+            with torch.autocast(device_type=z.device.type, enabled=False):
+                centers = canonical['cameras'].float()
+                dz = (centers - centers[:1]) @ up.float()
+                output['geo_state']['relative_z_m'] = dz * log_s.exp().reshape(()) * gsd
         if supervised:
             output['geo_state']['matching'] = matching
         return output

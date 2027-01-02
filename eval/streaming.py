@@ -35,6 +35,14 @@ def load_inference_model(weights, config):
         model.alignment_head.enable_prior()
     if 'alignment_head.xy_gates' in weights:
         model.alignment_head.enable_view_xy(model.refiner)
+        if weights['alignment_head.xy_head.3.weight'].shape[0] == 3:
+            model.alignment_head.enable_joint_xy_yaw()
+            if 'alignment_head.xy_match_read.attn.qkv.weight' in weights:
+                model.alignment_head.enable_fused_read()
+    if 'alignment_head.registration.queries' in weights:
+        model.alignment_head.enable_registration()
+    if 'alignment_head.xy_view_skip' in weights:
+        model.alignment_head.enable_response_xy()
     from train.terra3r_utils import _migrate_alignment
     _migrate_alignment(model, {'model': weights})
     model.load_state_dict(weights)
@@ -161,7 +169,7 @@ class Terra3rStreaming(WindowInference):
                   'warm_start_ids': frame_ids[:k] if sample['overlap_offset'] is not None else [],
                   'prior_source': 'input_prior' if self.windows == 1 else 'prediction',
                   'prior': pose_fields(prior),
-                  'refined_agl_m': float(raw.agl_m),
+                  'refined_agl_m': None if raw.agl_m is None else float(raw.agl_m),
                   'crop_id': candidate.crop_id, 'crop_hw': list(candidate.hw),
                   'crop_gsd': candidate.gsd, 'pixel_to_global': candidate.pixel_to_global.tolist(),
                   'alignment_init': sample['alignment_init'].cpu().tolist(),

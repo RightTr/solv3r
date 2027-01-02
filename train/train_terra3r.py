@@ -67,12 +67,33 @@ def main():
     model = Terra3RNetwork(**args.model)
     if not args.resume:
         load_base(model, args.checkpoint)
-    if not hasattr(model.alignment_head, "prior_read"):
+    if hasattr(model.alignment_head, "yaw_head") and not hasattr(model.alignment_head, "prior_read"):
         model.alignment_head.enable_prior()
     if getattr(args, 'view_xy', False) and not hasattr(model.alignment_head, 'xy_read'):
         model.alignment_head.enable_view_xy(model.refiner)
+    joint = getattr(args, 'joint_source', None)
+    if joint and hasattr(model.alignment_head, 'yaw_head'):
+        model.alignment_head.enable_joint_xy_yaw(None if args.resume else joint)
+    if getattr(args, 'fused_read', False) and not hasattr(model.alignment_head, 'xy_match_read'):
+        model.alignment_head.enable_fused_read()
+    registration = getattr(args, 'registration_source', None)
+    if registration and not hasattr(model.alignment_head, 'registration'):
+        model.alignment_head.enable_registration(None if args.resume else registration)
     configure_trainable(model)
-    model.to(device).train()
+    correction = getattr(args, 'registration_correction', False)
+    if correction:
+        for decoder in (model.ray_head, model.depth_head, model.camera_head, model.ray_embed):
+            decoder.requires_grad_(False)
+    response_xy = getattr(args, 'response_xy', False)
+    if response_xy:
+        head = model.alignment_head
+        if not hasattr(head, 'xy_view_skip'):
+            head.enable_response_xy()
+        model.requires_grad_(False)
+        head.xy_read.requires_grad_(True)
+        head.xy_head.requires_grad_(True)
+        head.xy_gates.requires_grad_(True)
+    model.to(device).train(not response_xy)
     keep_frozen_eval(model)
     criterion = Terra3RLoss(**config['loss'], canonical_options=args.canonical_options,
                             patch_size=model.patch_size).to(device)
@@ -96,7 +117,7 @@ def main():
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         resolved = dict(args=vars(args), model=args.model, loss=config['loss'], validation=config['validation'],
-                        update_unit='window', trainable='regression_matching_then_streaming')
+                        update_unit='window', trainable='registration_and_satellite_alignment' if correction else ('xy_only' if response_xy else 'regression_matching_then_streaming'))
         (output / 'resolved_config.json').write_text(json.dumps(resolved, indent=2))
 
     module = TrainingStep(model, criterion, args)
@@ -117,7 +138,7 @@ def main():
             clips = training_clips(args, 0 if step == start and not args.resume and not streaming else step)
         if step == args.noise_steps:
             best_score = float('inf')
-        validate = number % args.validate_every == 0 or number in (args.noise_steps, end)
+        validate = ((response_xy or joint) and number == 50) or number % args.validate_every == 0 or number in (args.noise_steps, end)
         log_step = number % args.log_every == 0 or validate or step == start
         measure = rank == 0 and log_step
         if step == start or step % args.log_every == 0 or step % args.validate_every == 0:
@@ -137,7 +158,13 @@ def main():
         losses['total'].backward()
         if measure:
             events[2].record()
-            for name in ('scale_head', 'agl_head', 'xy_head'):
+        if measure and not response_xy:
+            names = ['scale_head', 'xy_head']
+            if hasattr(model.alignment_head, 'agl_head'):
+                names.append('agl_head')
+            if correction:
+                names.append('registration')
+            for name in names:
                 head = getattr(model.alignment_head, name)
                 losses[name + '_grad_norm'] = torch.stack([
                     p.grad.detach().norm() for p in head.parameters() if p.grad is not None]).norm()
@@ -183,7 +210,7 @@ def main():
                     run_validation(model, criterion, validation_windows(args), args, number, output, write_log)
             else:
                 score = run_validation(model, criterion, validation_windows(args), args, number, output, write_log)
-            model.train()
+            model.train(not response_xy)
             keep_frozen_eval(model)
             if score is not None and math.isfinite(score) and score < best_score:
                 best_score = score

@@ -85,8 +85,9 @@ def centered_satellite_projection(up, yaw, log_scale, xy_center, points_center):
 
 class DecoupledAbsoluteAlignmentHead(nn.Module):
     """Separate spatial readouts on the shared Solver features, with a one-way gravity context."""
-    def __init__(self, embed_dim, satellite_frame, *, patch_size):
+    def __init__(self, embed_dim, satellite_frame, *, patch_size, relative_height=False):
         super().__init__()
+        self.relative_height = relative_height
         self.patch_size = patch_size
         heads = satellite_frame.attn.num_heads
         rope = deepcopy(satellite_frame.attn.rope)
@@ -108,10 +109,11 @@ class DecoupledAbsoluteAlignmentHead(nn.Module):
         self.gravity_head = alignment_mlp(embed_dim, 3, bias=[0., 0., -1.])
         self.scale_head = alignment_mlp(embed_dim, 1, bias=[math.log(SAH_DISTANCE_M)])
         self.scale_geom_read = GatedAttentionBlock(embed_dim, heads, init_values=.01)
-        self.q_agl = nn.Parameter(torch.randn(1, 1, embed_dim) * .02)
-        self.agl_read = GatedAttentionBlock(embed_dim, heads, init_values=1.)
-        self.agl_temporal = GatedAttentionBlock(embed_dim, heads, init_values=1.)
-        self.agl_head = alignment_mlp(embed_dim, 1, bias=[math.log(SAH_DISTANCE_M)])
+        if not self.relative_height:
+            self.q_agl = nn.Parameter(torch.randn(1, 1, embed_dim) * .02)
+            self.agl_read = GatedAttentionBlock(embed_dim, heads, init_values=1.)
+            self.agl_temporal = GatedAttentionBlock(embed_dim, heads, init_values=1.)
+            self.agl_head = alignment_mlp(embed_dim, 1, bias=[math.log(SAH_DISTANCE_M)])
         self.yaw_head = alignment_mlp(embed_dim, 2, bias=[1., 0.])
         self.xy_head = alignment_mlp(embed_dim, 2, bias=[1., 1.])
         self.up_aux_head = nn.Linear(embed_dim, 2)
@@ -130,16 +132,64 @@ class DecoupledAbsoluteAlignmentHead(nn.Module):
         self.xy_gates = nn.Parameter(refiner.global_gates.detach().clone())
         self.xy_head = alignment_mlp(self.q_xy.shape[-1], 2)
 
-    def read_view_xy(self, view, spatial, pos, mask, prior):
+    def enable_response_xy(self):
+        # Persist the readout convention for inference, including weights-only exports.
+        self.register_buffer('xy_view_skip', torch.zeros(()))
+
+    def enable_joint_xy_yaw(self, source=None):
+        if hasattr(self, 'xy_view_skip'):
+            del self.xy_view_skip
+        if hasattr(self, 'prior_read'):
+            del self.prior_read
+        del self.yaw_head
+        self.xy_head = alignment_mlp(self.q_xy.shape[-1], 3)
+        if source:
+            weights = torch.load(source, weights_only=False, map_location='cpu', mmap=True)['model']
+            for name, module in [('final_frame', self.xy_read), ('delta_head', self.xy_head)]:
+                prefix = 'alignment_head.' + name + '.'
+                module.load_state_dict({k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)})
+            with torch.no_grad():
+                self.xy_gates.copy_(weights['alignment_head.final_gates'])
+
+    def enable_registration(self, source=None):
+        from .registration import Registration
+        self.registration = Registration('I')
+        if source:
+            self.registration.load_state_dict(torch.load(source, map_location='cpu', weights_only=True))
+
+    def enable_fused_read(self):
+        """Use a separate copy so pose supervision can specialize the readout."""
+        if hasattr(self, 'yaw_head'):
+            raise ValueError('Fused readout requires joint XY/Yaw')
+        self.xy_match_read = deepcopy(self.match_read)
+        # Keep the V36 skip dominant but allow gradients from the first step.
+        with torch.no_grad():
+            self.xy_match_read.ls1.gamma.mul_(0.1)
+            self.xy_match_read.ls2.gamma.mul_(0.1)
+
+    def read_view_xy(self, *args):
+        return self.read_view_delta(*args)[0]
+
+    def read_view_delta(self, view, spatial, pos, mask, prior, evidence=None):
         initial = prior.float().reshape(8)
         direction = initial[3:5]
         location = (pos.flip(-1).float() - .5) * self.patch_size - .5
         local = rotate_xy(location - initial[6:], direction, inverse=True)
-        token = self.xy_read(view, self.xy_gates, context=spatial,
-                             mask=mask[:, None, None, :], pos=local.flip(-1) / self.patch_size)
+        kwargs = dict(mask=mask[:, None, None, :], pos=local.flip(-1) / self.patch_size)
+        if hasattr(self, 'xy_view_skip'):
+            block, gates = self.xy_read, self.xy_gates
+            att = block.attn(block.norm1(view), context=block.norm1(spatial), **kwargs)
+            x = self.xy_view_skip * view + gates[0] * block.ls1(att)
+            token = gates[2] * (x + gates[1] * block.ls2(block.mlp(block.norm2(x))))
+        else:
+            token = self.xy_read(view, self.xy_gates, context=spatial, **kwargs)
+        if hasattr(self, 'xy_match_read'):
+            if evidence is None:
+                raise ValueError('Missing fused UAV patches for joint XY/Yaw')
+            token = self.xy_match_read(token, context=evidence)
         with torch.autocast(device_type=view.device.type, enabled=False):
-            delta = self.xy_head(token[0, 0].float()) * SAH_XY_PX
-            return rotate_xy(delta, direction)
+            delta = self.xy_head(token[0, 0].float())
+            return rotate_xy(delta[:2] * SAH_XY_PX, direction), delta[2:]
 
     def forward(self, view, spatial, pos, mask, uav, uav_pos, camera_tokens, intrinsics,
                 *, gsd, supervised=False, prior=None):
@@ -148,7 +198,7 @@ class DecoupledAbsoluteAlignmentHead(nn.Module):
             rays = patch_rays(uav_pos, intrinsics, self.patch_size)
             location = (pos.flip(-1).float() - .5) * self.patch_size - .5
             pe = self.map_pe(location / 512.)
-        visual, matching = self.matcher(uav, spatial, pe, mask, pos, supervised)
+        visual, matching = self.matcher(uav, spatial, pe, mask, pos, supervised or hasattr(self, 'registration'))
         geometry = uav + self.ray_pe(rays)
         cameras = F.layer_norm(camera_tokens, (dim,))
         positions = F.pad(uav_pos, (0, 0, 1, 0))
@@ -168,44 +218,58 @@ class DecoupledAbsoluteAlignmentHead(nn.Module):
 
         tokens = spatial_stream(geometry + self.fusion(visual), self.spatial_blocks)
         queries = torch.cat((self.q_scale, self.q_yaw, self.q_xy), 1) + F.layer_norm(view, (dim,))
-        scene = self.match_read(queries, context=tokens[:, 1:].reshape(1, -1, dim))
+        evidence = tokens[:, 1:].reshape(1, -1, dim)
+        scene = self.match_read(queries, context=evidence)
         seq = torch.cat((scene, state.detach().reshape(1, 1, dim), tokens[:, 0][None]), 1)
         scale, heading, center = self.match_temporal(seq)[0, :3].unbind()
         view_delta = None
-        tracking = hasattr(self, 'prior_read')
+        joint = not hasattr(self, 'yaw_head')
+        tracking = joint or hasattr(self, 'prior_read')
         if tracking:
             initial = prior.float().reshape(8)
             direction = initial[3:5]
-            local = rotate_xy(location - initial[6:], direction, inverse=True)
-            queries = torch.stack((heading, center))[None]
-            heading, center = self.prior_read(
-                queries, context=spatial, mask=mask[:, None, None, :],
-                pos=local.flip(-1) / self.patch_size)[0].unbind()
-            if hasattr(self, 'xy_read'):
-                view_delta = self.read_view_xy(view, spatial, pos, mask, initial)
+            if joint:
+                view_delta, angle = self.read_view_delta(view, spatial, pos, mask, initial, evidence)
+            else:
+                local = rotate_xy(location - initial[6:], direction, inverse=True)
+                queries = torch.stack((heading, center))[None]
+                heading, center = self.prior_read(
+                    queries, context=spatial, mask=mask[:, None, None, :],
+                    pos=local.flip(-1) / self.patch_size)[0].unbind()
+                if hasattr(self, 'xy_read'):
+                    view_delta = self.read_view_xy(view, spatial, pos, mask, initial)
         # Geometry is read-only here. Preserve the gravity path and avoid
         # routing AGL gradients through the matching or scale queries.
         context = geom.detach()
         scale = self.scale_geom_read(scale.reshape(1, 1, dim),
                                      context=context.reshape(1, -1, dim))[0, 0]
-        agl = self.agl_read(self.q_agl, context=context[:, 1:].reshape(1, -1, dim))
-        agl_seq = torch.cat((agl, state.detach().reshape(1, 1, dim), context[:, 0][None]), 1)
-        agl_state = self.agl_temporal(agl_seq)[0, 0]
+        if not self.relative_height:
+            agl = self.agl_read(self.q_agl, context=context[:, 1:].reshape(1, -1, dim))
+            agl_seq = torch.cat((agl, state.detach().reshape(1, 1, dim), context[:, 0][None]), 1)
+            agl_state = self.agl_temporal(agl_seq)[0, 0]
         with torch.autocast(device_type=uav.device.type, enabled=False):
             up = _unit(self.gravity_head(state.float()), (0., 0., 1.))
-            angle = self.yaw_head(heading.float())
+            if not joint:
+                angle = self.yaw_head(heading.float())
             if tracking:
-                delta = _unit(angle + angle.new_tensor([1., 0.]), (1., 0.))
+                delta = (torch.cat((angle.cos(), angle.sin())) if joint else
+                         _unit(angle + angle.new_tensor([1., 0.]), (1., 0.)))
                 yaw = rotate_xy(delta, direction)
                 if view_delta is None:
                     view_delta = rotate_xy(self.xy_head(center.float()) * SAH_XY_PX, direction)
+                if hasattr(self, 'registration'):
+                    from .registration import registration_inputs
+                    unit = torch.as_tensor(gsd, device=uav.device).float().reshape(())
+                    x = registration_inputs(matching, mask, uav, spatial, camera_tokens, rays,
+                                            uav_pos, location, initial, yaw, unit)
+                    view_delta = self.registration(x, initial.new_zeros(1, 2))[0] / unit
                 translation = dict(xy_c0=initial[6:] + view_delta)
             else:
                 yaw = _unit(angle, (1., 0.))
                 translation = dict(xy_center=self.xy_head(center.float()) * 512.)
-            sizes = self.scale_head(scale.float())
-            sizes = torch.cat((sizes, self.agl_head(agl_state.float())))
-            sizes = sizes - torch.as_tensor(gsd, device=uav.device).float().reshape(()).log()
-            return dict(up=up, yaw=yaw, log_scale=sizes[:1],
-                        **translation, agl_px=sizes[1].exp(),
-                        matching=matching, up_aux=aux)
+            log_gsd = torch.as_tensor(gsd, device=uav.device).float().reshape(()).log()
+            result = dict(up=up, yaw=yaw, log_scale=self.scale_head(scale.float()) - log_gsd,
+                          **translation, matching=matching, up_aux=aux)
+            if not self.relative_height:
+                result['agl_px'] = (self.agl_head(agl_state.float())[0] - log_gsd).exp()
+            return result

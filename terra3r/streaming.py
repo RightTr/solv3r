@@ -49,7 +49,7 @@ class Window:
     log_scale: torch.Tensor
     centers: torch.Tensor
     orientations: torch.Tensor
-    agl_m: torch.Tensor
+    agl_m: torch.Tensor | None
 
     def with_z(self, z):
         return replace(self, translation=torch.cat((self.translation[:, :2], z.reshape(1, 1)), -1))
@@ -76,8 +76,9 @@ def observe(output, crop, canonical):
     cameras = canonical['cameras']
     orientations = pose_enc_to_extri_intri(output['pose_enc'].float())[0][:, :3, :3]
     xy = affine[:, :2] @ phi[6:8].double() + affine[:, 2]
+    agl = output['geo_state'].get('agl_px')
     return Window(F.pad(xy, (0, 1)).reshape(-1, 3), rotation, log_scale,
-                  cameras.double(), orientations.double(), output['geo_state']['agl_px'] * crop.gsd)
+                  cameras.double(), orientations.double(), None if agl is None else agl * crop.gsd)
 
 
 def chunk_rotation(phi, raster_to_map):
@@ -99,7 +100,8 @@ def next_window_state(node, canonical, prior, step):
     heading = float(torch.atan2(right[1], right[0])) if right.norm() > 1e-8 else prior.heading
     points = node.transform(canonical['points'][step:], frames=slice(step, None))
     # Keep the same DOP plane as the first camera, even over roofs and trees.
-    agl = max(1e-3, float(node.agl_m) + float(xyz[step, 2] - xyz[0, 2]))
+    base_height = prior.agl if node.agl_m is None else float(node.agl_m)
+    agl = max(1e-3, base_height + float(xyz[step, 2] - xyz[0, 2]))
     updated = replace(prior, xy=xyz[step, :2].clone(), heading=heading,
                       roll=roll, pitch=pitch, agl=agl)
     return updated, points[..., :2].cpu()

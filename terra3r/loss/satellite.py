@@ -30,8 +30,9 @@ def projection_metrics(outputs, targets, canonical, delta=0.01):
     camera_gt = targets['satellite_camera_pixels'].float()
     valid = torch.isfinite(camera_gt).all(-1)
     gsd = targets['satellite_gsd'].float()
-    agl_px = outputs['geo_state']['agl_px']
-    gt_agl_px = targets['agl_gt_px']
+    relative = 'relative_z_m' in outputs['geo_state']
+    agl_px = phi.new_zeros(()) if relative else outputs['geo_state']['agl_px']
+    gt_agl_px = phi.new_zeros(()) if relative else targets['agl_gt_px']
 
     # Use the same predicted map projection as validation, including the first camera.
     project = satellite_projection(raw_phi)
@@ -45,18 +46,19 @@ def projection_metrics(outputs, targets, canonical, delta=0.01):
     points = torch.cat((project(local), z[:, None]), -1)
     xy_factor = 1. / SAH_XY_PX
     losses = {
-        'first_agl': F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1),
         'first_xy': F.smooth_l1_loss(phi[6:8] * xy_factor, camera_gt[0] * xy_factor, beta=delta),
         'first_yaw': (phi[3:5] - _first_yaw(outputs, targets)).norm(),
         'camera_xy': _pixel_loss(cameras, camera_gt[valid], delta),
         'point_3d': _pixel_loss(points, point_gt, delta),
     }
     metrics = {f'sat_{name}': loss for name, loss in losses.items()}
-    error_px = (agl_px.detach() - gt_agl_px).abs()
-    if targets.get('agl_px') is not None:
-        metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
-    metrics['refined_agl_error_m'] = error_px * gsd
-    metrics['agl_rel_error'] = error_px / gt_agl_px
+    if not relative:
+        metrics['sat_first_agl'] = F.smooth_l1_loss(agl_px.log(), gt_agl_px.log(), beta=.1)
+        error_px = (agl_px.detach() - gt_agl_px).abs()
+        if targets.get('agl_px') is not None:
+            metrics['initial_agl_error_m'] = (targets['agl_px'] - gt_agl_px).abs() * gsd
+        metrics['refined_agl_error_m'] = error_px * gsd
+        metrics['agl_rel_error'] = error_px / gt_agl_px
     metrics['point_height_mae_m'] = (z.detach() - height).abs().sum() * gsd / max(height.numel(), 1)
     return metrics
 
